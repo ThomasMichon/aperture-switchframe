@@ -38,9 +38,9 @@ Push every change toward **simplicity, clarity, and minimal moving parts**:
 
 ## 6. Protect auto-update compatibility & process boundaries
 
-- **Single-hop live upgrade safety:** Check that an already-running Switchframe manager on `main` can self-update cleanly to the new commit in one hop without re-bootstrapping, breaking existing `config.json` / `current.json` / `current-manager.json` files, mutating immutable slots, or modifying outer `PATH` stubs.
-- **Clean process isolation:** Verify `reconcile`/`check` never spawns suite services directly, every child process uses `buildMinimalEnv` (zero caller/SSH env inheritance, no persistent config env vars), Windows Job breakaway is never blocked, and silent updates never trigger UAC.
-- **Short paths:** Verify new suite installations stay outside `switchframe\` (`%LOCALAPPDATA%\<suiteId>`) and shared caches remain under short paths.
+- **Single-hop live upgrade & schema tolerance:** Check that an already-running Switchframe manager on `main` can self-update cleanly to the new commit in one hop without re-bootstrapping, breaking existing `config.json` / `current.json` / `current-manager.json` files, mutating immutable slots, or modifying outer `PATH` stubs. Config and manifest parsers must tolerate unknown fields from newer companion suites cleanly.
+- **Clean process isolation & `PATH` restraint:** Verify `reconcile`/`check` never spawns suite services directly, every child process uses `buildMinimalEnv` (zero caller/SSH env inheritance, no persistent config env vars), Windows Job breakaway is never blocked, host runtimes (such as Python 3.9) and global `PATH` are left unencumbered beyond outer suite `bin\` stubs, and silent updates never trigger UAC.
+- **Short paths & sequenced gates:** Verify new suite installations stay outside `switchframe\` (`%LOCALAPPDATA%\<suiteId>`) for Windows `MAX_PATH` safety, and that elevated (UAC), loadout-altering, or work-disrupting changes sit behind explicit sequenced gates rather than running silently.
 
 ## 7. Cleanliness, hygiene, and focused tests
 
