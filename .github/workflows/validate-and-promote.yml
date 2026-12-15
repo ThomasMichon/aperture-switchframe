@@ -1,0 +1,68 @@
+name: Validate and Promote
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+concurrency:
+  group: promote-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  hygiene-and-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Public hygiene lint
+        run: node tools/hygiene-lint.mjs
+      - name: Syntax check runtime modules
+        run: |
+          for f in runtime/*.mjs; do
+            node --check "$f"
+          done
+
+  windows-qualification:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@v5
+      - name: Install uv-managed Python 3.11
+        run: uv python install 3.11
+      - name: Public hygiene lint
+        run: node tools/hygiene-lint.mjs
+      - name: Run qualification suites
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "sf-promote-ci"
+          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+          node runtime/test-pilot-runtime.mjs $tmp
+          node runtime/test-v1-contracts.mjs $tmp
+
+  promote-main:
+    needs: [hygiene-and-syntax, windows-qualification]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Promote verified dev commit to main
+        run: |
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          DEV_SHA=$(git rev-parse HEAD)
+          MAIN_SHA=$(git rev-parse origin/main)
+          if [ "$DEV_SHA" = "$MAIN_SHA" ]; then
+            echo "main is already at $DEV_SHA; nothing to promote."
+            exit 0
+          fi
+          git push origin "$DEV_SHA:refs/heads/main"
+          echo "Promoted Switchframe dev ($DEV_SHA) -> main."
