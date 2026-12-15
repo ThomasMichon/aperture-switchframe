@@ -159,6 +159,8 @@ export function validateConfig(raw) {
       ...(Number.isSafeInteger(raw.cache.maxBlobAgeDays) && raw.cache.maxBlobAgeDays >= 0 ? { maxBlobAgeDays: raw.cache.maxBlobAgeDays } : {}),
       ...(Number.isSafeInteger(raw.cache.keepSlots) && raw.cache.keepSlots >= 1 ? { keepSlots: raw.cache.keepSlots } : {}),
       ...(Number.isSafeInteger(raw.cache.keepManagerSlots) && raw.cache.keepManagerSlots >= 1 ? { keepManagerSlots: raw.cache.keepManagerSlots } : {}),
+      ...(Number.isSafeInteger(raw.cache.tempMaxAgeMs) && raw.cache.tempMaxAgeMs >= 0 ? { tempMaxAgeMs: raw.cache.tempMaxAgeMs } : {}),
+      ...(Number.isSafeInteger(raw.cache.gitGcIntervalMs) && raw.cache.gitGcIntervalMs >= 0 ? { gitGcIntervalMs: raw.cache.gitGcIntervalMs } : {}),
     };
   }
 
@@ -1193,15 +1195,24 @@ function collectFilesRecursive(baseDir, currentDir, ignoreTop = new Set(), out =
   return out;
 }
 
-export function promote(inputDir, targetDir, { simulateReleaseDir = null, releaseRepo = null, releaseTag = null } = {}) {
+function pruneEmptyDirs(baseDir, currentDir) {
+  for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name === '.git') continue;
+    const full = join(currentDir, entry.name);
+    pruneEmptyDirs(baseDir, full);
+    try {
+      if (readdirSync(full).length === 0) rmSync(full, { recursive: true, force: true });
+    } catch { /* Ignore. */ }
+  }
+}
+
+export function promote(inputDir, targetDir, { simulateReleaseDir = null, releaseRepo = null, releaseTag = null, keepSimulatedReleases = 5 } = {}) {
   const src = normalizeLocalPath(inputDir);
   const dst = normalizeLocalPath(targetDir);
   ensureDir(dst);
 
-  // Modular suite-v1 promotion: keeps suite.json tiny and writes split per-platform lock files under manifest/.
-  // When simulateReleaseDir is supplied, publishes declared release-assets/ artifacts into a local
-  // simulated GitHub Release tree (<dir>/<owner>/<repo>/<tag>/<asset> + release-manifest.json) and
-  // rewrites manifest/envs/*.json sources to gh-release:<owner>/<repo>@<tag>/<asset> with locked SHA-256s.
+  // Modular suite-v1 promotion: keeps suite.json tiny, writes split per-platform lock files under manifest/,
+  // and prunes obsolete files from previous promotions so staging folders never accumulate stale bytes.
   const suiteSrcPath = join(src, 'suite.json');
   if (existsSync(suiteSrcPath)) {
     const suiteRaw = readJson(suiteSrcPath, FILE_LIMIT);
@@ -1215,6 +1226,7 @@ export function promote(inputDir, targetDir, { simulateReleaseDir = null, releas
     const ignoreTop = new Set(['.git', 'node_modules', '.venv', ...(simDir ? ['release-assets'] : [])]);
     const allFiles = collectFilesRecursive(src, src, ignoreTop);
     const slotFiles = {};
+    const keepRelPaths = new Set(['suite.json', `${manifestDir}/files.json`]);
     let totalBytes = 0;
 
     for (const { rel, full } of allFiles) {
@@ -1223,6 +1235,7 @@ export function promote(inputDir, targetDir, { simulateReleaseDir = null, releas
       const destFull = resolveContainedPath(dst, rel);
       ensureDir(dirname(destFull));
       replaceFile(destFull, bytes);
+      keepRelPaths.add(rel);
       if (rel !== 'suite.json' && !rel.startsWith(`${manifestDir}/`)) {
         slotFiles[rel] = digest(bytes);
       }
@@ -1231,7 +1244,8 @@ export function promote(inputDir, targetDir, { simulateReleaseDir = null, releas
     let simulatedRelease = null;
     if (simDir) {
       const [owner, repo] = repoSlug.split('/');
-      const releaseOutDir = ensureDir(join(simDir, owner, repo, tag));
+      const repoReleasesRoot = ensureDir(join(simDir, owner, repo));
+      const releaseOutDir = ensureDir(join(repoReleasesRoot, tag));
       const publishedAssets = [];
       const envsDir = join(dst, ...manifestDir.split('/'), 'envs');
       if (existsSync(envsDir)) {
@@ -1273,7 +1287,21 @@ export function promote(inputDir, targetDir, { simulateReleaseDir = null, releas
         assets: publishedAssets,
       };
       writeJson(join(releaseOutDir, 'release-manifest.json'), releaseManifest);
-      simulatedRelease = { directory: releaseOutDir, repository: repoSlug, tag, assetCount: publishedAssets.length };
+
+      // Prune older simulated release tag directories beyond keepSimulatedReleases so local simulation stays bounded.
+      const prunedTags = [];
+      if (Number.isSafeInteger(keepSimulatedReleases) && keepSimulatedReleases >= 1) {
+        const tagDirs = readdirSync(repoReleasesRoot, { withFileTypes: true })
+          .filter(e => e.isDirectory() && !e.name.startsWith('.'))
+          .map(e => ({ name: e.name, full: join(repoReleasesRoot, e.name), mtimeMs: statSync(join(repoReleasesRoot, e.name)).mtimeMs }))
+          .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        const keepTags = new Set([tag, ...tagDirs.slice(0, keepSimulatedReleases).map(t => t.name)]);
+        for (const t of tagDirs) {
+          if (keepTags.has(t.name)) continue;
+          try { rmSync(t.full, { recursive: true, force: true }); prunedTags.push(t.name); } catch {}
+        }
+      }
+      simulatedRelease = { directory: releaseOutDir, repository: repoSlug, tag, assetCount: publishedAssets.length, prunedTags };
     }
 
     const fileCount = allFiles.length + 1;
@@ -1306,12 +1334,20 @@ export function promote(inputDir, targetDir, { simulateReleaseDir = null, releas
       },
     };
     writeJson(join(dst, 'suite.json'), suiteOut);
-    // Emit .gitattributes (* -text) so Windows core.autocrlf never rewrites promoted line endings in Git.
     if (!existsSync(join(dst, '.gitattributes'))) {
       replaceFile(join(dst, '.gitattributes'), Buffer.from('* -text\n', 'utf8'));
     }
 
-    // Re-decode the written footprint to guarantee every hash and platform lockfile is valid.
+    // Prune stale files from previous promotions inside dst (skipping .git and hidden dotfiles).
+    const prunedStaleFiles = [];
+    for (const { rel, full } of collectFilesRecursive(dst, dst, new Set(['.git']))) {
+      if (!keepRelPaths.has(rel)) {
+        rmSync(full, { force: true });
+        prunedStaleFiles.push(rel);
+      }
+    }
+    if (prunedStaleFiles.length) pruneEmptyDirs(dst, dst);
+
     const verified = readFolderFootprint(dst);
     return {
       event: 'promoted',
@@ -1321,6 +1357,7 @@ export function promote(inputDir, targetDir, { simulateReleaseDir = null, releas
       shortSlotId: verified.footprint.shortSlotId,
       fileCount,
       totalBytes,
+      prunedStaleFiles,
       folder: dst,
       ...(simulatedRelease ? { simulatedRelease } : {}),
     };
@@ -1338,14 +1375,22 @@ export function promote(inputDir, targetDir, { simulateReleaseDir = null, releas
   checkCatalogNames(names);
   const files = Object.create(null);
   const objectsDir = ensureDir(join(dst, 'objects'));
+  const keepObjectFiles = new Set();
   for (const name of [...names].sort()) {
     const data = readRegular(join(src, `${name}.json`), CATALOG_LIMIT);
     const rev = decodeCatalog(data).revision;
     files[name] = rev;
+    keepObjectFiles.add(`${rev}.json`);
     replaceFile(join(objectsDir, `${rev}.json`), data);
   }
   const manifestBytes = Buffer.from(JSON.stringify({ format: 'catalog-set-v1', files }), 'utf8');
   replaceFile(join(dst, 'catalog.json'), manifestBytes);
+  // Prune obsolete object blobs left behind in staging\objects\ from earlier promotions.
+  for (const entry of readdirSync(objectsDir)) {
+    if (entry.endsWith('.json') && !keepObjectFiles.has(entry)) {
+      rmSync(join(objectsDir, entry), { force: true });
+    }
+  }
   return { event: 'promoted', format: 'catalog-set-v1', revision: digest(manifestBytes), folder: dst };
 }
 

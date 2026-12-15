@@ -29,15 +29,20 @@ Push every change toward **simplicity, clarity, and minimal moving parts**:
   - Activation ≤ 1 s and switchover ≤ 5 s (target < 1 s via OS `fs.watch`)
   - Idle Supervisor ~0% CPU (no tight polling loops)
 - **Polite execution:** Reject unbounded parallelism, uncapped Git pack memory, unbuffered large-archive reads in RAM, or slow repeated shell-outs (such as spawning `powershell.exe` in a loop) on hot paths.
-- **Disk hygiene:** Verify automatic GC preserves active, last-known-good, and live-attested slots/environments/blobs while reclaiming obsolete ones.
+- **Disk hygiene (zero unbounded accumulation):** Verify every Switchframe-owned directory stays disk-bounded over long unattended runs: `promote` removes stale files/objects from previous staged promotions and bounds simulated releases; GC reclaims obsolete manager/suite slots, unreferenced envs, expired/LRU blobs, older retired peer heartbeats, orphaned crash temp files/dirs, and removed-suite Git source stores, and compacts active Git stores periodically — while preserving active, last-known-good, and live-attested footprints.
 
-## 5. Protect auto-update compatibility & process boundaries
+## 5. Keep Visions pure should-be for write-fresh-in-place revisions
+
+- **`visions/*.md` are the authoritative formal requirements.** Any PR that introduces or changes a contract, invariant, or user-visible behavior must update the matching vision in place so the codebase can be rewritten fresh from its visions without reconstructing old PR history.
+- **No execution logs in `visions/`:** Reject progress checklists, gap lists, session notes, or private effort plans inside `visions/` (execution tracking lives outside public repos in the operator's private knowledge repo).
+
+## 6. Protect auto-update compatibility & process boundaries
 
 - **Single-hop live upgrade safety:** Check that an already-running Switchframe manager on `main` can self-update cleanly to the new commit in one hop without re-bootstrapping, breaking existing `config.json` / `current.json` / `current-manager.json` files, mutating immutable slots, or modifying outer `PATH` stubs.
 - **Clean process isolation:** Verify `reconcile`/`check` never spawns suite services directly, every child process uses `buildMinimalEnv` (zero caller/SSH env inheritance, no persistent config env vars), Windows Job breakaway is never blocked, and silent updates never trigger UAC.
 - **Short paths:** Verify new suite installations stay outside `switchframe\` (`%LOCALAPPDATA%\<suiteId>`) and shared caches remain under short paths.
 
-## 6. Cleanliness, hygiene, and focused tests
+## 7. Cleanliness, hygiene, and focused tests
 
 - **Public hygiene:** Reject any hardcoded local user paths, machine names, internal org references, credentials, private LAN IPs, or literal private-identifier denylists.
 - **Focused tests:** Require targeted regression tests for new behavior or fixed bugs (not coverage padding). Verify cleanup in `finally` blocks so tests never leave stray Scheduled Tasks, processes, or temp files behind.

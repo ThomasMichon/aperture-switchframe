@@ -8,6 +8,7 @@ import { createServer, get as httpGet } from 'node:http';
 import { get as httpsGet } from 'node:https';
 import { dirname, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
+import { pruneGitStore } from './git.mjs';
 import {
   FILE_LIMIT, assertSafeRelPath, buildMinimalEnv, currentPlatform, digest, ensureDir,
   followSlot, isProcessAlive, publishNewFolder, readInstalledSuiteSlot, readJson,
@@ -533,7 +534,8 @@ export function runGarbageCollection(root, cfg) {
   const cachePaths = resolveCachePaths(root, cfg);
   const protectedEnvs = new Set();
   const protectedBlobs = new Set();
-  const removed = { managerSlots: [], suiteSlots: [], envs: [], blobs: [], peerFiles: [] };
+  const removed = { managerSlots: [], suiteSlots: [], envs: [], blobs: [], peerFiles: [], orphanTemps: [], orphanSources: [] };
+  const compactedSources = [];
   const deferred = [];
   let reclaimedBytes = 0;
 
@@ -714,10 +716,69 @@ export function runGarbageCollection(root, cfg) {
     }
   }
 
+  // 5. Sweep orphaned Switchframe temp entries left behind by interrupted/crashed operations.
+  const orphanTempRe = /^(?:\.pending-|\.tmp-|\.tmp-env-|\.gh-rel-|\.git-init-|\.git-fp-|\.selfcheck-|\.uac-reg-)|\.dl-\d+-\d+$|\.tmp\.\d+$/u;
+  const tempCutoffMs = Date.now() - cachePaths.tempMaxAgeMs;
+  const tempScanDirs = new Set([root, join(root, 'versions'), join(root, 'sources'), cachePaths.blobsDir, cachePaths.envsDir]);
+  for (const [id, policy] of Object.entries(cfg.suites || {})) {
+    const suiteDir = resolveSuiteDir(root, id, policy);
+    tempScanDirs.add(suiteDir);
+    tempScanDirs.add(join(suiteDir, 'v'));
+    tempScanDirs.add(join(suiteDir, 'versions'));
+    tempScanDirs.add(join(suiteDir, 'runtime', 'peers'));
+  }
+  for (const dir of tempScanDirs) {
+    if (!existsSync(dir)) continue;
+    try {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (!orphanTempRe.test(entry.name)) continue;
+        const full = join(dir, entry.name);
+        const st = lstatSync(full, { throwIfNoEntry: false });
+        if (!st || st.mtimeMs > tempCutoffMs) continue;
+        const bytes = st.isDirectory() ? dirSizeBytes(full) : st.size;
+        if (safeRemovePath(full, deferred)) {
+          removed.orphanTemps.push(entry.name);
+          reclaimedBytes += bytes;
+        }
+      }
+    } catch { /* Best-effort sweep. */ }
+  }
+
+  // 6. Remove orphaned Git source stores for de-enrolled suites & compact active Git stores periodically.
+  const sourcesDir = join(root, 'sources');
+  if (existsSync(sourcesDir)) {
+    const activeSources = new Set();
+    if (cfg.product && cfg.product.mode !== 'local-folder') activeSources.add('product');
+    if (cfg.product?.mode === 'git-pin') activeSources.add('pin-product');
+    for (const [id, policy] of Object.entries(cfg.suites || {})) {
+      if (['git-main', 'git-pin', 'local-pin'].includes(policy.mode)) activeSources.add(`suite-${id}`);
+      if (policy.mode === 'git-pin') activeSources.add(`pin-${id}`);
+    }
+    for (const entry of readdirSync(sourcesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const full = join(sourcesDir, entry.name);
+      if (!activeSources.has(entry.name)) {
+        const bytes = dirSizeBytes(full);
+        if (safeRemovePath(full, deferred)) {
+          removed.orphanSources.push(entry.name);
+          reclaimedBytes += bytes;
+        }
+        continue;
+      }
+      try {
+        const packDir = join(full, '.git', 'objects', 'pack');
+        const packCount = existsSync(packDir) ? readdirSync(packDir).filter(f => f.endsWith('.pack')).length : 0;
+        const res = pruneGitStore(full, { intervalMs: cachePaths.gitGcIntervalMs, force: packCount > 8 });
+        if (res.pruned) compactedSources.push(entry.name);
+      } catch { /* Non-fatal; retry on next pass. */ }
+    }
+  }
+
   return {
     event: 'gc-complete',
     ranAt: new Date().toISOString(),
     removed,
+    compactedSources,
     deferred,
     reclaimedBytes,
     protectedEnvCount: protectedEnvs.size,
