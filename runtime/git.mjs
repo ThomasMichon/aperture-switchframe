@@ -274,3 +274,20 @@ export function listCommittedTree(storeDir, commitSha, prefix) {
   }
   return entries;
 }
+
+// Reclaims unreachable objects and coalesces packfiles inside a Switchframe-owned source store.
+// Runs at most once per intervalMs (default 24h) unless packfile count exceeds 8 or force=true.
+export function pruneGitStore(storeDir, { intervalMs = 24 * 60 * 60 * 1000, force = false } = {}) {
+  const gitDir = join(storeDir, '.git');
+  if (!existsSync(join(gitDir, 'switchframe-source.json'))) return { pruned: false, reason: 'not-switchframe-store' };
+  const stampPath = join(gitDir, '.sf-last-gc');
+  if (!force && existsSync(stampPath)) {
+    try {
+      const ageMs = Date.now() - lstatSync(stampPath).mtimeMs;
+      if (ageMs < intervalMs) return { pruned: false, reason: 'recent' };
+    } catch { /* Proceed to prune. */ }
+  }
+  runGit(storeDir, ['gc', '--prune=now', '--quiet'], { attended: false, timeoutMs: 60_000 });
+  writeFileSync(stampPath, `${new Date().toISOString()}\n`);
+  return { pruned: true };
+}

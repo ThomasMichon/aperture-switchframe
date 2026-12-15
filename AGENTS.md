@@ -14,6 +14,7 @@ Aperture Switchframe is a reusable, per-user auto-installer and local Supervisor
    - Pass explicit minimal environments on every child launch; never use env vars for persistent config (`SWITCHFRAME_BOOTSTRAP_*` is bootstrap-only) and never block Windows Job breakaway.
    - Silent self-updates and routine suite updates must never prompt UAC.
 5. **Public hygiene & portability.** Keep every file organization-neutral, with zero hardcoded user paths, machine names, credentials, private IPs, or literal private-identifier denylists.
+6. **Formal requirements live in pure should-be `visions/`.** Keep `visions/*.md` accurate, timeless, and implementation-neutral so any module can be rewritten fresh in place from its vision. Revise visions in place when behavior or invariants change; never commit execution logs, gap lists, or personal effort tracking into public repos.
 
 ## Workflow & validation
 

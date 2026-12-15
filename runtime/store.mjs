@@ -148,7 +148,9 @@ export function resolveCachePaths(root, cfg = null) {
   const maxBlobAgeDays = Number.isSafeInteger(cfg?.cache?.maxBlobAgeDays) ? cfg.cache.maxBlobAgeDays : 14;
   const keepSlots = Number.isSafeInteger(cfg?.cache?.keepSlots) ? cfg.cache.keepSlots : 2;
   const keepManagerSlots = Number.isSafeInteger(cfg?.cache?.keepManagerSlots) ? cfg.cache.keepManagerSlots : 2;
-  return { blobsDir, envsDir, readOnlyDirs, simulatedReleasesDir, maxBlobBytes, maxBlobAgeDays, keepSlots, keepManagerSlots };
+  const tempMaxAgeMs = Number.isSafeInteger(cfg?.cache?.tempMaxAgeMs) && cfg.cache.tempMaxAgeMs >= 0 ? cfg.cache.tempMaxAgeMs : 60 * 60 * 1000;
+  const gitGcIntervalMs = Number.isSafeInteger(cfg?.cache?.gitGcIntervalMs) && cfg.cache.gitGcIntervalMs >= 0 ? cfg.cache.gitGcIntervalMs : 24 * 60 * 60 * 1000;
+  return { blobsDir, envsDir, readOnlyDirs, simulatedReleasesDir, maxBlobBytes, maxBlobAgeDays, keepSlots, keepManagerSlots, tempMaxAgeMs, gitGcIntervalMs };
 }
 
 // Flat per-suite roots directly under %LOCALAPPDATA%\<suiteId> (outside switchframe\)

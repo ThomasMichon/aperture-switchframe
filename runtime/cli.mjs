@@ -106,11 +106,12 @@ export async function main(argv, context = {}) {
 
   if (command === 'promote') {
     const [src, dst] = rest;
-    if (!src || !dst) throw new Error('Usage: promote <input-dir> <target-staging-dir> [--simulate-release <dir>] [--release-repo <owner/repo>] [--release-tag <tag>]');
+    if (!src || !dst) throw new Error('Usage: promote <input-dir> <target-staging-dir> [--simulate-release <dir>] [--release-repo <owner/repo>] [--release-tag <tag>] [--keep-releases <N>]');
     console.log(JSON.stringify(promote(src, dst, {
       simulateReleaseDir: typeof flags['simulate-release'] === 'string' ? flags['simulate-release'] : null,
       releaseRepo: typeof flags['release-repo'] === 'string' ? flags['release-repo'] : null,
       releaseTag: typeof flags['release-tag'] === 'string' ? flags['release-tag'] : null,
+      ...(flags['keep-releases'] ? { keepSimulatedReleases: Number(flags['keep-releases']) } : {}),
     })));
     return;
   }

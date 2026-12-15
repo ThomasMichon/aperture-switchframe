@@ -516,7 +516,48 @@ async function exercise(root) {
     }).trim());
     assert.equal(jsOut4.pkg, 'npm-tgz-2.0.0-sim-release');
 
-    // 7. Verify GC pruned older dead retired peer files (Gen 1 gone; <= 2 dead records kept per app), rollback spawns previous slot as Gen 5 peer, and doctor reports healthy!
+    // 7. Verify bounded-disk guarantees:
+    // 7a. Repeat promote prunes obsolete files from previous promotions (and caps --simulate-release tags)!
+    const pruneStage = join(root, 'promote-prune-stage');
+    const pruneSim = join(root, 'promote-prune-sim');
+    mkdirSync(join(pruneStage, 'apps', 'old-sub'), { recursive: true });
+    writeFileSync(join(pruneStage, 'apps', 'old-sub', 'obsolete.txt'), 'leftover-from-older-promotion');
+    const cleanPromo = await runNode(CLI, ['promote', draftDir, pruneStage], root);
+    assert.equal(existsSync(join(pruneStage, 'apps', 'old-sub', 'obsolete.txt')), false, 'promote must prune obsolete files');
+    assert.equal(existsSync(join(pruneStage, 'apps', 'old-sub')), false, 'promote must prune empty leftover dirs');
+    assert.ok(cleanPromo.prunedStaleFiles.includes('apps/old-sub/obsolete.txt'));
+    for (const t of ['v1', 'v2', 'v3']) {
+      await runNode(CLI, ['promote', draftDir, pruneStage, '--simulate-release', pruneSim, '--release-repo', 'acme/sim', '--release-tag', t, '--keep-releases', '2'], root);
+      await sleep(30);
+    }
+    const keptSimTags = readdirSync(join(pruneSim, 'acme', 'sim')).filter(n => !n.startsWith('.'));
+    assert.equal(keptSimTags.length, 2, `Expected --keep-releases 2 to retain 2 tags, got ${keptSimTags}`);
+
+    // 7b. Orphan crash temp files/dirs (> tempMaxAgeMs) and removed-suite Git source stores are reaped by GC,
+    // while fresh active temp files are untouched!
+    const orphanPending = join(suiteRoot, 'v', '.pending-crashed-123');
+    mkdirSync(orphanPending, { recursive: true });
+    writeFileSync(join(orphanPending, 'partial.bin'), 'partial');
+    const orphanEnvTmp = join(dirname(installRoot), '.aperture', 'e', '.tmp-env-crashed');
+    mkdirSync(orphanEnvTmp, { recursive: true });
+    const freshTmp = join(installRoot, '.tmp-in-flight-fresh');
+    writeFileSync(freshTmp, 'live');
+    const orphanSource = join(installRoot, 'sources', 'suite-de-enrolled');
+    mkdirSync(orphanSource, { recursive: true });
+    writeFileSync(join(orphanSource, 'dummy'), 'old');
+    const twoHoursAgo = new Date(Date.now() - 2 * 3_600_000);
+    utimesSync(orphanPending, twoHoursAgo, twoHoursAgo);
+    utimesSync(orphanEnvTmp, twoHoursAgo, twoHoursAgo);
+
+    const gcBound = await runNode(dispatch, ['gc'], installRoot);
+    assert.equal(existsSync(orphanPending), false, 'GC must reap aged .pending-* orphan directory');
+    assert.equal(existsSync(orphanEnvTmp), false, 'GC must reap aged .tmp-env-* orphan directory');
+    assert.equal(existsSync(freshTmp), true, 'GC must preserve fresh in-flight temp files');
+    assert.equal(existsSync(orphanSource), false, 'GC must remove orphaned source store for de-enrolled suite');
+    rmSync(freshTmp, { force: true });
+
+    // 7c. GC pruned older dead retired peer files (Gen 1 gone; <= 2 dead records kept per app),
+    // rollback spawns previous slot as Gen 5 peer, and doctor reports healthy!
     assert.equal(existsSync(join(suiteRoot, 'runtime', 'peers', 'py-svc-gen1.json')), false, 'Expected GC to prune Gen 1 dead peer file');
     const rb = await runNode(dispatch, ['rollback', '--suite', 'multi-demo'], installRoot);
     assert.equal(rb.event, 'rolled-back');
