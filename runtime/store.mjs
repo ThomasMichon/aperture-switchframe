@@ -72,6 +72,11 @@ export function buildMinimalEnv({ extraPath = [], extraEnv = {}, includeSystemPa
 }
 
 export function setBelowNormalPriority(pid = process.pid) {
+  // On Windows (especially ARM64 / hybrid laptops), BELOW_NORMAL_PRIORITY_CLASS can place
+  // Node and child MSYS2 git.exe processes into starved low-power scheduling queues, causing
+  // local `git init` / `git fetch` calls to stall past timeouts. Rely on single-flight locking,
+  // bounded worker concurrency, and Git pack memory/thread caps on Windows; keep nice on POSIX.
+  if (process.platform === 'win32') return false;
   try {
     setPriority(pid, osConstants.priority.PRIORITY_BELOW_NORMAL);
     return true;
