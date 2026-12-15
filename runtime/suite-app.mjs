@@ -276,6 +276,20 @@ async function acquireArtifactBlob(pkg, cachePaths, loadFootprintBytes) {
   throw new Error(`Unable to acquire artifact ${pkg.name} (${pkg.filename}, ${pkg.sha256.slice(0, 12)}): ${errors.join('; ') || 'no valid sources'}`);
 }
 
+function findOnPath(exeNames) {
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  const sep = process.platform === 'win32' ? ';' : ':';
+  for (const dir of pathEnv.split(sep)) {
+    const d = dir.trim().replace(/^"|"$/gu, '');
+    if (!d) continue;
+    for (const name of exeNames) {
+      const full = join(d, name);
+      if (existsSync(full)) return full;
+    }
+  }
+  return null;
+}
+
 export function findHostExecutable(kind) {
   const localAppData = process.env.LOCALAPPDATA || '';
   const userProfile = process.env.USERPROFILE || process.env.HOME || '';
@@ -289,7 +303,7 @@ export function findHostExecutable(kind) {
       join(localAppData, 'Microsoft', 'WinGet', 'Links', 'gh.exe'),
     ] : ['/usr/local/bin/gh', '/usr/bin/gh'];
     for (const c of candidates) { if (c && existsSync(c)) return c; }
-    return null;
+    return findOnPath(process.platform === 'win32' ? ['gh.exe'] : ['gh']);
   }
   if (kind === 'uv') {
     const candidates = process.platform === 'win32' ? [
@@ -298,7 +312,7 @@ export function findHostExecutable(kind) {
       join(userProfile, '.cargo', 'bin', 'uv.exe'),
     ] : ['/usr/local/bin/uv', '/usr/bin/uv', join(userProfile, '.local', 'bin', 'uv')];
     for (const c of candidates) { if (c && existsSync(c)) return c; }
-    return null;
+    return findOnPath(process.platform === 'win32' ? ['uv.exe'] : ['uv']);
   }
   if (kind === 'python') {
     const candidates = process.platform === 'win32' ? [
@@ -309,7 +323,6 @@ export function findHostExecutable(kind) {
       join(pf, 'Python312', 'python.exe'),
     ] : ['/usr/bin/python3', '/usr/local/bin/python3'];
     for (const c of candidates) { if (c && existsSync(c)) return c; }
-    // Also check uv-managed python installs under %APPDATA%\uv\python
     if (process.platform === 'win32' && process.env.APPDATA) {
       const uvPyRoot = join(process.env.APPDATA, 'uv', 'python');
       if (existsSync(uvPyRoot)) {
@@ -319,7 +332,7 @@ export function findHostExecutable(kind) {
         }
       }
     }
-    return null;
+    return findOnPath(process.platform === 'win32' ? ['python.exe'] : ['python3', 'python']);
   }
   return null;
 }

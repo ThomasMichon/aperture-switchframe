@@ -348,11 +348,10 @@ export function unregisterWindowsTask(taskName) {
   if (process.platform !== 'win32') return { removed: false };
   if (!TASK_NAME_RE.test(taskName)) throw new Error(`Invalid taskName: ${taskName}`);
   const env = buildMinimalEnv();
-  // Remove optional HKCU Run fallback entry if present.
-  spawnSync('powershell.exe', [
-    '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-    `Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name '${taskName}' -ErrorAction SilentlyContinue`,
-  ], { env, windowsHide: true, shell: false, encoding: 'utf8', timeout: 10000 });
+  // Remove optional HKCU Run fallback entry quickly via reg.exe (avoids slow cold PowerShell startup per suite).
+  spawnSync('reg.exe', [
+    'delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', taskName, '/f',
+  ], { env, windowsHide: true, shell: false, encoding: 'utf8', timeout: 5000 });
 
   const q = spawnSync('schtasks.exe', ['/Query', '/TN', taskName], { env, windowsHide: true, shell: false, encoding: 'utf8', timeout: 10000 });
   if (q.status !== 0) return { removed: false };

@@ -516,9 +516,8 @@ async function exercise(root) {
     }).trim());
     assert.equal(jsOut4.pkg, 'npm-tgz-2.0.0-sim-release');
 
-    // 7. Verify GC pruned old dead retired peer files (during r4 auto-GC or explicit gc), rollback spawns previous slot as Gen 5 peer, and doctor reports healthy!
-    const totalPeerFilesPruned = (gcRes.removed.peerFiles?.length ?? 0) + (r4.gc?.removed?.peerFiles?.length ?? 0);
-    assert.ok(totalPeerFilesPruned >= 1, 'Expected GC to prune older dead retired peer files');
+    // 7. Verify GC pruned older dead retired peer files (Gen 1 gone; <= 2 dead records kept per app), rollback spawns previous slot as Gen 5 peer, and doctor reports healthy!
+    assert.equal(existsSync(join(suiteRoot, 'runtime', 'peers', 'py-svc-gen1.json')), false, 'Expected GC to prune Gen 1 dead peer file');
     const rb = await runNode(dispatch, ['rollback', '--suite', 'multi-demo'], installRoot);
     assert.equal(rb.event, 'rolled-back');
     assert.equal(rb.generation, 5);
