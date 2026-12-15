@@ -1,0 +1,276 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { FILE_LIMIT, buildMinimalEnv, ensureDir, publishNewFolder, readJson } from './store.mjs';
+
+const GIT_EXE = 'C:\\Program Files\\Git\\cmd\\git.exe';
+const OID_RE = /^[0-9a-f]{40}$/u;
+
+export function validateBranch(name) {
+  if (typeof name !== 'string' || !name || name.length > 200 || name.includes('..') ||
+      !name.split('/').every(p => /^[a-z0-9][a-z0-9._-]*$/iu.test(p) && !p.endsWith('.') && !p.endsWith('.lock'))) {
+    throw new Error(`Invalid Git branch name: ${name}`);
+  }
+  return name;
+}
+
+export function validateRepoUrl(urlText) {
+  if (typeof urlText !== 'string' || !urlText || urlText.length > 1024) {
+    throw new Error('Expected a Git repository URL or local path');
+  }
+  if (/^https?:\/\//iu.test(urlText)) {
+    const parsed = new URL(urlText);
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      throw new Error('Repository URL must not embed credentials or query parameters');
+    }
+    if (parsed.protocol !== 'https:' && parsed.hostname !== '127.0.0.1') {
+      throw new Error('Use HTTPS (or loopback HTTP for tests)');
+    }
+    return parsed.href;
+  }
+  if (!lstatSync(urlText, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`Local Git repository not found: ${urlText}`);
+  }
+  return urlText;
+}
+
+export function classifyRemote(urlText) {
+  if (!/^https?:\/\//iu.test(urlText)) return { hostKind: 'local', host: 'localhost', owner: null };
+  const parsed = new URL(urlText);
+  const host = parsed.hostname.toLowerCase();
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (host === 'github.com' || host.endsWith('.ghe.com')) {
+    return { hostKind: 'github', host, owner: segments[0] ?? null };
+  }
+  if (host === 'dev.azure.com' || host.endsWith('.visualstudio.com')) {
+    return { hostKind: 'ado', host, owner: segments[0] ?? null };
+  }
+  return { hostKind: 'unknown', host, owner: segments[0] ?? null };
+}
+
+export function detectMissingTools(hostKind, probe = candidates => candidates.some(p => p && existsSync(p))) {
+  const pf = process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files';
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const missing = [];
+  if (!probe([GIT_EXE])) missing.push('git');
+  if (hostKind === 'github') {
+    if (!probe([join(pf, 'GitHub CLI', 'gh.exe'), join(pf86, 'GitHub CLI', 'gh.exe')])) missing.push('gh');
+    if (!probe([join(pf, 'Git', 'mingw64', 'bin', 'git-credential-manager.exe'), join(pf, 'Git', 'cmd', 'git-credential-manager.exe')])) missing.push('gcm');
+  } else if (hostKind === 'ado') {
+    if (!probe([join(pf, 'Microsoft SDKs', 'Azure', 'CLI2', 'wbin', 'az.cmd'), join(pf86, 'Microsoft SDKs', 'Azure', 'CLI2', 'wbin', 'az.cmd')])) missing.push('az');
+    if (!probe([join(pf, 'Git', 'mingw64', 'bin', 'git-credential-manager.exe'), join(pf, 'Git', 'cmd', 'git-credential-manager.exe')])) missing.push('gcm');
+  }
+  return missing;
+}
+
+export function buildAuthRemediation(urlText, checkout, reason, probe) {
+  const { hostKind, host, owner } = classifyRemote(urlText);
+  const missingTools = detectMissingTools(hostKind, probe);
+  const steps = [];
+  if (missingTools.includes('git')) steps.push('Install Git for Windows (winget install --id Git.Git -e).');
+  if (hostKind === 'github') {
+    if (missingTools.includes('gh')) steps.push('Install GitHub CLI (winget install --id GitHub.cli -e).');
+    if (missingTools.includes('gcm')) steps.push('Install Git Credential Manager (bundled with Git for Windows).');
+    if (owner) {
+      steps.push(`Authenticate GitHub as "${owner}" (gh auth login --hostname ${host}) and configure URL-scoped global Git credential rule for https://${host}/${owner}.`);
+    } else {
+      steps.push(`Authenticate GitHub (gh auth login --hostname ${host} or git credential-manager github login).`);
+    }
+  } else if (hostKind === 'ado') {
+    if (missingTools.includes('az')) steps.push('Install Azure CLI (winget install --id Microsoft.AzureCLI -e).');
+    if (missingTools.includes('gcm')) steps.push('Install Git Credential Manager for Azure Repos.');
+    steps.push('Run "az login" and verify Git Credential Manager Azure Repos integration.');
+  } else if (hostKind === 'unknown') {
+    steps.push(`Unrecognized Git host "${host}". Configure a Git credential helper or authenticate for ${urlText} in ${checkout}.`);
+  }
+  steps.push('Resume Switchframe bootstrap to verify unattended fetch from the same checkout.');
+  return { code: missingTools.includes('git') ? 'git-missing' : 'auth-required', hostKind, host, owner, url: urlText, checkout, reason, missingTools, steps };
+}
+
+function isAuthError(stderr) {
+  return /(?:401|403|authentication failed|could not read username|unable to get password|terminal prompts disabled|cannot prompt|interactiv.*disabled|repository not found|permission denied|access denied|logon failed)/iu.test(stderr);
+}
+
+function runGit(cwd, args, { attended = false, url = null, timeoutMs = 60000, maxBuffer = 4 * 1024 * 1024, binary = false } = {}) {
+  if (!existsSync(GIT_EXE)) {
+    const err = new Error(`Git executable not found at ${GIT_EXE}`);
+    if (url) err.remediation = buildAuthRemediation(url, cwd, 'git executable missing');
+    throw err;
+  }
+  const extraPath = [dirname(GIT_EXE)];
+  const pf = process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files';
+  const ghDir = join(pf, 'GitHub CLI');
+  if (existsSync(ghDir)) extraPath.push(ghDir);
+  const extraEnv = attended ? {} : {
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'Never',
+    GIT_ASKPASS: '',
+    SSH_ASKPASS: '',
+  };
+  const env = buildMinimalEnv({ extraPath, extraEnv });
+  const opts = [
+    '--no-pager',
+    '-c', 'core.longpaths=true',
+    '-c', 'core.hooksPath=NUL',
+    '-c', 'core.fsmonitor=false',
+    '-c', 'pack.windowMemory=128m',
+    '-c', 'core.packedGitLimit=128m',
+    '-c', 'pack.threads=2',
+  ];
+  if (url) {
+    const proto = /^https?:/iu.test(url) ? new URL(url).protocol.slice(0, -1) : 'file';
+    opts.push('-c', 'protocol.allow=never', '-c', `protocol.${proto}.allow=always`);
+    if (/^http:/iu.test(url)) opts.push('-c', 'http.followRedirects=false');
+  }
+  if (!attended) {
+    opts.push('-c', 'core.askPass=', '-c', 'credential.interactive=false');
+    if (url && /^https?:/iu.test(url)) opts.push('-c', `credential.${url}.interactive=false`);
+  }
+  const useTTY = attended && process.stdin.isTTY && process.stderr.isTTY;
+  const r = spawnSync(GIT_EXE, [...opts, ...args], {
+    cwd,
+    env,
+    shell: false,
+    windowsHide: true,
+    timeout: attended ? Math.max(timeoutMs, 180000) : timeoutMs,
+    maxBuffer,
+    stdio: useTTY ? ['inherit', 'pipe', 'inherit'] : ['ignore', 'pipe', 'pipe'],
+    encoding: binary ? null : 'utf8',
+  });
+  if (r.error || r.status !== 0) {
+    const stderr = (binary ? r.stderr?.toString('utf8') : r.stderr) || '';
+    const detail = stderr.trim();
+    const err = new Error(`Git ${args[0]} failed (${r.error?.code ?? r.status})${detail ? `: ${detail.split(/\r?\n/u)[0]}` : ''}`);
+    if (url && (r.error?.code === 'ENOENT' || isAuthError(detail))) {
+      err.remediation = buildAuthRemediation(url, cwd, detail || r.error?.code || `exit ${r.status}`);
+    }
+    throw err;
+  }
+  return r.stdout;
+}
+
+export function resolveLocalCheckoutRef(checkoutDir, refSpec) {
+  const out = runGit(checkoutDir, ['rev-parse', '--verify', refSpec], { attended: false, timeoutMs: 10000 }).trim();
+  if (!OID_RE.test(out)) throw new Error(`Invalid commit in local checkout ${checkoutDir}: ${out}`);
+  return out;
+}
+
+export function hasCommittedFile(storeDir, commitSha, filePath) {
+  try {
+    const entry = runGit(storeDir, ['ls-tree', '--full-tree', '-lz', commitSha, '--', filePath]).toString();
+    return /^100644 blob [0-9a-f]{40} +[0-9]+\t/u.test(entry);
+  } catch {
+    return false;
+  }
+}
+
+export function ensureGitStore(storeDir, repoUrl) {
+  const url = validateRepoUrl(repoUrl);
+  ensureDir(dirname(storeDir));
+  if (!lstatSync(storeDir, { throwIfNoEntry: false })) {
+    const tmp = mkdtempSync(join(dirname(storeDir), '.git-init-'));
+    try {
+      runGit(tmp, ['init', '--quiet', '--template=', '-b', 'unborn'], { attended: false });
+      writeFileSync(join(tmp, '.git', 'switchframe-source.json'), JSON.stringify({ repository: url }), { flag: 'wx' });
+      publishNewFolder(tmp, storeDir);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  }
+  const binding = readJson(join(storeDir, '.git', 'switchframe-source.json'), 8192);
+  if (binding.repository !== url) {
+    throw new Error(`Git store ${storeDir} belongs to ${binding.repository}, not ${url}`);
+  }
+  return storeDir;
+}
+
+export function fetchBranch(storeDir, repoUrl, branch, { attended = false, remediate } = {}) {
+  const url = validateRepoUrl(repoUrl);
+  const validBranch = validateBranch(branch);
+  ensureGitStore(storeDir, url);
+  const localRef = `refs/switchframe/${validBranch}`;
+  const args = ['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-auto-maintenance', '--depth=1', '--', url, `+refs/heads/${validBranch}:${localRef}`];
+  if (attended) {
+    let recovered = false;
+    for (;;) {
+      try {
+        runGit(storeDir, args, { attended: true, url });
+        break;
+      } catch (err) {
+        if (!recovered && err.remediation && typeof remediate === 'function') {
+          recovered = true;
+          if (remediate(err.remediation) === true) continue;
+        }
+        throw err;
+      }
+    }
+  }
+  runGit(storeDir, args, { attended: false, url });
+  const commit = runGit(storeDir, ['rev-parse', '--verify', `${localRef}^{commit}`]).trim();
+  if (!OID_RE.test(commit)) throw new Error(`Invalid commit resolved for ${validBranch}`);
+  return commit;
+}
+
+export function fetchCommit(storeDir, repoUrl, commitSha, { attended = false, remediate } = {}) {
+  const url = validateRepoUrl(repoUrl);
+  if (typeof commitSha !== 'string' || !OID_RE.test(commitSha)) {
+    throw new Error(`Expected full 40-char commit SHA, got: ${commitSha}`);
+  }
+  ensureGitStore(storeDir, url);
+  try {
+    const existing = runGit(storeDir, ['rev-parse', '--verify', `${commitSha}^{commit}`]).trim();
+    if (existing === commitSha) return commitSha;
+  } catch { /* Fetch below. */ }
+
+  const args = ['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-auto-maintenance', '--depth=1', '--', url, commitSha];
+  const tryFetch = isAttended => {
+    try {
+      runGit(storeDir, args, { attended: isAttended, url });
+    } catch {
+      runGit(storeDir, ['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-auto-maintenance', '--', url, '+refs/heads/*:refs/switchframe/heads/*'], { attended: isAttended, url });
+    }
+  };
+  if (attended) {
+    let recovered = false;
+    for (;;) {
+      try { tryFetch(true); break; }
+      catch (err) {
+        if (!recovered && err.remediation && typeof remediate === 'function') {
+          recovered = true;
+          if (remediate(err.remediation) === true) continue;
+        }
+        throw err;
+      }
+    }
+  }
+  tryFetch(false);
+  const resolved = runGit(storeDir, ['rev-parse', '--verify', `${commitSha}^{commit}`]).trim();
+  if (resolved !== commitSha) throw new Error(`Commit ${commitSha} not found in ${url}`);
+  return commitSha;
+}
+
+export function readCommittedFile(storeDir, commitSha, filePath, limit = FILE_LIMIT) {
+  const entry = runGit(storeDir, ['ls-tree', '--full-tree', '-lz', commitSha, '--', filePath]).toString();
+  const [header, name] = entry.split('\t');
+  const match = /^100644 blob ([0-9a-f]{40}) +([0-9]+)$/u.exec(header || '');
+  if (!match || name !== `${filePath}\0`) throw new Error(`Committed regular file not found: ${filePath} at ${commitSha}`);
+  const size = Number(match[2]);
+  if (size > limit) throw new Error(`Committed file exceeds size limit: ${filePath} (${size} bytes)`);
+  const bytes = runGit(storeDir, ['cat-file', 'blob', match[1]], { binary: true, maxBuffer: limit + 1024 });
+  if (bytes.length !== size) throw new Error(`Committed blob size mismatch for ${filePath}`);
+  const actualOid = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+  if (actualOid !== match[1]) throw new Error(`Committed blob OID mismatch for ${filePath}`);
+  return bytes;
+}
+
+export function listCommittedTree(storeDir, commitSha, prefix) {
+  const raw = runGit(storeDir, ['ls-tree', '-rz', commitSha, '--', prefix]).toString();
+  const entries = [];
+  for (const row of raw.split('\0').filter(Boolean)) {
+    const match = /^100644 blob ([0-9a-f]{40})\t([^\t]+)$/u.exec(row);
+    if (!match) continue;
+    entries.push({ oid: match[1], path: match[2] });
+  }
+  return entries;
+}

@@ -1,0 +1,46 @@
+name: Validate
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Public hygiene lint
+        run: node tools/hygiene-lint.mjs
+      - name: Syntax check runtime modules
+        run: |
+          for f in runtime/*.mjs; do
+            node --check "$f"
+          done
+
+  windows-qualification:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: astral-sh/setup-uv@v5
+      - name: Install uv-managed Python 3.11
+        run: uv python install 3.11
+      - name: Public hygiene lint
+        run: node tools/hygiene-lint.mjs
+      - name: Run v1 contracts & pilot runtime qualification
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "sf-ci"
+          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+          node runtime/test-pilot-runtime.mjs $tmp
+          node runtime/test-v1-contracts.mjs $tmp

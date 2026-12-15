@@ -1,0 +1,865 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  copyFileSync, createWriteStream, existsSync, linkSync, lstatSync, mkdirSync,
+  mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { createServer, get as httpGet } from 'node:http';
+import { get as httpsGet } from 'node:https';
+import { dirname, join, resolve } from 'node:path';
+import { gunzipSync } from 'node:zlib';
+import {
+  FILE_LIMIT, assertSafeRelPath, buildMinimalEnv, currentPlatform, digest, ensureDir,
+  followSlot, isProcessAlive, publishNewFolder, readInstalledSuiteSlot, readJson,
+  readRegular, resolveCachePaths, resolveContainedPath, resolveSuiteDir,
+  setBelowNormalPriority, writeJson,
+} from './store.mjs';
+
+const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
+
+// Pure-JS safe .tgz extractor (USTAR/PAX): zero subprocesses, zero postinstall scripts,
+// strict path-containment checks against traversal and symlink escape.
+export function extractTgzSafe(tgzBytesOrPath, destDir, { stripPrefix = 'package/' } = {}) {
+  const gz = Buffer.isBuffer(tgzBytesOrPath) ? tgzBytesOrPath : readFileSync(tgzBytesOrPath);
+  const tar = gunzipSync(gz);
+  ensureDir(destDir);
+  let offset = 0;
+  let paxPath = null;
+  let extractedFiles = 0;
+
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    offset += 512;
+    if (header.every(b => b === 0)) break;
+
+    const readStr = (start, len) => {
+      const slice = header.subarray(start, start + len);
+      const zero = slice.indexOf(0);
+      return slice.subarray(0, zero === -1 ? len : zero).toString('utf8');
+    };
+    const nameField = readStr(0, 100);
+    const sizeOct = readStr(124, 12).trim();
+    const typeFlag = String.fromCharCode(header[156] || 48);
+    const prefix = readStr(345, 155);
+    const size = sizeOct ? parseInt(sizeOct, 8) : 0;
+    if (!Number.isSafeInteger(size) || size < 0 || offset + size > tar.length) {
+      throw new Error(`Invalid tar entry size for ${nameField}`);
+    }
+    const content = tar.subarray(offset, offset + size);
+    offset += Math.ceil(size / 512) * 512;
+
+    if (typeFlag === 'x') {
+      // PAX extended header: extract "path=" if present.
+      const text = content.toString('utf8');
+      for (const line of text.split('\n')) {
+        const m = /^\d+ path=(.+)$/u.exec(line);
+        if (m) paxPath = m[1];
+      }
+      continue;
+    }
+    if (typeFlag === 'g') continue;
+
+    let entryPath = paxPath ?? (prefix ? `${prefix}/${nameField}` : nameField);
+    paxPath = null;
+    entryPath = entryPath.replaceAll('\\', '/').replace(/^\.\//u, '');
+    if (stripPrefix && entryPath.startsWith(stripPrefix)) {
+      entryPath = entryPath.slice(stripPrefix.length);
+    }
+    entryPath = entryPath.replace(/\/+$/u, '');
+    if (!entryPath) continue;
+
+    if (typeFlag === '5') {
+      ensureDir(resolveContainedPath(destDir, entryPath));
+      continue;
+    }
+    if (typeFlag === '2' || typeFlag === '1') {
+      throw new Error(`Symlinks/hardlinks are not permitted in prebuilt package archive: ${entryPath}`);
+    }
+    if (typeFlag === '0' || typeFlag === '\0') {
+      const target = resolveContainedPath(destDir, entryPath);
+      ensureDir(dirname(target));
+      writeFileSync(target, content);
+      extractedFiles++;
+    }
+  }
+  return { extractedFiles };
+}
+
+function downloadAndVerifyBlob(urlText, expectedSha, destBlobPath) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const parsed = new URL(urlText);
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1')) {
+      rejectPromise(new Error(`Refusing non-HTTPS remote artifact URL: ${urlText}`));
+      return;
+    }
+    const getter = parsed.protocol === 'https:' ? httpsGet : httpGet;
+    const tmp = `${destBlobPath}.dl-${process.pid}-${Date.now()}`;
+    const req = getter(parsed, { timeout: 60_000 }, res => {
+      if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        downloadAndVerifyBlob(new URL(res.headers.location, parsed).href, expectedSha, destBlobPath)
+          .then(resolvePromise, rejectPromise);
+        return;
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        rejectPromise(new Error(`Artifact download failed (${res.statusCode}): ${urlText}`));
+        return;
+      }
+      const hash = createHash('sha256');
+      let bytes = 0;
+      const out = createWriteStream(tmp, { flags: 'wx' });
+      const fail = err => {
+        out.destroy();
+        rmSync(tmp, { force: true });
+        rejectPromise(err);
+      };
+      res.on('data', chunk => {
+        bytes += chunk.length;
+        if (bytes > MAX_ARTIFACT_BYTES) {
+          res.destroy();
+          fail(new Error(`Artifact exceeds max allowed size: ${urlText}`));
+          return;
+        }
+        hash.update(chunk);
+      });
+      res.on('error', fail);
+      out.on('error', fail);
+      out.on('finish', () => {
+        const actual = hash.digest('hex');
+        if (actual !== expectedSha) {
+          rmSync(tmp, { force: true });
+          rejectPromise(new Error(`Downloaded artifact SHA-256 mismatch for ${urlText}: expected ${expectedSha}, got ${actual}`));
+          return;
+        }
+        try {
+          if (!existsSync(destBlobPath)) renameSync(tmp, destBlobPath);
+          else rmSync(tmp, { force: true });
+          resolvePromise({ bytes, source: urlText });
+        } catch (err) {
+          rmSync(tmp, { force: true });
+          rejectPromise(err);
+        }
+      });
+      res.pipe(out);
+    });
+    req.on('error', err => { rmSync(tmp, { force: true }); rejectPromise(err); });
+    req.on('timeout', () => { req.destroy(new Error(`Artifact download timeout: ${urlText}`)); });
+  });
+}
+
+function verifyFileSha256(filePath, expectedSha) {
+  const bytes = readFileSync(filePath);
+  return { ok: digest(bytes) === expectedSha, bytes };
+}
+
+function commitBlobBytes(blobsDir, expectedSha, bytes) {
+  ensureDir(blobsDir);
+  const actual = digest(bytes);
+  if (actual !== expectedSha) {
+    throw new Error(`Artifact SHA-256 mismatch: expected ${expectedSha}, got ${actual}`);
+  }
+  const dest = join(blobsDir, expectedSha);
+  if (existsSync(dest)) return dest;
+  const tmp = join(blobsDir, `.tmp-${expectedSha.slice(0, 12)}-${process.pid}-${Date.now()}`);
+  try {
+    writeFileSync(tmp, bytes, { flag: 'wx' });
+    if (!existsSync(dest)) renameSync(tmp, dest);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+  return dest;
+}
+
+function parseGhReleaseSource(src) {
+  // Format: gh-release:<owner>/<repo>@<tag>/<assetName>
+  const m = /^gh-release:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)@([A-Za-z0-9._+-]+)\/([^/\\]+)$/u.exec(src);
+  if (!m) throw new Error(`Invalid gh-release source syntax: ${src}`);
+  return { owner: m[1], repo: m[2], fullRepo: `${m[1]}/${m[2]}`, tag: m[3], asset: m[4] };
+}
+
+function downloadGhReleaseAsset(spec, expectedSha, blobsDir) {
+  const ghExe = findHostExecutable('gh');
+  if (!ghExe) throw new Error(`gh CLI not found for gh-release download (${spec.fullRepo}@${spec.tag}/${spec.asset})`);
+  const tmpDir = mkdtempSync(join(blobsDir, '.gh-rel-'));
+  try {
+    const baseEnv = buildMinimalEnv({ extraPath: [dirname(ghExe)] });
+    const dlArgs = ['release', 'download', spec.tag, '--repo', spec.fullRepo, '--pattern', spec.asset, '--dir', tmpDir, '--clobber'];
+    let r = spawnSync(ghExe, dlArgs, { env: baseEnv, windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000 });
+    if (r.error || r.status !== 0) {
+      // Retry with owner-scoped gh auth token without ever switching the machine's global active gh account.
+      const tok = spawnSync(ghExe, ['auth', 'token', '--hostname', 'github.com', '--user', spec.owner], {
+        env: baseEnv, windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000,
+      });
+      const tokenVal = (!tok.error && tok.status === 0) ? tok.stdout.trim() : '';
+      if (tokenVal) {
+        r = spawnSync(ghExe, dlArgs, {
+          env: buildMinimalEnv({ extraPath: [dirname(ghExe)], extraEnv: { GH_TOKEN: tokenVal } }),
+          windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
+        });
+      }
+    }
+    if (r.error || r.status !== 0) {
+      throw new Error(`gh release download failed (${r.error?.code ?? r.status}): ${(r.stderr || r.error?.message || '').trim()}`);
+    }
+    const downloaded = join(tmpDir, spec.asset);
+    if (!existsSync(downloaded)) throw new Error(`gh release download did not produce expected asset: ${spec.asset}`);
+    const bytes = readFileSync(downloaded);
+    const blobPath = commitBlobBytes(blobsDir, expectedSha, bytes);
+    return { blobPath, bytes: bytes.length };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+  }
+}
+
+async function acquireArtifactBlob(pkg, cachePaths, loadFootprintBytes) {
+  const { blobsDir, readOnlyDirs, simulatedReleasesDir } = cachePaths;
+  ensureDir(blobsDir);
+  const blobPath = join(blobsDir, pkg.sha256);
+
+  // 1. Local content-addressed blob cache
+  if (existsSync(blobPath)) {
+    return { blobPath, hit: 'blob-cache', bytesDownloaded: 0 };
+  }
+
+  // 2. Operator-configured read-only local/shared cacheDirs (verified by SHA-256)
+  for (const dir of readOnlyDirs) {
+    for (const candidate of [join(dir, pkg.sha256), join(dir, pkg.filename)]) {
+      if (existsSync(candidate) && lstatSync(candidate).isFile()) {
+        const { ok, bytes } = verifyFileSha256(candidate, pkg.sha256);
+        if (ok) {
+          commitBlobBytes(blobsDir, pkg.sha256, bytes);
+          return { blobPath, hit: 'local-cache-dir', bytesDownloaded: 0 };
+        }
+      }
+    }
+  }
+
+  // 3. Declared sources in order (footprint:..., gh-release:... [simulated dir first, then gh CLI], https:// / loopback http://)
+  const errors = [];
+  for (const src of pkg.sources) {
+    if (typeof src !== 'string') continue;
+    try {
+      if (src.startsWith('footprint:')) {
+        const rel = assertSafeRelPath(src.slice('footprint:'.length));
+        const bytes = loadFootprintBytes(rel);
+        commitBlobBytes(blobsDir, pkg.sha256, bytes);
+        return { blobPath, hit: 'footprint', bytesDownloaded: 0 };
+      }
+      if (src.startsWith('gh-release:')) {
+        const spec = parseGhReleaseSource(src);
+        if (simulatedReleasesDir) {
+          const simCandidates = [
+            join(simulatedReleasesDir, spec.owner, spec.repo, spec.tag, spec.asset),
+            join(simulatedReleasesDir, spec.tag, spec.asset),
+          ];
+          for (const simPath of simCandidates) {
+            if (existsSync(simPath) && lstatSync(simPath).isFile()) {
+              const { ok, bytes } = verifyFileSha256(simPath, pkg.sha256);
+              if (!ok) throw new Error(`Simulated release asset SHA-256 mismatch: ${simPath}`);
+              commitBlobBytes(blobsDir, pkg.sha256, bytes);
+              return { blobPath, hit: 'simulated-release', bytesDownloaded: 0 };
+            }
+          }
+        }
+        const dl = downloadGhReleaseAsset(spec, pkg.sha256, blobsDir);
+        return { blobPath: dl.blobPath, hit: 'gh-release', bytesDownloaded: dl.bytes };
+      }
+      if (/^https?:\/\//iu.test(src)) {
+        const dl = await downloadAndVerifyBlob(src, pkg.sha256, blobPath);
+        return { blobPath, hit: 'remote', bytesDownloaded: dl.bytes };
+      }
+    } catch (err) {
+      errors.push(`${src}: ${err.message}`);
+    }
+  }
+  throw new Error(`Unable to acquire artifact ${pkg.name} (${pkg.filename}, ${pkg.sha256.slice(0, 12)}): ${errors.join('; ') || 'no valid sources'}`);
+}
+
+export function findHostExecutable(kind) {
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const userProfile = process.env.USERPROFILE || process.env.HOME || '';
+  const pf = process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files';
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  if (kind === 'node') return process.execPath;
+  if (kind === 'gh') {
+    const candidates = process.platform === 'win32' ? [
+      join(pf, 'GitHub CLI', 'gh.exe'),
+      join(pf86, 'GitHub CLI', 'gh.exe'),
+      join(localAppData, 'Microsoft', 'WinGet', 'Links', 'gh.exe'),
+    ] : ['/usr/local/bin/gh', '/usr/bin/gh'];
+    for (const c of candidates) { if (c && existsSync(c)) return c; }
+    return null;
+  }
+  if (kind === 'uv') {
+    const candidates = process.platform === 'win32' ? [
+      join(localAppData, 'Microsoft', 'WinGet', 'Links', 'uv.exe'),
+      join(userProfile, '.local', 'bin', 'uv.exe'),
+      join(userProfile, '.cargo', 'bin', 'uv.exe'),
+    ] : ['/usr/local/bin/uv', '/usr/bin/uv', join(userProfile, '.local', 'bin', 'uv')];
+    for (const c of candidates) { if (c && existsSync(c)) return c; }
+    return null;
+  }
+  if (kind === 'python') {
+    const candidates = process.platform === 'win32' ? [
+      join(localAppData, 'Programs', 'Python', 'Python312', 'python.exe'),
+      join(localAppData, 'Programs', 'Python', 'Python311', 'python.exe'),
+      join(localAppData, 'Programs', 'Python', 'Python313', 'python.exe'),
+      join(pf, 'Python311', 'python.exe'),
+      join(pf, 'Python312', 'python.exe'),
+    ] : ['/usr/bin/python3', '/usr/local/bin/python3'];
+    for (const c of candidates) { if (c && existsSync(c)) return c; }
+    // Also check uv-managed python installs under %APPDATA%\uv\python
+    if (process.platform === 'win32' && process.env.APPDATA) {
+      const uvPyRoot = join(process.env.APPDATA, 'uv', 'python');
+      if (existsSync(uvPyRoot)) {
+        for (const entry of readdirSync(uvPyRoot)) {
+          const p = join(uvPyRoot, entry, 'python.exe');
+          if (existsSync(p)) return p;
+        }
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
+function materializePythonWheelEnv(pendingDir, wheelSpecs, envSpec = {}) {
+  const wheelhouse = ensureDir(join(pendingDir, '.wheelhouse'));
+  const wheelPaths = [];
+  for (const { pkg, blobPath } of wheelSpecs) {
+    const dst = join(wheelhouse, pkg.filename);
+    try { linkSync(blobPath, dst); } catch { copyFileSync(blobPath, dst); }
+    wheelPaths.push(dst);
+  }
+  const venvDir = join(pendingDir, 'venv');
+  const venvPython = process.platform === 'win32'
+    ? join(venvDir, 'Scripts', 'python.exe')
+    : join(venvDir, 'bin', 'python');
+
+  const uvExe = findHostExecutable('uv');
+  if (!uvExe) {
+    throw new Error('uv is required to manage Python environments (install via: winget install --id astral-sh.uv -e)');
+  }
+  const pyVersion = typeof envSpec.pythonVersion === 'string' && /^[0-9]+(\.[0-9]+){0,2}$/u.test(envSpec.pythonVersion)
+    ? envSpec.pythonVersion
+    : '3.11';
+  const env = buildMinimalEnv({ extraPath: [dirname(uvExe)] });
+
+  // Prefer uv-managed standalone Python (matching copilot-extensions); uv caches it once per machine.
+  let v = spawnSync(uvExe, ['venv', '--quiet', '--no-project', '--python', pyVersion, '--python-preference', 'only-managed', venvDir], {
+    cwd: pendingDir, env, windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
+  });
+  if (v.error || v.status !== 0) {
+    // Allow managed preference fallback if host policy restricts downloads in an offline test environment.
+    v = spawnSync(uvExe, ['venv', '--quiet', '--no-project', '--python', pyVersion, '--python-preference', 'managed', venvDir], {
+      cwd: pendingDir, env, windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
+    });
+  }
+  if (v.error || v.status !== 0) {
+    throw new Error(`uv venv (Python ${pyVersion}) failed: ${(v.stderr || v.error?.message || '').trim()}`);
+  }
+  if (wheelPaths.length) {
+    const inst = spawnSync(uvExe, [
+      'pip', 'install', '--quiet', '--offline', '--no-index', '--no-deps',
+      '--find-links', wheelhouse, '--no-build', '--link-mode=hardlink',
+      '--python', venvPython, ...wheelPaths,
+    ], {
+      cwd: pendingDir, env, windowsHide: true, shell: false, encoding: 'utf8', timeout: 45_000,
+    });
+    if (inst.error || inst.status !== 0) {
+      throw new Error(`uv offline wheel install failed: ${(inst.stderr || inst.error?.message || '').trim()}`);
+    }
+  }
+
+  rmSync(wheelhouse, { recursive: true, force: true });
+  return { entrypointExe: venvPython, pythonVersion: pyVersion, managedBy: 'uv' };
+}
+
+function materializeNodePackagesEnv(pendingDir, pkgSpecs) {
+  const nmDir = ensureDir(join(pendingDir, 'node_modules'));
+  let extractedFiles = 0;
+  for (const { pkg, blobPath } of pkgSpecs) {
+    const pkgDest = resolveContainedPath(nmDir, pkg.name);
+    const r = extractTgzSafe(blobPath, pkgDest, { stripPrefix: 'package/' });
+    extractedFiles += r.extractedFiles;
+  }
+  return { nodeModulesDir: nmDir, extractedFiles };
+}
+
+export async function provisionSuiteEnvironments(root, cfg, decodedSuite, loadFootprintBytes, platform = currentPlatform()) {
+  const t0 = performance.now();
+  const cachePaths = resolveCachePaths(root, cfg);
+  ensureDir(cachePaths.blobsDir);
+  ensureDir(cachePaths.envsDir);
+
+  const envDirs = {};
+  const blobShas = new Set();
+  const stats = { envHits: 0, envBuilds: 0, blobHits: 0, blobMisses: 0, bytesDownloaded: 0, durationMs: 0 };
+
+  for (const [envName, envSpec] of Object.entries(decodedSuite.environments || {})) {
+    const envDir = join(cachePaths.envsDir, envSpec.shortHash);
+    const readyPath = join(envDir, '.ready.json');
+    if (existsSync(readyPath)) {
+      try {
+        const ready = readJson(readyPath, 32768);
+        if (ready && ready.envHash === envSpec.envHash) {
+          envDirs[envName] = envDir;
+          stats.envHits++;
+          for (const sha of (ready.blobShas || [])) blobShas.add(sha);
+          continue;
+        }
+      } catch { /* Rebuild if marker is unreadable. */ }
+    }
+
+    // Acquire locked blobs with bounded concurrency (max 3 workers).
+    const acquired = [];
+    const queue = [...envSpec.packages];
+    const workerCount = Math.min(3, Math.max(1, queue.length));
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (queue.length) {
+        const pkg = queue.shift();
+        const res = await acquireArtifactBlob(pkg, cachePaths, loadFootprintBytes);
+        if (res.hit === 'blob-cache' || res.hit === 'local-cache-dir') stats.blobHits++;
+        else stats.blobMisses++;
+        stats.bytesDownloaded += res.bytesDownloaded;
+        blobShas.add(pkg.sha256);
+        acquired.push({ pkg, blobPath: res.blobPath });
+      }
+    }));
+
+    const pending = mkdtempSync(join(cachePaths.envsDir, '.tmp-env-'));
+    try {
+      setBelowNormalPriority();
+      let details = {};
+      if (envSpec.kind === 'python-wheels') {
+        details = materializePythonWheelEnv(pending, acquired, envSpec);
+      } else if (envSpec.kind === 'node-packages') {
+        details = materializeNodePackagesEnv(pending, acquired);
+      } else if (envSpec.kind === 'archive') {
+        const out = ensureDir(join(pending, 'archive'));
+        for (const { blobPath } of acquired) extractTgzSafe(blobPath, out, { stripPrefix: '' });
+        details = { archiveDir: out };
+      } else {
+        throw new Error(`Unsupported environment kind: ${envSpec.kind}`);
+      }
+      writeJson(join(pending, '.ready.json'), {
+        format: 1,
+        envHash: envSpec.envHash,
+        shortHash: envSpec.shortHash,
+        kind: envSpec.kind,
+        platform,
+        createdAt: new Date().toISOString(),
+        blobShas: acquired.map(a => a.pkg.sha256),
+        packages: acquired.map(a => ({ name: a.pkg.name, version: a.pkg.version ?? null, sha256: a.pkg.sha256 })),
+        details,
+      });
+      publishNewFolder(pending, envDir);
+      envDirs[envName] = envDir;
+      stats.envBuilds++;
+    } finally {
+      rmSync(pending, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+    }
+  }
+
+  stats.durationMs = Math.round(performance.now() - t0);
+  return { envDirs, blobShas: [...blobShas], stats };
+}
+
+export function linkSlotEnvironments(slotDir, decodedSuite, envDirs) {
+  // For node-packages environments, attach a Windows directory junction (no admin needed!)
+  // or POSIX symlink at <slotDir>/node_modules -> <envDir>/node_modules so Node ESM imports
+  // resolve natively with zero NODE_PATH environment variables.
+  const nodeEnvNames = new Set(
+    decodedSuite.apps
+      .filter(a => a.environment && decodedSuite.environments[a.environment]?.kind === 'node-packages')
+      .map(a => a.environment),
+  );
+  for (const envName of nodeEnvNames) {
+    const envDir = envDirs[envName];
+    if (!envDir) continue;
+    const nmSource = join(envDir, 'node_modules');
+    if (!existsSync(nmSource)) continue;
+    const slotLink = nodeEnvNames.size === 1
+      ? join(slotDir, 'node_modules')
+      : join(slotDir, '.envs', envName, 'node_modules');
+    ensureDir(dirname(slotLink));
+    if (!existsSync(slotLink)) {
+      symlinkSync(nmSource, slotLink, process.platform === 'win32' ? 'junction' : 'dir');
+    }
+  }
+}
+
+function safeRemovePath(target, deferred) {
+  try {
+    rmSync(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 30 });
+    return true;
+  } catch (err) {
+    deferred.push({ path: target, reason: err.code || err.message });
+    return false;
+  }
+}
+
+function dirSizeBytes(dir) {
+  let total = 0;
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) total += dirSizeBytes(full);
+      else if (entry.isFile()) total += statSync(full).size;
+    }
+  } catch { /* Best-effort accounting. */ }
+  return total;
+}
+
+// Automatic safe garbage collection: purges obsolete manager/suite slots outside the
+// recovery window, unreferenced shared environments, and expired/LRU-exceeded blobs,
+// while strictly preserving active, last-known-good, and live-attested in-use footprints.
+export function runGarbageCollection(root, cfg) {
+  const cachePaths = resolveCachePaths(root, cfg);
+  const protectedEnvs = new Set();
+  const protectedBlobs = new Set();
+  const removed = { managerSlots: [], suiteSlots: [], envs: [], blobs: [], peerFiles: [] };
+  const deferred = [];
+  let reclaimedBytes = 0;
+
+  // 1. Prune obsolete Switchframe manager slots (keep active + keepManagerSlots newest).
+  const mgrVersionsDir = join(root, 'versions');
+  if (existsSync(mgrVersionsDir)) {
+    const currentMgr = existsSync(join(root, 'current-manager.json'))
+      ? readJson(join(root, 'current-manager.json'), 8192)
+      : null;
+    const entries = readdirSync(mgrVersionsDir, { withFileTypes: true })
+      .filter(e => e.isDirectory() && !e.name.startsWith('.'))
+      .map(e => ({ name: e.name, full: join(mgrVersionsDir, e.name), mtimeMs: statSync(join(mgrVersionsDir, e.name)).mtimeMs }))
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const keep = new Set([currentMgr?.version, currentMgr?.previousVersion].filter(Boolean));
+    for (const e of entries.slice(0, Math.max(1, cachePaths.keepManagerSlots))) keep.add(e.name);
+    for (const e of entries) {
+      if (keep.has(e.name)) continue;
+      const bytes = dirSizeBytes(e.full);
+      if (safeRemovePath(e.full, deferred)) {
+        removed.managerSlots.push(e.name);
+        reclaimedBytes += bytes;
+      }
+    }
+  }
+
+  // 2. Per-suite slot retention & live peer attestation scan.
+  for (const [id, policy] of Object.entries(cfg.suites || {})) {
+    const suiteDir = resolveSuiteDir(root, id, policy);
+    if (!existsSync(suiteDir)) continue;
+    const keepSlotNames = new Set();
+    const ptrPath = join(suiteDir, 'current.json');
+    if (existsSync(ptrPath)) {
+      try {
+        const ptr = readJson(ptrPath, 16384);
+        if (ptr.slotId) keepSlotNames.add(ptr.slotId);
+        if (ptr.revision) {
+          keepSlotNames.add(ptr.revision);
+          keepSlotNames.add(ptr.revision.slice(0, 16));
+        }
+        if (ptr.lastKnownGood) keepSlotNames.add(ptr.lastKnownGood);
+      } catch { /* Keep scanning. */ }
+    }
+    // Protect any slot attested by a live peer heartbeat, and prune obsolete dead retired peer files.
+    const peersDir = join(suiteDir, 'runtime', 'peers');
+    if (existsSync(peersDir)) {
+      const deadPeersByApp = new Map();
+      for (const file of readdirSync(peersDir)) {
+        if (!file.endsWith('.json')) continue;
+        const fullPeer = join(peersDir, file);
+        try {
+          const peer = readJson(fullPeer, 16384);
+          if (peer && isProcessAlive(peer.pid)) {
+            if (peer.slotId) keepSlotNames.add(peer.slotId);
+            if (peer.revision) {
+              keepSlotNames.add(peer.revision);
+              keepSlotNames.add(peer.revision.slice(0, 16));
+            }
+          } else if (peer) {
+            const appKey = peer.appId || 'unknown';
+            if (!deadPeersByApp.has(appKey)) deadPeersByApp.set(appKey, []);
+            deadPeersByApp.get(appKey).push({ file, full: fullPeer, gen: Number(peer.generation || 0), size: statSync(fullPeer).size });
+          }
+        } catch { /* Ignore unreadable peer file. */ }
+      }
+      // Keep the newest 2 retired/dead peer records per app for diagnostics; prune older ones.
+      for (const list of deadPeersByApp.values()) {
+        list.sort((a, b) => b.gen - a.gen);
+        for (const stale of list.slice(2)) {
+          if (safeRemovePath(stale.full, deferred)) {
+            removed.peerFiles.push(`${id}/${stale.file}`);
+            reclaimedBytes += stale.size;
+          }
+        }
+      }
+    }
+    const legacyHb = join(suiteDir, 'runtime', 'heartbeat.json');
+    if (existsSync(legacyHb)) {
+      try {
+        const hb = readJson(legacyHb, 16384);
+        if (hb && isProcessAlive(hb.pid) && hb.servingRevision) {
+          keepSlotNames.add(hb.servingRevision);
+          keepSlotNames.add(hb.servingRevision.slice(0, 16));
+        }
+      } catch { /* Ignore. */ }
+    }
+
+    for (const container of ['v', 'versions']) {
+      const vDir = join(suiteDir, container);
+      if (!existsSync(vDir)) continue;
+      const slots = readdirSync(vDir, { withFileTypes: true })
+        .filter(e => e.isDirectory() && !e.name.startsWith('.'))
+        .map(e => ({ name: e.name, full: join(vDir, e.name), mtimeMs: statSync(join(vDir, e.name)).mtimeMs }))
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const s of slots.slice(0, Math.max(1, cachePaths.keepSlots))) keepSlotNames.add(s.name);
+      for (const s of slots) {
+        if (keepSlotNames.has(s.name)) {
+          // Record referenced shared environments and blobs from this protected slot.
+          const metaPath = join(s.full, 'metadata.json');
+          if (existsSync(metaPath)) {
+            try {
+              const meta = readJson(metaPath, 32768);
+              for (const dir of Object.values(meta.envDirs || {})) {
+                protectedEnvs.add(resolve(dir).toLowerCase());
+              }
+              for (const sha of (meta.blobShas || [])) protectedBlobs.add(sha);
+            } catch { /* Ignore. */ }
+          }
+          continue;
+        }
+        const bytes = dirSizeBytes(s.full);
+        if (safeRemovePath(s.full, deferred)) {
+          removed.suiteSlots.push(`${id}/${container}/${s.name}`);
+          reclaimedBytes += bytes;
+        }
+      }
+    }
+  }
+
+  // 3. Purge unreferenced shared environments under envsDir.
+  if (existsSync(cachePaths.envsDir)) {
+    for (const entry of readdirSync(cachePaths.envsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const full = join(cachePaths.envsDir, entry.name);
+      if (protectedEnvs.has(resolve(full).toLowerCase())) {
+        const readyPath = join(full, '.ready.json');
+        if (existsSync(readyPath)) {
+          try {
+            const ready = readJson(readyPath, 32768);
+            for (const sha of (ready.blobShas || [])) protectedBlobs.add(sha);
+          } catch { /* Ignore. */ }
+        }
+        continue;
+      }
+      const bytes = dirSizeBytes(full);
+      if (safeRemovePath(full, deferred)) {
+        removed.envs.push(entry.name);
+        reclaimedBytes += bytes;
+      }
+    }
+  }
+
+  // 4. Purge expired and LRU-exceeded unreferenced blobs under blobsDir.
+  if (existsSync(cachePaths.blobsDir)) {
+    const cutoffMs = Date.now() - cachePaths.maxBlobAgeDays * 86_400_000;
+    const allBlobs = [];
+    let totalBytes = 0;
+    for (const entry of readdirSync(cachePaths.blobsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.name.startsWith('.')) continue;
+      const full = join(cachePaths.blobsDir, entry.name);
+      const st = statSync(full);
+      totalBytes += st.size;
+      allBlobs.push({ name: entry.name, full, size: st.size, mtimeMs: st.mtimeMs, protected: protectedBlobs.has(entry.name) });
+    }
+    // Age-based purge of unreferenced blobs first.
+    const remaining = [];
+    for (const b of allBlobs) {
+      if (!b.protected && b.mtimeMs < cutoffMs) {
+        if (safeRemovePath(b.full, deferred)) {
+          removed.blobs.push(b.name);
+          reclaimedBytes += b.size;
+          totalBytes -= b.size;
+          continue;
+        }
+      }
+      remaining.push(b);
+    }
+    // LRU eviction of unreferenced blobs if still over maxBlobBytes.
+    if (totalBytes > cachePaths.maxBlobBytes) {
+      const evictable = remaining.filter(b => !b.protected).sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const b of evictable) {
+        if (totalBytes <= cachePaths.maxBlobBytes) break;
+        if (safeRemovePath(b.full, deferred)) {
+          removed.blobs.push(b.name);
+          reclaimedBytes += b.size;
+          totalBytes -= b.size;
+        }
+      }
+    }
+  }
+
+  return {
+    event: 'gc-complete',
+    ranAt: new Date().toISOString(),
+    removed,
+    deferred,
+    reclaimedBytes,
+    protectedEnvCount: protectedEnvs.size,
+    protectedBlobCount: protectedBlobs.size,
+  };
+}
+
+export function resolveAppLaunch(suiteDir, snap, app, extraArgs = []) {
+  const dataDir = ensureDir(join(suiteDir, 'state', app.dataSubdir || app.id));
+  const runtimeDir = ensureDir(join(suiteDir, 'runtime'));
+  const entrypoint = resolveContainedPath(snap.slotDir, app.entrypoint);
+  const envDir = app.environment ? (snap.envDirs?.[app.environment] ?? null) : null;
+  const envSpec = app.environment ? snap.environments?.[app.environment] : null;
+
+  let exe = process.execPath;
+  if (envSpec?.kind === 'python-wheels' && envDir) {
+    exe = process.platform === 'win32'
+      ? join(envDir, 'venv', 'Scripts', 'python.exe')
+      : join(envDir, 'venv', 'bin', 'python');
+  } else if (app.runtime === 'python') {
+    exe = findHostExecutable('python');
+    if (!exe) throw new Error(`Python runtime not found for app ${app.id}`);
+  } else if (app.runtime === 'node') {
+    exe = process.execPath;
+  }
+
+  const launchArgs = [
+    entrypoint,
+    ...app.args,
+    '--slot-dir', snap.slotDir,
+    '--data-dir', dataDir,
+    '--runtime-dir', runtimeDir,
+    '--selection-file', join(suiteDir, 'current.json'),
+    '--generation', String(snap.generation ?? 1),
+    ...(envDir ? ['--env-dir', envDir] : []),
+    ...extraArgs,
+  ];
+  const env = buildMinimalEnv({ extraPath: [dirname(exe)] });
+  return { exe, args: launchArgs, env, dataDir, runtimeDir, envDir };
+}
+
+export function runSuiteAppCommand(suiteDir, appId, extraArgs = [], { cwd = process.cwd() } = {}) {
+  const snap = readInstalledSuiteSlot(suiteDir);
+  if (!snap) {
+    return { status: 'awaiting-footprint', suiteDir, exitCode: 1 };
+  }
+  if (snap.format !== 'suite-v1') {
+    return { status: 'ready', exitCode: 0, legacy: runSuiteCommand(suiteDir) };
+  }
+  const app = snap.apps.find(a => a.id === appId || a.commands.includes(appId));
+  if (!app) throw new Error(`Unknown command or app "${appId}" in suite ${snap.suiteId}`);
+  const launch = resolveAppLaunch(suiteDir, snap, app, extraArgs);
+  const r = spawnSync(launch.exe, launch.args, {
+    cwd,
+    env: launch.env,
+    windowsHide: true,
+    shell: false,
+    stdio: 'inherit',
+  });
+  if (r.error) throw r.error;
+  return { status: 'executed', appId: app.id, generation: snap.generation, revision: snap.revision, exitCode: r.status ?? 0 };
+}
+
+// Fixed, inspectable suite application using Switchframe's shared followSlot helper.
+// Automatically observes immutable suite slot changes without user or agent prodding,
+// serves live HTTP queries on loopback, and writes a dated serving heartbeat.
+export async function serveSuiteApp(suiteDir, { intervalMs = 10000, heartbeatMs = 60000, maxLifetimeMs = 0 } = {}) {
+  const runtimeDir = ensureDir(join(suiteDir, 'runtime'));
+  const heartbeatPath = join(runtimeDir, 'heartbeat.json');
+  const portPath = join(runtimeDir, 'port.json');
+  const startedAt = new Date().toISOString();
+  let requestsServed = 0;
+  let switches = 0;
+
+  const snapshotPayload = (snap, err) => ({
+    pid: process.pid,
+    startedAt,
+    observedAt: new Date().toISOString(),
+    suiteId: snap?.suiteId ?? null,
+    servingRevision: snap?.revision ?? null,
+    commit: snap?.commit ?? null,
+    installedByManager: snap?.installedByManager ?? null,
+    slotDir: snap?.slotDir ?? null,
+    format: snap?.format ?? null,
+    items: snap?.items ?? [],
+    switches,
+    requestsServed,
+    error: err,
+  });
+
+  function writeHeartbeat(snap, err) {
+    try { writeJson(heartbeatPath, snapshotPayload(snap, err)); } catch { /* Best-effort heartbeat. */ }
+  }
+
+  const feed = followSlot(suiteDir, {
+    intervalMs,
+    onUpdate(next, prev) {
+      if (prev && prev.revision !== next.revision) switches++;
+      writeHeartbeat(next, null);
+    },
+  });
+
+  const server = createServer((req, res) => {
+    const snap = feed.current;
+    requestsServed++;
+    const body = JSON.stringify(snapshotPayload(snap, feed.error));
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(body);
+  });
+
+  await new Promise((resolvePromise, rejectPromise) => {
+    server.once('error', rejectPromise);
+    server.listen(0, '127.0.0.1', resolvePromise);
+  });
+
+  const port = server.address().port;
+  writeJson(portPath, { pid: process.pid, host: '127.0.0.1', port, startedAt });
+  writeHeartbeat(feed.current, feed.error);
+
+  const hbTimer = setInterval(() => writeHeartbeat(feed.current, feed.error), heartbeatMs);
+  hbTimer.unref();
+
+  const stop = () => new Promise(resolvePromise => {
+    clearInterval(hbTimer);
+    feed.close();
+    server.close(() => resolvePromise());
+  });
+
+  if (maxLifetimeMs > 0) {
+    const endTimer = setTimeout(() => { stop().then(() => process.exit(0)); }, maxLifetimeMs);
+    endTimer.unref();
+  }
+
+  process.on('SIGTERM', () => { stop().then(() => process.exit(0)); });
+  process.on('SIGINT', () => { stop().then(() => process.exit(0)); });
+
+  return { port, stop, feed };
+}
+
+export function runSuiteCommand(suiteDir) {
+  const snap = readInstalledSuiteSlot(suiteDir);
+  if (!snap) {
+    return { status: 'awaiting-footprint', suiteDir, servingRevision: null, items: [] };
+  }
+  return {
+    status: 'ready',
+    suiteId: snap.suiteId,
+    generation: snap.generation ?? 1,
+    servingRevision: snap.revision,
+    commit: snap.commit,
+    installedByManager: snap.installedByManager,
+    slotDir: snap.slotDir,
+    format: snap.format,
+    apps: snap.apps?.map(a => ({ id: a.id, kind: a.kind, commands: a.commands })) ?? [],
+    items: snap.items,
+  };
+}
+

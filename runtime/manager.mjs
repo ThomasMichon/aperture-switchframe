@@ -1,0 +1,1995 @@
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync,
+  readFileSync, rmSync, statSync, watch as fsWatch, writeFileSync,
+} from 'node:fs';
+import { createConnection, createServer as createNetServer } from 'node:net';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  fetchBranch, fetchCommit, hasCommittedFile, listCommittedTree,
+  readCommittedFile, resolveLocalCheckoutRef, validateBranch, validateRepoUrl,
+} from './git.mjs';
+import {
+  CATALOG_LIMIT, DEFAULT_CONFIG_POLL_MS, FILE_LIMIT, MANIFEST_LIMIT, STAGE_BUDGETS,
+  assertSafeRelPath, buildMinimalEnv, checkCatalogNames, currentPlatform, decodeCatalog,
+  decodeFootprint, decodeSuiteManifest, defaultRoot, defaultSuiteInstallRoot, digest,
+  ensureDir, installImmutableSlot, isProcessAlive, normalizeLocalPath,
+  readInstalledSuiteSlot, readJson, readRegular, replaceFile, resolveCachePaths,
+  resolveContainedPath, resolveSuiteDir, setBelowNormalPriority, supervisorPipePath,
+  verifyManagerSlot, withSingleFlightLock, writeJson,
+} from './store.mjs';
+import {
+  findHostExecutable, linkSlotEnvironments, provisionSuiteEnvironments, resolveAppLaunch, runGarbageCollection,
+} from './suite-app.mjs';
+
+export const RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'manager.mjs', 'store.mjs', 'suite-app.mjs'];
+const SUITE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
+const TASK_NAME_RE = /^[A-Za-z0-9._-]{1,80}$/u;
+const OID_RE = /^[0-9a-f]{40}$/u;
+
+// Bootstrap-only environment variable parameter resolution.
+// Persistent Switchframe and suite configuration never reads environment variables.
+export function resolveBootstrapParams(positional, flags, env = process.env) {
+  const boolEnv = name => /^(1|true|yes)$/iu.test(String(env[name] || '').trim());
+  const configPath = positional[0] || flags.config || env.SWITCHFRAME_BOOTSTRAP_CONFIG || null;
+  const root = flags.root
+    ? normalizeLocalPath(flags.root)
+    : (env.SWITCHFRAME_BOOTSTRAP_ROOT ? normalizeLocalPath(env.SWITCHFRAME_BOOTSTRAP_ROOT) : defaultRoot());
+  const registerSchedule = flags['no-schedule'] !== undefined
+    ? !flags['no-schedule']
+    : !boolEnv('SWITCHFRAME_BOOTSTRAP_NO_SCHEDULE');
+  const allowUac = flags['no-uac'] !== undefined
+    ? !flags['no-uac']
+    : !boolEnv('SWITCHFRAME_BOOTSTRAP_NO_UAC');
+  const attended = flags.unattended !== undefined
+    ? !flags.unattended
+    : !boolEnv('SWITCHFRAME_BOOTSTRAP_UNATTENDED');
+  const versionLabel = typeof flags.version === 'string'
+    ? flags.version
+    : (env.SWITCHFRAME_BOOTSTRAP_VERSION || null);
+  return { configPath, root, registerSchedule, allowUac, attended, versionLabel };
+}
+
+export function buildVersionId(filesMap) {
+  const names = Object.keys(filesMap).sort();
+  const composite = names.map(n => `${n}:${digest(filesMap[n])}`).join('\n');
+  return `sf-${digest(Buffer.from(composite)).slice(0, 12)}`;
+}
+
+export function validateConfig(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Config must be a JSON object');
+  const suites = raw.suites;
+  if (!suites || typeof suites !== 'object' || Array.isArray(suites) || !Object.keys(suites).length) {
+    throw new Error('Config must declare at least one suite under "suites"');
+  }
+  const validatedSuites = {};
+  for (const [id, policy] of Object.entries(suites)) {
+    if (!SUITE_ID_RE.test(id)) throw new Error(`Invalid suite ID: ${id}`);
+    if (!policy || typeof policy !== 'object' || Array.isArray(policy)) throw new Error(`Invalid policy for suite ${id}`);
+    const installRoot = policy.installRoot ? { installRoot: normalizeLocalPath(policy.installRoot) } : {};
+    const mode = policy.mode;
+    if (mode === 'git-main') {
+      validatedSuites[id] = { mode, repo: validateRepoUrl(policy.repo), branch: validateBranch(policy.branch ?? 'main'), ...installRoot };
+    } else if (mode === 'git-pin') {
+      if (!policy.pin || typeof policy.pin !== 'object') throw new Error(`Suite ${id} git-pin requires "pin" object`);
+      validatedSuites[id] = {
+        mode,
+        repo: validateRepoUrl(policy.repo),
+        pin: {
+          repo: validateRepoUrl(policy.pin.repo),
+          branch: validateBranch(policy.pin.branch ?? 'main'),
+          file: typeof policy.pin.file === 'string' && /^[a-z0-9._/-]{1,128}$/iu.test(policy.pin.file) ? policy.pin.file : 'suite-commit.txt',
+        },
+        ...installRoot,
+      };
+    } else if (mode === 'local-pin') {
+      if (!policy.pinCheckout) throw new Error(`Suite ${id} local-pin requires "pinCheckout" path`);
+      validatedSuites[id] = {
+        mode,
+        repo: validateRepoUrl(policy.repo),
+        pinCheckout: normalizeLocalPath(policy.pinCheckout),
+        pinBranch: policy.pinBranch === 'HEAD' || !policy.pinBranch ? 'HEAD' : validateBranch(policy.pinBranch),
+        pinFile: typeof policy.pinFile === 'string' && /^[a-z0-9._/-]{1,128}$/iu.test(policy.pinFile) ? policy.pinFile : 'suite-commit.txt',
+        readWorkingTree: Boolean(policy.readWorkingTree),
+        ...installRoot,
+      };
+    } else if (mode === 'local-dev') {
+      validatedSuites[id] = {
+        mode,
+        ...(policy.repo ? { repo: validateRepoUrl(policy.repo) } : {}),
+        lane: 'dev',
+        ...(policy.folder ? { folder: normalizeLocalPath(policy.folder) } : {}),
+        ...installRoot,
+      };
+    } else if (mode === 'local-folder') {
+      validatedSuites[id] = { mode, folder: normalizeLocalPath(policy.folder), ...installRoot };
+    } else {
+      throw new Error(`Unsupported suite mode "${mode}" for ${id}`);
+    }
+  }
+
+  let product = null;
+  if (raw.product) {
+    const p = raw.product;
+    if (p.mode === 'git-main') {
+      product = { mode: 'git-main', repo: validateRepoUrl(p.repo), branch: validateBranch(p.branch ?? 'main') };
+    } else if (p.mode === 'git-pin') {
+      if (!p.pin || typeof p.pin !== 'object') throw new Error('Product git-pin requires "pin" object');
+      product = {
+        mode: 'git-pin',
+        repo: validateRepoUrl(p.repo),
+        pin: {
+          repo: validateRepoUrl(p.pin.repo),
+          branch: validateBranch(p.pin.branch ?? 'main'),
+          file: typeof p.pin.file === 'string' && /^[a-z0-9._/-]{1,128}$/iu.test(p.pin.file) ? p.pin.file : 'product-commit.txt',
+        },
+      };
+    } else if (p.mode === 'local-folder') {
+      product = { mode: 'local-folder', folder: normalizeLocalPath(p.folder) };
+    } else {
+      throw new Error(`Unsupported product mode: ${p.mode}`);
+    }
+  }
+
+  const rawCadence = raw.cadenceMinutes ?? 240;
+  if (!Number.isSafeInteger(rawCadence) || rawCadence < 1 || rawCadence > 1440) {
+    throw new Error('cadenceMinutes must be an integer between 60 (1 hour) and 1440 (24 hours); default is 240 (4 hours)');
+  }
+  const cadenceMinutes = Math.max(60, rawCadence);
+  const configPollMinutes = raw.configPollMinutes === undefined ? 30 : raw.configPollMinutes;
+  if (!Number.isSafeInteger(configPollMinutes) || configPollMinutes < 1 || configPollMinutes > 1440) {
+    throw new Error('configPollMinutes must be an integer between 1 and 1440 (default 30)');
+  }
+  const taskName = raw.taskName ?? 'Aperture-Switchframe-Supervisor';
+  if (typeof taskName !== 'string' || !TASK_NAME_RE.test(taskName)) {
+    throw new Error(`Invalid taskName: ${taskName}`);
+  }
+  const taskMode = raw.taskMode === 'reconcile' ? 'reconcile' : 'supervisor';
+
+  let cache = { autoGc: true };
+  if (raw.cache && typeof raw.cache === 'object' && !Array.isArray(raw.cache)) {
+    cache = {
+      autoGc: raw.cache.autoGc !== false,
+      ...(raw.cache.blobsDir ? { blobsDir: normalizeLocalPath(raw.cache.blobsDir) } : {}),
+      ...(raw.cache.envsDir ? { envsDir: normalizeLocalPath(raw.cache.envsDir) } : {}),
+      ...(Array.isArray(raw.cache.readOnlyDirs) ? { readOnlyDirs: raw.cache.readOnlyDirs.map(normalizeLocalPath) } : {}),
+      ...(raw.cache.simulatedReleasesDir ? { simulatedReleasesDir: normalizeLocalPath(raw.cache.simulatedReleasesDir) } : {}),
+      ...(Number.isSafeInteger(raw.cache.maxBlobBytes) && raw.cache.maxBlobBytes > 0 ? { maxBlobBytes: raw.cache.maxBlobBytes } : {}),
+      ...(Number.isSafeInteger(raw.cache.maxBlobAgeDays) && raw.cache.maxBlobAgeDays >= 0 ? { maxBlobAgeDays: raw.cache.maxBlobAgeDays } : {}),
+      ...(Number.isSafeInteger(raw.cache.keepSlots) && raw.cache.keepSlots >= 1 ? { keepSlots: raw.cache.keepSlots } : {}),
+      ...(Number.isSafeInteger(raw.cache.keepManagerSlots) && raw.cache.keepManagerSlots >= 1 ? { keepManagerSlots: raw.cache.keepManagerSlots } : {}),
+    };
+  }
+
+  return { format: 1, product, suites: validatedSuites, cadenceMinutes, configPollMinutes, taskName, taskMode, cache };
+}
+
+function writeStableEntryStubs(root, nodeExe) {
+  const binDir = ensureDir(join(root, 'bin'));
+  const dispatchPath = join(binDir, 'dispatch.mjs');
+  const srcDispatch = fileURLToPath(new URL('./dispatch.mjs', import.meta.url));
+  if (!existsSync(dispatchPath)) {
+    replaceFile(dispatchPath, readRegular(srcDispatch, FILE_LIMIT));
+  }
+  const ps1Path = join(binDir, 'switchframe.ps1');
+  if (!existsSync(ps1Path)) {
+    const ps1 = [
+      '$ErrorActionPreference = "Stop"',
+      `$node = "${nodeExe.replaceAll('"', '`"')}"`,
+      '$dispatch = Join-Path $PSScriptRoot "dispatch.mjs"',
+      '& $node $dispatch @args',
+      'exit $LASTEXITCODE',
+      '',
+    ].join('\r\n');
+    replaceFile(ps1Path, Buffer.from(ps1, 'utf8'));
+  }
+  const cmdPath = join(binDir, 'switchframe.cmd');
+  if (!existsSync(cmdPath)) {
+    const cmd = `@echo off\r\n"${nodeExe}" "%~dp0dispatch.mjs" %*\r\n`;
+    replaceFile(cmdPath, Buffer.from(cmd, 'utf8'));
+  }
+}
+
+function writeSuiteCommandStub(root, suiteDir, suiteId, cmdName, nodeExe, mode = 'suite-cmd') {
+  const binDir = ensureDir(join(suiteDir, 'bin'));
+  const dispatch = join(root, 'bin', 'dispatch.mjs');
+  const ps1Path = join(binDir, `${cmdName}.ps1`);
+  if (!existsSync(ps1Path)) {
+    const invoke = mode === 'run-app'
+      ? `& $node $dispatch run-app --suite "${suiteId}" --app "${cmdName}" -- @args`
+      : `& $node $dispatch suite-cmd --suite "${suiteId}" @args`;
+    const ps1 = [
+      '$ErrorActionPreference = "Stop"',
+      `$node = "${nodeExe.replaceAll('"', '`"')}"`,
+      `$dispatch = "${dispatch.replaceAll('"', '`"')}"`,
+      invoke,
+      'exit $LASTEXITCODE',
+      '',
+    ].join('\r\n');
+    replaceFile(ps1Path, Buffer.from(ps1, 'utf8'));
+  }
+  const cmdPath = join(binDir, `${cmdName}.cmd`);
+  if (!existsSync(cmdPath)) {
+    const invoke = mode === 'run-app'
+      ? `"${nodeExe}" "${dispatch}" run-app --suite "${suiteId}" --app "${cmdName}" -- %*`
+      : `"${nodeExe}" "${dispatch}" suite-cmd --suite "${suiteId}" %*`;
+    replaceFile(cmdPath, Buffer.from(`@echo off\r\n${invoke}\r\n`, 'utf8'));
+  }
+}
+
+function writeSuiteStubs(root, suiteId, policy, nodeExe) {
+  const suiteDir = ensureDir(resolveSuiteDir(root, suiteId, policy));
+  writeSuiteCommandStub(root, suiteDir, suiteId, suiteId, nodeExe, 'suite-cmd');
+  return suiteDir;
+}
+
+function stageManagerFiles(root, versionId, commit, filesMap) {
+  const names = Object.keys(filesMap).sort();
+  for (const required of RUNTIME_FILES) {
+    if (!filesMap[required]) throw new Error(`Missing required manager file: ${required}`);
+  }
+  const hashes = {};
+  for (const name of names) {
+    if (!/^[a-z0-9._-]+\.mjs$/u.test(name)) throw new Error(`Invalid runtime module name: ${name}`);
+    hashes[name] = digest(filesMap[name]);
+  }
+  const manifest = { format: 1, version: versionId, commit: commit ?? null, files: hashes };
+  const { slotDir } = installImmutableSlot(join(root, 'versions'), versionId, pending => {
+    for (const name of names) {
+      writeFileSync(join(pending, name), filesMap[name], { flag: 'wx' });
+    }
+    writeFileSync(join(pending, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, { flag: 'wx' });
+  });
+  verifyManagerSlot(slotDir);
+  return { slotDir, manifest };
+}
+
+export function selfCheck(root) {
+  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  const probePath = join(root, `.selfcheck-${process.pid}.json`);
+  const nonce = `${process.pid}-${Date.now()}`;
+  try {
+    writeJson(probePath, { nonce });
+    const back = readJson(probePath, 4096);
+    if (back.nonce !== nonce) throw new Error('Storage readback mismatch');
+  } finally {
+    rmSync(probePath, { force: true });
+  }
+  return { event: 'self-check-ok', suites: Object.keys(cfg.suites), cadenceMinutes: cfg.cadenceMinutes };
+}
+
+function buildWindowsTaskScript(root, taskName, cadenceMinutes, nodeExe, taskMode) {
+  const dispatch = join(root, 'bin', 'dispatch.mjs');
+  const commandArg = taskMode === 'reconcile' ? 'reconcile' : 'supervisor';
+  const execLimit = taskMode === 'reconcile' ? '(New-TimeSpan -Minutes 5)' : '(New-TimeSpan -Days 0)';
+  const watchdogMins = taskMode === 'reconcile' ? cadenceMinutes : 30;
+  return `
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    $taskName = '${taskName}'
+    $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless "${nodeExe}" "${dispatch}" ${commandArg}'
+    $tRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(${watchdogMins}) -RepetitionInterval (New-TimeSpan -Minutes ${watchdogMins}) -RepetitionDuration (New-TimeSpan -Days 365)
+    $tLogon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ${execLimit} -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($tRepeat, $tLogon) -Settings $settings -Principal $principal -Force | Out-Null
+    [pscustomobject]@{ registered = $true; taskName = $taskName; taskMode = '${taskMode}'; runLevel = 'Limited'; logonType = 'Interactive'; state = 'Ready' } | ConvertTo-Json -Compress
+  `;
+}
+
+function registerFallbackNoUacTask(root, taskName, cadenceMinutes, nodeExe, taskMode) {
+  const dispatch = join(root, 'bin', 'dispatch.mjs');
+  const commandArg = taskMode === 'reconcile' ? 'reconcile' : 'supervisor';
+  const watchdogMins = taskMode === 'reconcile' ? cadenceMinutes : 30;
+  const cmdLine = `conhost.exe --headless "${nodeExe}" "${dispatch}" ${commandArg}`;
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    $taskName = '${taskName}'
+    $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless "${nodeExe}" "${dispatch}" ${commandArg}'
+    $tRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(${watchdogMins}) -RepetitionInterval (New-TimeSpan -Minutes ${watchdogMins}) -RepetitionDuration (New-TimeSpan -Days 365)
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $tRepeat -Settings $settings -Principal $principal -Force | Out-Null
+    Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name $taskName -Value '${cmdLine.replaceAll("'", "''")}'
+    [pscustomobject]@{ registered = $true; taskName = $taskName; taskMode = '${taskMode}'; runLevel = 'Limited'; logonType = 'Interactive'; mode = 'fallback-no-uac'; state = 'Ready' } | ConvertTo-Json -Compress
+  `;
+  const enc = Buffer.from(script, 'utf16le').toString('base64');
+  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
+    env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 45000,
+  });
+  if (r.error || r.status !== 0) {
+    throw new Error(`Fallback non-UAC task registration failed (${r.error?.code ?? r.status}): ${(r.stderr || r.error?.message || '').trim()}`);
+  }
+  return JSON.parse(r.stdout.trim());
+}
+
+// Registers ONE non-elevated (RunLevel=Limited, InteractiveToken) Scheduled Task pointing to the
+// stable outer launcher. Only explicit user-invoked bootstrap may prompt UAC once if AtLogOn
+// requires elevation; silent updates never touch this registration and never prompt UAC.
+function registerWindowsTask(root, taskName, cadenceMinutes, nodeExe, { taskMode = 'supervisor', allowUac = true, attended = true } = {}) {
+  if (process.platform !== 'win32') return { registered: false, reason: 'non-windows' };
+  const script = buildWindowsTaskScript(root, taskName, cadenceMinutes, nodeExe, taskMode);
+  const enc = Buffer.from(script, 'utf16le').toString('base64');
+  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
+    env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 45000,
+  });
+  if (!r.error && r.status === 0) {
+    return JSON.parse(r.stdout.trim());
+  }
+  const errText = (r.stderr || r.error?.message || '').trim();
+  const isAccessDenied = /access is denied|0x80070005|permission/iu.test(errText);
+  if (isAccessDenied && allowUac && attended) {
+    // One-time bounded UAC prompt strictly to register the RunLevel=Limited task.
+    const markerPath = join(root, `.uac-reg-${process.pid}.json`);
+    const uacScript = `${script.replace(/\[pscustomobject\].*$/mu, '')}\n[pscustomobject]@{ registered = $true; taskName = $taskName; taskMode = '${taskMode}'; runLevel = 'Limited'; logonType = 'Interactive'; uacUsed = $true; state = 'Ready' } | ConvertTo-Json -Compress | Set-Content -LiteralPath '${markerPath.replaceAll("'", "''")}' -Encoding UTF8\n`;
+    const uacEnc = Buffer.from(uacScript, 'utf16le').toString('base64');
+    const launcher = `Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand','${uacEnc}')`;
+    const u = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', launcher], {
+      env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
+    });
+    if (!u.error && u.status === 0 && existsSync(markerPath)) {
+      try {
+        const res = readJson(markerPath, 4096);
+        rmSync(markerPath, { force: true });
+        return res;
+      } catch { rmSync(markerPath, { force: true }); }
+    }
+    rmSync(markerPath, { force: true });
+  }
+  if (isAccessDenied) {
+    return registerFallbackNoUacTask(root, taskName, cadenceMinutes, nodeExe, taskMode);
+  }
+  throw new Error(`Scheduled task registration failed (${r.error?.code ?? r.status}): ${errText}`);
+}
+
+export function unregisterWindowsTask(taskName) {
+  if (process.platform !== 'win32') return { removed: false };
+  if (!TASK_NAME_RE.test(taskName)) throw new Error(`Invalid taskName: ${taskName}`);
+  const env = buildMinimalEnv();
+  // Remove optional HKCU Run fallback entry if present.
+  spawnSync('powershell.exe', [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+    `Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name '${taskName}' -ErrorAction SilentlyContinue`,
+  ], { env, windowsHide: true, shell: false, encoding: 'utf8', timeout: 10000 });
+
+  const q = spawnSync('schtasks.exe', ['/Query', '/TN', taskName], { env, windowsHide: true, shell: false, encoding: 'utf8', timeout: 10000 });
+  if (q.status !== 0) return { removed: false };
+  spawnSync('schtasks.exe', ['/End', '/TN', taskName], { env, windowsHide: true, shell: false, encoding: 'utf8', timeout: 10000 });
+  const d = spawnSync('schtasks.exe', ['/Delete', '/TN', taskName, '/F'], { env, windowsHide: true, shell: false, encoding: 'utf8', timeout: 10000 });
+  if (d.error || d.status !== 0) throw new Error(`Failed to remove task ${taskName}: ${(d.stderr || '').trim()}`);
+  return { removed: true };
+}
+
+function resolveProductCandidate(root, productPolicy, currentManager, { attended = false, remediate } = {}) {
+  if (!productPolicy) return null;
+  if (productPolicy.mode === 'local-folder') {
+    const dir = existsSync(join(productPolicy.folder, 'runtime', 'cli.mjs'))
+      ? join(productPolicy.folder, 'runtime')
+      : productPolicy.folder;
+    const filesMap = {};
+    for (const name of RUNTIME_FILES) filesMap[name] = readRegular(join(dir, name), FILE_LIMIT);
+    const version = buildVersionId(filesMap);
+    return { version, commit: null, filesMap, source: dir };
+  }
+  const storeDir = join(root, 'sources', 'product');
+  let commit;
+  if (productPolicy.mode === 'git-main') {
+    commit = fetchBranch(storeDir, productPolicy.repo, productPolicy.branch, { attended, remediate });
+  } else {
+    const pinStore = join(root, 'sources', 'pin-product');
+    const pinCommit = fetchBranch(pinStore, productPolicy.pin.repo, productPolicy.pin.branch, { attended, remediate });
+    const pinText = readCommittedFile(pinStore, pinCommit, productPolicy.pin.file, 128).toString('utf8').trim();
+    if (!OID_RE.test(pinText)) throw new Error(`Invalid product pin commit in ${productPolicy.pin.file}`);
+    commit = fetchCommit(storeDir, productPolicy.repo, pinText, { attended, remediate });
+  }
+  const version = `git-${commit.slice(0, 12)}`;
+  if (currentManager && currentManager.version === version && currentManager.commit === commit) {
+    return { unchanged: true, version, commit, source: productPolicy.repo };
+  }
+  // Support dynamic runtime-files.json discovery for future modules while staying compatible with 5 core files.
+  let moduleNames = RUNTIME_FILES;
+  if (hasCommittedFile(storeDir, commit, 'runtime/runtime-files.json')) {
+    const parsed = JSON.parse(readCommittedFile(storeDir, commit, 'runtime/runtime-files.json', 8192).toString('utf8'));
+    if (Array.isArray(parsed) && parsed.every(n => typeof n === 'string' && /^[a-z0-9._-]+\.mjs$/u.test(n))) {
+      moduleNames = parsed;
+    }
+  }
+  const filesMap = {};
+  for (const name of moduleNames) {
+    filesMap[name] = readCommittedFile(storeDir, commit, `runtime/${name}`, FILE_LIMIT);
+  }
+  return { version, commit, filesMap, source: productPolicy.repo };
+}
+
+function readFolderFootprint(folder) {
+  ensureDir(folder);
+  const suiteJsonPath = join(folder, 'suite.json');
+  if (lstatSync(suiteJsonPath, { throwIfNoEntry: false })) {
+    const suiteBytes = readRegular(suiteJsonPath, FILE_LIMIT);
+    const loadRelFile = (rel, optional) => {
+      const full = resolveContainedPath(folder, rel);
+      if (!existsSync(full)) {
+        if (optional) return null;
+        throw new Error(`Missing manifest file in local footprint: ${rel}`);
+      }
+      return readRegular(full, MANIFEST_LIMIT);
+    };
+    const decoded = decodeSuiteManifest(suiteBytes, loadRelFile);
+    const loadArtifact = rel => readFileSync(resolveContainedPath(folder, rel));
+    return { waiting: false, footprint: decoded, loadArtifact, commit: null, source: folder };
+  }
+  const file = join(folder, 'catalog.json');
+  if (!lstatSync(file, { throwIfNoEntry: false })) {
+    return { waiting: true, folder };
+  }
+  const bytes = readRegular(file, CATALOG_LIMIT);
+  return { waiting: false, footprint: decodeFootprint(bytes, folder), commit: null, source: folder };
+}
+
+function readGitFootprint(storeDir, commit) {
+  if (hasCommittedFile(storeDir, commit, 'suite.json')) {
+    const suiteBytes = readCommittedFile(storeDir, commit, 'suite.json', FILE_LIMIT);
+    const loadRelFile = (rel, optional) => {
+      if (!hasCommittedFile(storeDir, commit, rel)) {
+        if (optional) return null;
+        throw new Error(`Missing committed manifest file: ${rel}`);
+      }
+      return readCommittedFile(storeDir, commit, rel, MANIFEST_LIMIT);
+    };
+    const decoded = decodeSuiteManifest(suiteBytes, loadRelFile);
+    const loadArtifact = rel => readCommittedFile(storeDir, commit, rel, 64 * 1024 * 1024);
+    return { waiting: false, footprint: decoded, loadArtifact, commit };
+  }
+  const bytes = readCommittedFile(storeDir, commit, 'catalog.json', CATALOG_LIMIT);
+  const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  if (parsed?.format === 'catalog-set-v1') {
+    const tmp = mkdtempSync(join(storeDir, '.git-fp-'));
+    try {
+      mkdirSync(join(tmp, 'objects'));
+      for (const id of Object.values(parsed.files || {})) {
+        if (typeof id === 'string' && /^[a-f0-9]{64}$/u.test(id)) {
+          const objBytes = readCommittedFile(storeDir, commit, `objects/${id}.json`, CATALOG_LIMIT);
+          writeFileSync(join(tmp, 'objects', `${id}.json`), objBytes, { flag: 'wx' });
+        }
+      }
+      return { waiting: false, footprint: decodeFootprint(bytes, tmp), commit };
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+  return { waiting: false, footprint: decodeFootprint(bytes, storeDir), commit };
+}
+
+function resolveSuiteCandidate(root, suiteId, policy, before, { attended = false, remediate } = {}) {
+  const suiteDir = resolveSuiteDir(root, suiteId, policy);
+  if (policy.mode === 'local-dev') {
+    const folder = policy.folder ?? join(suiteDir, 'staging');
+    return readFolderFootprint(folder);
+  }
+  if (policy.mode === 'local-folder') {
+    return readFolderFootprint(policy.folder);
+  }
+  const suiteStore = join(root, 'sources', `suite-${suiteId}`);
+  if (policy.mode === 'git-main') {
+    const commit = fetchBranch(suiteStore, policy.repo, policy.branch, { attended, remediate });
+    if (before && before.commit === commit) return { unchanged: true, commit, source: policy.repo };
+    return { ...readGitFootprint(suiteStore, commit), source: policy.repo };
+  }
+  if (policy.mode === 'git-pin') {
+    const pinStore = join(root, 'sources', `pin-${suiteId}`);
+    const pinBranchCommit = fetchBranch(pinStore, policy.pin.repo, policy.pin.branch, { attended, remediate });
+    if (before && before.pinCommit === pinBranchCommit) {
+      return { unchanged: true, commit: before.commit, pinCommit: pinBranchCommit, source: policy.repo };
+    }
+    const pinRaw = readCommittedFile(pinStore, pinBranchCommit, policy.pin.file, 128).toString('utf8').trim();
+    if (!OID_RE.test(pinRaw)) throw new Error(`Invalid suite pin in ${policy.pin.file}: expected 40-char commit SHA`);
+    const commit = fetchCommit(suiteStore, policy.repo, pinRaw, { attended, remediate });
+    if (before && before.commit === commit) {
+      return { unchanged: true, commit, pinCommit: pinBranchCommit, source: policy.repo };
+    }
+    return { ...readGitFootprint(suiteStore, commit), pinCommit: pinBranchCommit, source: policy.repo };
+  }
+  if (policy.mode === 'local-pin') {
+    const checkout = policy.pinCheckout;
+    let pinRaw;
+    let pinRefCommit = null;
+    if (policy.readWorkingTree) {
+      pinRaw = readRegular(join(checkout, ...policy.pinFile.split('/')), 128).toString('utf8').trim();
+    } else {
+      const refSpec = policy.pinBranch === 'HEAD' ? 'HEAD^{commit}' : `refs/heads/${policy.pinBranch}^{commit}`;
+      pinRefCommit = resolveLocalCheckoutRef(checkout, refSpec);
+      if (before && before.pinCommit === pinRefCommit) {
+        return { unchanged: true, commit: before.commit, pinCommit: pinRefCommit, source: policy.repo };
+      }
+      pinRaw = readCommittedFile(checkout, pinRefCommit, policy.pinFile, 128).toString('utf8').trim();
+    }
+    if (!OID_RE.test(pinRaw)) throw new Error(`Invalid suite pin in ${policy.pinFile}: expected 40-char commit SHA`);
+    const commit = fetchCommit(suiteStore, policy.repo, pinRaw, { attended, remediate });
+    if (before && before.commit === commit) {
+      return { unchanged: true, commit, pinCommit: pinRefCommit, source: policy.repo };
+    }
+    return { ...readGitFootprint(suiteStore, commit), pinCommit: pinRefCommit, source: policy.repo };
+  }
+  throw new Error(`Unsupported suite mode: ${policy.mode}`);
+}
+
+async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, managerVersion, before) {
+  const suiteDir = ensureDir(resolveSuiteDir(root, suiteId, policy));
+  const fp = candidate.footprint;
+  const nextGeneration = (before?.generation ?? 0) + 1;
+  const tPrepareStart = performance.now();
+
+  if (fp.format === 'suite-v1') {
+    const prov = await provisionSuiteEnvironments(root, cfg, fp, candidate.loadArtifact);
+    const { slotDir } = installImmutableSlot(join(suiteDir, 'v'), fp.shortSlotId, pending => {
+      writeFileSync(join(pending, 'suite.json'), fp.suiteBytes, { flag: 'wx' });
+      for (const [rel, bytes] of fp.manifestBlobs) {
+        const dest = resolveContainedPath(pending, rel);
+        ensureDir(dirname(dest));
+        writeFileSync(dest, bytes, { flag: 'wx' });
+      }
+      for (const [rel, expectedSha] of Object.entries(fp.slotFiles)) {
+        const bytes = candidate.loadArtifact(rel);
+        const actualSha = digest(bytes);
+        if (actualSha !== expectedSha) {
+          throw new Error(`Suite file SHA-256 mismatch for ${rel}: expected ${expectedSha}, got ${actualSha}`);
+        }
+        const dest = resolveContainedPath(pending, rel);
+        ensureDir(dirname(dest));
+        writeFileSync(dest, bytes, { flag: 'wx' });
+      }
+      linkSlotEnvironments(pending, fp, prov.envDirs);
+      writeFileSync(join(pending, 'metadata.json'), `${JSON.stringify({
+        format: 'suite-v1',
+        suiteId,
+        slotId: fp.shortSlotId,
+        revision: fp.revision,
+        commit: candidate.commit ?? null,
+        pinCommit: candidate.pinCommit ?? null,
+        policy: policy.mode,
+        installedByManager: managerVersion,
+        envDirs: prov.envDirs,
+        blobShas: prov.blobShas,
+        installedAt: new Date().toISOString(),
+      }, null, 2)}\n`, { flag: 'wx' });
+    });
+
+    // Ensure stable outer command stubs exist for every declared public command (created once, never edited in place).
+    for (const app of fp.apps) {
+      if (app.kind === 'command') {
+        for (const cmdName of app.commands) {
+          writeSuiteCommandStub(root, suiteDir, suiteId, cmdName, process.execPath, 'run-app');
+        }
+      }
+    }
+
+    const prepareMs = Math.round(performance.now() - tPrepareStart);
+    const tActivateStart = performance.now();
+    const pointer = {
+      format: 'suite-v1',
+      slotLayout: 'v',
+      suiteId,
+      generation: nextGeneration,
+      slotId: fp.shortSlotId,
+      revision: fp.revision,
+      previousSlotId: before?.shortSlotId ?? (before?.revision ? before.revision.slice(0, 16) : null),
+      previousRevision: before?.revision ?? null,
+      commit: candidate.commit ?? null,
+      pinCommit: candidate.pinCommit ?? null,
+      policy: policy.mode,
+      installedByManager: managerVersion,
+      envDirs: prov.envDirs,
+      selectedAt: new Date().toISOString(),
+    };
+    writeJson(join(suiteDir, 'current.json'), pointer);
+    const verified = readInstalledSuiteSlot(suiteDir);
+    if (!verified || verified.revision !== fp.revision) throw new Error(`Suite verification failed for ${suiteId}`);
+    const activateMs = Math.round(performance.now() - tActivateStart);
+    return {
+      slotDir,
+      pointer,
+      prepareMs,
+      activateMs,
+      fileCount: Object.keys(fp.slotFiles).length + fp.manifestBlobs.size + 1,
+      depStats: prov.stats,
+    };
+  }
+
+  // Legacy catalog-v1 / catalog-set-v1 slot installation (backward compatible with existing pilot suites).
+  const { slotDir } = installImmutableSlot(join(suiteDir, 'versions'), fp.revision, pending => {
+    if (fp.objects) {
+      const objDir = join(pending, 'objects');
+      mkdirSync(objDir);
+      for (const [id, bytes] of fp.objects) {
+        writeFileSync(join(objDir, `${id}.json`), bytes, { flag: 'wx' });
+      }
+    }
+    writeFileSync(join(pending, 'catalog.json'), fp.bytes, { flag: 'wx' });
+    writeFileSync(join(pending, 'metadata.json'), `${JSON.stringify({
+      suiteId,
+      revision: fp.revision,
+      commit: candidate.commit ?? null,
+      pinCommit: candidate.pinCommit ?? null,
+      policy: policy.mode,
+      installedByManager: managerVersion,
+      installedAt: new Date().toISOString(),
+    }, null, 2)}\n`, { flag: 'wx' });
+  });
+  const prepareMs = Math.round(performance.now() - tPrepareStart);
+  const tActivateStart = performance.now();
+  const pointer = {
+    format: 1,
+    suiteId,
+    generation: nextGeneration,
+    revision: fp.revision,
+    commit: candidate.commit ?? null,
+    pinCommit: candidate.pinCommit ?? null,
+    policy: policy.mode,
+    installedByManager: managerVersion,
+    selectedAt: new Date().toISOString(),
+  };
+  writeJson(join(suiteDir, 'current.json'), pointer);
+  const verified = readInstalledSuiteSlot(suiteDir);
+  if (!verified || verified.revision !== fp.revision) throw new Error(`Suite verification failed for ${suiteId}`);
+  const activateMs = Math.round(performance.now() - tActivateStart);
+  return { slotDir, pointer, prepareMs, activateMs, fileCount: 2 + (fp.objects?.size ?? 0), depStats: null };
+}
+
+export async function bootstrap(configPath, rootInput, { registerSchedule = true, allowUac = true, versionLabel = null, attended = true, remediate } = {}) {
+  const root = normalizeLocalPath(rootInput);
+  const cfg = validateConfig(readJson(normalizeLocalPath(configPath), FILE_LIMIT));
+  ensureDir(root);
+  const nodeExe = process.execPath;
+
+  // Materialize explicit flat per-suite installRoot paths into config.json so suites live outside switchframe\
+  // (e.g. %LOCALAPPDATA%\<suiteId>) and every later command resolves the exact same path.
+  for (const [id, policy] of Object.entries(cfg.suites)) {
+    if (!policy.installRoot) {
+      policy.installRoot = defaultSuiteInstallRoot(root, id);
+    }
+  }
+
+  const srcDir = dirname(fileURLToPath(import.meta.url));
+  const filesMap = {};
+  for (const name of RUNTIME_FILES) filesMap[name] = readRegular(join(srcDir, name), FILE_LIMIT);
+  const versionId = versionLabel || buildVersionId(filesMap);
+
+  const { slotDir } = stageManagerFiles(root, versionId, null, filesMap);
+  writeStableEntryStubs(root, nodeExe);
+  writeJson(join(root, 'config.json'), cfg);
+  writeJson(join(root, 'current-manager.json'), {
+    version: versionId,
+    commit: null,
+    slotPath: slotDir,
+    selectedAt: new Date().toISOString(),
+  });
+
+  const stagingFolders = {};
+  const suiteRoots = {};
+  for (const [id, policy] of Object.entries(cfg.suites)) {
+    const suiteDir = writeSuiteStubs(root, id, policy, nodeExe);
+    suiteRoots[id] = suiteDir;
+    if (policy.mode === 'local-dev') {
+      const staging = ensureDir(policy.folder ?? join(suiteDir, 'staging'));
+      stagingFolders[id] = staging;
+    }
+  }
+
+  // Qualify storage under the installed manager slot with a clean minimal environment.
+  const check = spawnSync(nodeExe, [join(slotDir, 'cli.mjs'), 'self-check', '--root', root], {
+    cwd: root, env: buildMinimalEnv({ extraPath: [dirname(nodeExe)] }), windowsHide: true, shell: false, encoding: 'utf8', timeout: 15000,
+  });
+  if (check.error || check.status !== 0) {
+    throw new Error(`Initial manager self-check failed: ${(check.stderr || check.error?.message || '').trim()}`);
+  }
+
+  const initialReconcile = await reconcile(root, { managerVersion: versionId, managerSlot: slotDir }, { attended, remediate });
+  const schedule = registerSchedule
+    ? registerWindowsTask(root, cfg.taskName, cfg.cadenceMinutes, nodeExe, { taskMode: cfg.taskMode, allowUac, attended })
+    : { registered: false, skipped: true };
+
+  return {
+    event: 'bootstrapped',
+    root,
+    managerVersion: initialReconcile.manager.activeVersion,
+    entry: join(root, 'bin', 'switchframe.ps1'),
+    suiteRoots,
+    stagingFolders,
+    schedule,
+    reconcile: initialReconcile,
+  };
+}
+
+export async function reconcile(rootInput, context, { attended = false, skipSelfUpdate = false, localOnly = false, onlySuite = null, remediate } = {}) {
+  const root = normalizeLocalPath(rootInput);
+  return withSingleFlightLock(join(root, '.reconcile.lock'), async () => {
+    setBelowNormalPriority();
+    const totalStart = performance.now();
+    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    const currentManager = readJson(join(root, 'current-manager.json'), 8192);
+    const activeVersion = context?.managerVersion ?? currentManager.version;
+    const now = new Date().toISOString();
+    const prevState = existsSync(join(root, 'state.json')) ? readJson(join(root, 'state.json'), FILE_LIMIT) : null;
+
+    let managerResult = localOnly && prevState?.manager ? prevState.manager : {
+      event: 'unchanged',
+      activeVersion,
+      commit: currentManager.commit ?? null,
+      checkedAt: now,
+    };
+
+    // Step 1: Product self-update (skipped during local-only file-watcher events)
+    if (cfg.product && !skipSelfUpdate && (!localOnly || cfg.product.mode === 'local-folder')) {
+      try {
+        const prod = resolveProductCandidate(root, cfg.product, currentManager, { attended, remediate });
+        if (prod && !prod.unchanged && prod.version !== currentManager.version) {
+          const { slotDir } = stageManagerFiles(root, prod.version, prod.commit, prod.filesMap);
+          const cleanEnv = buildMinimalEnv({ extraPath: [dirname(process.execPath)] });
+          const check = spawnSync(process.execPath, [join(slotDir, 'cli.mjs'), 'self-check', '--root', root], {
+            cwd: root, env: cleanEnv, windowsHide: true, shell: false, encoding: 'utf8', timeout: 15000,
+          });
+          if (check.error || check.status !== 0) {
+            throw new Error(`Incoming manager ${prod.version} self-check failed: ${(check.stderr || check.error?.message || '').trim()}`);
+          }
+          writeJson(join(root, 'current-manager.json'), {
+            version: prod.version,
+            commit: prod.commit,
+            slotPath: slotDir,
+            previousVersion: currentManager.version,
+            selectedAt: new Date().toISOString(),
+          });
+          // Release lock temporarily before handing off to newly active manager? No: pass --inner-handoff
+          // or invoke directly without double-locking.
+          const handoff = spawnSync(process.execPath, [join(root, 'bin', 'dispatch.mjs'), 'reconcile', '--skip-self-update', '--unlocked'], {
+            cwd: root, env: cleanEnv, windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
+          });
+          if (handoff.error || handoff.status !== 0) {
+            throw new Error(`Handoff to ${prod.version} failed: ${(handoff.stderr || handoff.error?.message || '').trim()}`);
+          }
+          const delegated = JSON.parse(handoff.stdout.trim());
+          delegated.manager = {
+            event: 'updated',
+            previousVersion: currentManager.version,
+            activeVersion: prod.version,
+            commit: prod.commit,
+            checkedAt: now,
+          };
+          writeJson(join(root, 'state.json'), delegated);
+          return delegated;
+        }
+        managerResult = {
+          event: 'unchanged',
+          activeVersion: currentManager.version,
+          commit: prod?.commit ?? currentManager.commit ?? null,
+          checkedAt: now,
+        };
+      } catch (err) {
+        if (attended && err.remediation) throw err;
+        managerResult = {
+          event: 'rejected',
+          activeVersion: currentManager.version,
+          commit: currentManager.commit ?? null,
+          reason: err.message,
+          checkedAt: now,
+        };
+      }
+    }
+
+    // Step 2: Reconcile registered suites under their own policies (installer never spawns suite services!)
+    const suiteResults = localOnly && prevState?.suites ? { ...prevState.suites } : {};
+    for (const [id, policy] of Object.entries(cfg.suites)) {
+      if (onlySuite && id !== onlySuite) {
+        if (prevState?.suites?.[id]) suiteResults[id] = prevState.suites[id];
+        continue;
+      }
+      const isLocalSource = ['local-dev', 'local-folder', 'local-pin'].includes(policy.mode);
+      if (localOnly && !isLocalSource) continue;
+      const suiteDir = resolveSuiteDir(root, id, policy);
+      let before = null;
+      try { before = readInstalledSuiteSlot(suiteDir); } catch { /* Unverified state is not usable. */ }
+      const tDownloadStart = performance.now();
+      try {
+        const candidate = resolveSuiteCandidate(root, id, policy, before, { attended, remediate });
+        const downloadMs = Math.round(performance.now() - tDownloadStart);
+        if (candidate.waiting) {
+          suiteResults[id] = {
+            event: 'awaiting-footprint',
+            policy: policy.mode,
+            installRoot: suiteDir,
+            folder: candidate.folder,
+            installedRevision: before?.revision ?? null,
+            timingsMs: { download: downloadMs },
+            checkedAt: now,
+          };
+          continue;
+        }
+        if (candidate.unchanged) {
+          suiteResults[id] = {
+            event: 'unchanged',
+            policy: policy.mode,
+            installRoot: suiteDir,
+            generation: before.generation ?? 1,
+            revision: before.revision,
+            commit: before.commit,
+            installedByManager: before.installedByManager,
+            timingsMs: { check: downloadMs },
+            checkedAt: now,
+          };
+          continue;
+        }
+        const same = before && before.revision === candidate.footprint.revision && (before.commit ?? null) === (candidate.commit ?? null);
+        if (same) {
+          suiteResults[id] = {
+            event: 'unchanged',
+            policy: policy.mode,
+            installRoot: suiteDir,
+            generation: before.generation ?? 1,
+            revision: before.revision,
+            commit: before.commit,
+            installedByManager: before.installedByManager,
+            timingsMs: { check: downloadMs },
+            checkedAt: now,
+          };
+        } else {
+          const installed = await installSuiteFootprint(root, cfg, id, candidate, policy, activeVersion, before);
+          const timingsMs = {
+            download: downloadMs,
+            prepare: installed.prepareMs,
+            activate: installed.activateMs,
+            total: downloadMs + installed.prepareMs + installed.activateMs,
+          };
+          const withinBudgets = {
+            download: timingsMs.download <= STAGE_BUDGETS.downloadMaxMs,
+            prepare: timingsMs.prepare <= STAGE_BUDGETS.prepareMaxMs,
+            activate: timingsMs.activate <= STAGE_BUDGETS.activateMaxMs,
+          };
+          suiteResults[id] = {
+            event: 'updated',
+            policy: policy.mode,
+            format: installed.pointer.format,
+            installRoot: suiteDir,
+            generation: installed.pointer.generation,
+            previousRevision: before?.revision ?? null,
+            revision: installed.pointer.revision,
+            commit: installed.pointer.commit,
+            pinCommit: installed.pointer.pinCommit,
+            installedByManager: activeVersion,
+            fileCount: installed.fileCount,
+            depStats: installed.depStats,
+            timingsMs,
+            withinBudgets,
+            checkedAt: now,
+          };
+        }
+      } catch (err) {
+        if (attended && err.remediation) throw err;
+        suiteResults[id] = {
+          event: 'rejected',
+          policy: policy.mode,
+          installRoot: suiteDir,
+          reason: err.message,
+          installedRevision: before?.revision ?? null,
+          checkedAt: now,
+        };
+      }
+    }
+
+    // Step 3: Automatic safe cache & slot purging as auto-updates progress.
+    let gcResult = null;
+    if (cfg.cache?.autoGc !== false) {
+      try { gcResult = runGarbageCollection(root, cfg); } catch (err) {
+        gcResult = { event: 'gc-error', reason: err.message };
+      }
+    }
+
+    const summary = {
+      checkedAt: now,
+      root,
+      totalMs: Math.round(performance.now() - totalStart),
+      manager: managerResult,
+      suites: suiteResults,
+      gc: gcResult,
+    };
+    writeJson(join(root, 'state.json'), summary);
+    return summary;
+  }, { timeoutMs: context?.unlocked ? 0 : 15_000 });
+}
+
+export async function reconcileUnlocked(rootInput, context, opts) {
+  // Used strictly by inner manager self-update handoff while outer process already holds .reconcile.lock.
+  const root = normalizeLocalPath(rootInput);
+  const lockPath = join(root, '.reconcile.lock');
+  const tempRemoved = existsSync(lockPath) ? readFileSync(lockPath) : null;
+  if (tempRemoved) rmSync(lockPath, { force: true });
+  try {
+    return await reconcile(root, context, opts);
+  } finally {
+    if (tempRemoved) writeFileSync(lockPath, tempRemoved);
+  }
+}
+
+export function gc(rootInput) {
+  const root = normalizeLocalPath(rootInput);
+  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  return runGarbageCollection(root, cfg);
+}
+
+// Roll back a suite to a retained verified slot. Per vision, the rolled-back release
+// returns as a NEW peer with a higher generation number (never mutating user data).
+export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
+  const root = normalizeLocalPath(rootInput);
+  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  const policy = cfg.suites[suiteId];
+  if (!policy) throw new Error(`Unknown suite: ${suiteId}`);
+  const suiteDir = resolveSuiteDir(root, suiteId, policy);
+  const pointerPath = join(suiteDir, 'current.json');
+  if (!existsSync(pointerPath)) throw new Error(`Suite ${suiteId} has no current selection to roll back`);
+  const current = readJson(pointerPath, 16384);
+  const isV1 = current.format === 'suite-v1' || current.slotLayout === 'v';
+  const container = isV1 ? 'v' : 'versions';
+  const vDir = join(suiteDir, container);
+  if (!existsSync(vDir)) throw new Error(`No retained slots directory found for ${suiteId}`);
+
+  const currentSlotId = current.slotId || (isV1 ? current.revision.slice(0, 16) : current.revision);
+  const candidates = readdirSync(vDir, { withFileTypes: true })
+    .filter(e => e.isDirectory() && !e.name.startsWith('.'))
+    .map(e => ({ name: e.name, full: join(vDir, e.name), mtimeMs: statSync(join(vDir, e.name)).mtimeMs }))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  let chosen = null;
+  if (targetSlot) {
+    chosen = candidates.find(c => c.name === targetSlot);
+    if (!chosen) throw new Error(`Requested rollback slot "${targetSlot}" not found in ${vDir}`);
+  } else if (current.previousSlotId && candidates.some(c => c.name === current.previousSlotId)) {
+    chosen = candidates.find(c => c.name === current.previousSlotId);
+  } else {
+    chosen = candidates.find(c => c.name !== currentSlotId);
+  }
+  if (!chosen) throw new Error(`No alternate retained slot available to roll back ${suiteId}`);
+
+  const meta = existsSync(join(chosen.full, 'metadata.json')) ? readJson(join(chosen.full, 'metadata.json'), 32768) : {};
+  const nextGeneration = (Number.isSafeInteger(current.generation) ? current.generation : 1) + 1;
+
+  // Verify target slot integrity before flipping current.json!
+  let revision;
+  if (isV1) {
+    const suiteBytes = readRegular(join(chosen.full, 'suite.json'), FILE_LIMIT);
+    const decoded = decodeSuiteManifest(suiteBytes, (rel, optional) => {
+      const full = resolveContainedPath(chosen.full, rel);
+      if (!existsSync(full)) {
+        if (optional) return null;
+        throw new Error(`Missing manifest file in rollback slot: ${rel}`);
+      }
+      return readRegular(full, MANIFEST_LIMIT);
+    });
+    for (const [rel, expectedSha] of Object.entries(decoded.slotFiles)) {
+      const actual = digest(readFileSync(resolveContainedPath(chosen.full, rel)));
+      if (actual !== expectedSha) throw new Error(`Rollback slot tampered (${rel})`);
+    }
+    revision = decoded.revision;
+  } else {
+    const catBytes = readRegular(join(chosen.full, 'catalog.json'), CATALOG_LIMIT);
+    revision = decodeFootprint(catBytes, chosen.full).revision;
+  }
+
+  const nextPointer = {
+    ...current,
+    generation: nextGeneration,
+    ...(isV1 ? { slotId: chosen.name, envDirs: meta.envDirs ?? current.envDirs ?? {} } : {}),
+    revision,
+    previousSlotId: currentSlotId,
+    previousRevision: current.revision,
+    commit: meta.commit ?? null,
+    pinCommit: meta.pinCommit ?? null,
+    rolledBackFrom: current.revision,
+    selectedAt: new Date().toISOString(),
+  };
+  writeJson(pointerPath, nextPointer);
+  const verified = readInstalledSuiteSlot(suiteDir);
+  if (!verified || verified.revision !== revision) throw new Error(`Rollback verification failed for ${suiteId}`);
+  return {
+    event: 'rolled-back',
+    suiteId,
+    generation: nextGeneration,
+    previousSlotId: currentSlotId,
+    slotId: chosen.name,
+    revision,
+    commit: nextPointer.commit,
+  };
+}
+
+// Strictly read-only health & prerequisite audit for Switchframe.
+export async function doctor(rootInput) {
+  const root = normalizeLocalPath(rootInput);
+  const findings = [];
+  const gitExe = 'C:\\Program Files\\Git\\cmd\\git.exe';
+  const uvExe = findHostExecutable('uv');
+  const ghExe = findHostExecutable('gh');
+  let uvPy = null;
+  if (uvExe) {
+    const r = spawnSync(uvExe, ['python', 'find', '3.11', '--managed-python'], {
+      env: buildMinimalEnv({ extraPath: [dirname(uvExe)] }), windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000,
+    });
+    if (!r.error && r.status === 0) uvPy = r.stdout.trim();
+  }
+  const tools = {
+    node: { ok: true, path: process.execPath, version: process.versions.node },
+    git: { ok: existsSync(gitExe), path: existsSync(gitExe) ? gitExe : null },
+    uv: { ok: Boolean(uvExe), path: uvExe, managedPython311: uvPy },
+    gh: { ok: Boolean(ghExe), path: ghExe, optional: true },
+  };
+  if (!tools.git.ok) findings.push({ severity: 'error', code: 'git-missing', hint: 'winget install --id Git.Git -e' });
+  if (!tools.uv.ok) findings.push({ severity: 'warn', code: 'uv-missing', hint: 'winget install --id astral-sh.uv -e' });
+
+  const cfgPath = join(root, 'config.json');
+  if (!existsSync(cfgPath)) {
+    findings.push({ severity: 'error', code: 'not-bootstrapped', hint: `No config.json at ${root}` });
+    return { healthy: false, checkedAt: new Date().toISOString(), root, tools, findings };
+  }
+  const cfg = validateConfig(readJson(cfgPath, FILE_LIMIT));
+  const curMgr = readJson(join(root, 'current-manager.json'), 8192);
+  let mgrVerified = false;
+  try { verifyManagerSlot(curMgr.slotPath); mgrVerified = true; }
+  catch (err) { findings.push({ severity: 'error', code: 'manager-slot-invalid', detail: err.message }); }
+
+  let pipeOk = false;
+  let pipePid = null;
+  try {
+    const ping = await sendSupervisorCommand(root, { cmd: 'ping' }, { timeoutMs: 1500 });
+    pipeOk = Boolean(ping?.ok);
+    pipePid = ping?.pid ?? null;
+  } catch { /* Supervisor may be stopped. */ }
+
+  let taskInfo = { checked: false };
+  if (process.platform === 'win32') {
+    const q = spawnSync('schtasks.exe', ['/Query', '/TN', cfg.taskName, '/FO', 'LIST'], {
+      env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000,
+    });
+    const statusMatch = /^Status:\s+(.+)$/mu.exec(q.stdout || '');
+    taskInfo = { checked: true, name: cfg.taskName, registered: !q.error && q.status === 0, state: statusMatch ? statusMatch[1].trim() : null };
+  }
+
+  const cachePaths = resolveCachePaths(root, cfg);
+  const countDir = d => (existsSync(d) ? readdirSync(d).filter(n => !n.startsWith('.')).length : 0);
+  const cache = {
+    blobsDir: cachePaths.blobsDir,
+    envsDir: cachePaths.envsDir,
+    blobCount: countDir(cachePaths.blobsDir),
+    envCount: countDir(cachePaths.envsDir),
+  };
+
+  const suites = {};
+  for (const [id, policy] of Object.entries(cfg.suites)) {
+    const suiteDir = resolveSuiteDir(root, id, policy);
+    const outsideSwitchframe = !suiteDir.toLowerCase().startsWith(root.toLowerCase());
+    let slotOk = false;
+    let generation = null;
+    let format = null;
+    try {
+      const snap = readInstalledSuiteSlot(suiteDir);
+      slotOk = Boolean(snap);
+      generation = snap?.generation ?? null;
+      format = snap?.format ?? null;
+    } catch (err) {
+      findings.push({ severity: 'error', code: 'suite-slot-invalid', suiteId: id, detail: err.message });
+    }
+    suites[id] = { installRoot: suiteDir, outsideSwitchframe, rootPathLength: suiteDir.length, slotOk, format, generation };
+  }
+
+  const healthy = !findings.some(f => f.severity === 'error');
+  return {
+    healthy,
+    checkedAt: new Date().toISOString(),
+    root,
+    tools,
+    manager: { activeVersion: curMgr.version, verified: mgrVerified },
+    supervisor: { pipe: supervisorPipePath(root), pipeOk, pid: pipePid },
+    task: taskInfo,
+    cache,
+    suites,
+    findings,
+  };
+}
+
+// Strictly read-only passive observation: never fetches, installs, or starts an app.
+export function status(rootInput) {
+  const root = normalizeLocalPath(rootInput);
+  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  const currentManager = readJson(join(root, 'current-manager.json'), 8192);
+  const lastState = existsSync(join(root, 'state.json')) ? readJson(join(root, 'state.json'), FILE_LIMIT) : null;
+  const supPath = join(root, 'runtime', 'supervisor.json');
+  const legacyDaemonPath = join(root, 'daemon.json');
+  let supervisor = null;
+  for (const p of [supPath, legacyDaemonPath]) {
+    if (existsSync(p)) {
+      try {
+        const info = readJson(p, 16384);
+        supervisor = { ...info, alive: isProcessAlive(info.pid) };
+        break;
+      } catch { /* Try next. */ }
+    }
+  }
+
+  const suites = {};
+  for (const [id, policy] of Object.entries(cfg.suites)) {
+    const suiteDir = resolveSuiteDir(root, id, policy);
+    let installed = null;
+    try { installed = readInstalledSuiteSlot(suiteDir); } catch { /* Corrupted or absent. */ }
+    let heartbeat = null;
+    const hbPath = join(suiteDir, 'runtime', 'heartbeat.json');
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (!existsSync(hbPath)) break;
+      try {
+        const hb = readJson(hbPath, 16384);
+        heartbeat = { ...hb, alive: isProcessAlive(hb.pid) };
+        break;
+      } catch {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
+      }
+    }
+    const peers = [];
+    const peersDir = join(suiteDir, 'runtime', 'peers');
+    if (existsSync(peersDir)) {
+      for (const file of readdirSync(peersDir).sort()) {
+        if (!file.endsWith('.json')) continue;
+        try {
+          const peer = readJson(join(peersDir, file), 16384);
+          peers.push({ ...peer, alive: isProcessAlive(peer.pid) });
+        } catch { /* Skip mid-write peer file. */ }
+      }
+    }
+    suites[id] = {
+      policy: policy.mode,
+      installRoot: suiteDir,
+      installed: installed ? {
+        format: installed.format,
+        generation: installed.generation ?? 1,
+        revision: installed.revision,
+        commit: installed.commit,
+        installedByManager: installed.installedByManager,
+        selectedAt: installed.selectedAt,
+        slotDir: installed.slotDir,
+        envDirs: installed.envDirs,
+        apps: installed.apps?.map(a => ({ id: a.id, kind: a.kind, commands: a.commands })) ?? [],
+        items: installed.items,
+      } : null,
+      serving: heartbeat,
+      peers,
+      lastReconcile: lastState?.suites?.[id] ?? null,
+    };
+  }
+
+  return {
+    observedAt: new Date().toISOString(),
+    root,
+    cachePaths: resolveCachePaths(root, cfg),
+    taskName: cfg.taskName,
+    taskMode: cfg.taskMode,
+    cadenceMinutes: cfg.cadenceMinutes,
+    configPollMinutes: cfg.configPollMinutes,
+    supervisor,
+    manager: {
+      activeVersion: currentManager.version,
+      commit: currentManager.commit ?? null,
+      slotPath: currentManager.slotPath,
+      selectedAt: currentManager.selectedAt,
+      lastReconcile: lastState?.manager ?? null,
+    },
+    lastGc: lastState?.gc ?? null,
+    suites,
+  };
+}
+
+function collectFilesRecursive(baseDir, currentDir, ignoreTop = new Set(), out = []) {
+  for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
+    const full = join(currentDir, entry.name);
+    const rel = full.slice(baseDir.length + 1).replaceAll('\\', '/');
+    const top = rel.split('/')[0];
+    if (ignoreTop.has(top) || entry.name.startsWith('.')) continue;
+    if (entry.isDirectory()) collectFilesRecursive(baseDir, full, ignoreTop, out);
+    else if (entry.isFile()) out.push({ rel, full });
+  }
+  return out;
+}
+
+export function promote(inputDir, targetDir, { simulateReleaseDir = null, releaseRepo = null, releaseTag = null } = {}) {
+  const src = normalizeLocalPath(inputDir);
+  const dst = normalizeLocalPath(targetDir);
+  ensureDir(dst);
+
+  // Modular suite-v1 promotion: keeps suite.json tiny and writes split per-platform lock files under manifest/.
+  // When simulateReleaseDir is supplied, publishes declared release-assets/ artifacts into a local
+  // simulated GitHub Release tree (<dir>/<owner>/<repo>/<tag>/<asset> + release-manifest.json) and
+  // rewrites manifest/envs/*.json sources to gh-release:<owner>/<repo>@<tag>/<asset> with locked SHA-256s.
+  const suiteSrcPath = join(src, 'suite.json');
+  if (existsSync(suiteSrcPath)) {
+    const suiteRaw = readJson(suiteSrcPath, FILE_LIMIT);
+    const manifestDir = suiteRaw.manifestDir ? assertSafeRelPath(suiteRaw.manifestDir) : 'manifest';
+    const simDir = simulateReleaseDir ? normalizeLocalPath(simulateReleaseDir) : null;
+    const tag = releaseTag || (suiteRaw.release?.version ? `v${suiteRaw.release.version}` : 'v0.0.0-sim');
+    const repoSlug = releaseRepo || suiteRaw.release?.repository || `local/${suiteRaw.suiteId}`;
+    if (simDir && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(repoSlug)) {
+      throw new Error(`Invalid releaseRepo for simulated release: ${repoSlug}`);
+    }
+    const ignoreTop = new Set(['.git', 'node_modules', '.venv', ...(simDir ? ['release-assets'] : [])]);
+    const allFiles = collectFilesRecursive(src, src, ignoreTop);
+    const slotFiles = {};
+    let totalBytes = 0;
+
+    for (const { rel, full } of allFiles) {
+      const bytes = readFileSync(full);
+      totalBytes += bytes.length;
+      const destFull = resolveContainedPath(dst, rel);
+      ensureDir(dirname(destFull));
+      replaceFile(destFull, bytes);
+      if (rel !== 'suite.json' && !rel.startsWith(`${manifestDir}/`)) {
+        slotFiles[rel] = digest(bytes);
+      }
+    }
+
+    let simulatedRelease = null;
+    if (simDir) {
+      const [owner, repo] = repoSlug.split('/');
+      const releaseOutDir = ensureDir(join(simDir, owner, repo, tag));
+      const publishedAssets = [];
+      const envsDir = join(dst, ...manifestDir.split('/'), 'envs');
+      if (existsSync(envsDir)) {
+        for (const entry of readdirSync(envsDir).sort()) {
+          if (!entry.endsWith('.json')) continue;
+          const envPath = join(envsDir, entry);
+          const envSpec = readJson(envPath, MANIFEST_LIMIT);
+          let mutated = false;
+          for (const pkg of (envSpec.packages || [])) {
+            const candidatePaths = [];
+            if (pkg.localFile) candidatePaths.push(resolve(src, pkg.localFile));
+            candidatePaths.push(join(src, 'release-assets', pkg.filename));
+            const found = candidatePaths.find(p => existsSync(p) && lstatSync(p).isFile());
+            if (!found) continue;
+            const assetBytes = readFileSync(found);
+            const assetSha = digest(assetBytes);
+            replaceFile(join(releaseOutDir, pkg.filename), assetBytes);
+            publishedAssets.push({ name: pkg.filename, bytes: assetBytes.length, sha256: assetSha });
+            pkg.sha256 = assetSha;
+            pkg.bytes = assetBytes.length;
+            const ghRef = `gh-release:${repoSlug}@${tag}/${pkg.filename}`;
+            const existingSources = Array.isArray(pkg.sources) ? pkg.sources.filter(s => s !== ghRef) : [];
+            pkg.sources = [ghRef, ...existingSources];
+            delete pkg.localFile;
+            mutated = true;
+          }
+          if (mutated) {
+            delete envSpec.envHash;
+            writeJson(envPath, envSpec);
+          }
+        }
+      }
+      const releaseManifest = {
+        format: 1,
+        simulated: true,
+        repository: repoSlug,
+        tag,
+        publishedAt: new Date().toISOString(),
+        assets: publishedAssets,
+      };
+      writeJson(join(releaseOutDir, 'release-manifest.json'), releaseManifest);
+      simulatedRelease = { directory: releaseOutDir, repository: repoSlug, tag, assetCount: publishedAssets.length };
+    }
+
+    const fileCount = allFiles.length + 1;
+    const maxFiles = suiteRaw.budgets?.maxFileCount ?? STAGE_BUDGETS.maxDefaultFileCount;
+    if (fileCount > maxFiles) {
+      throw new Error(`Promoted suite exceeds file-count budget (${fileCount} > ${maxFiles}); bundle or compact assets to avoid Defender scan storms`);
+    }
+
+    const filesManifestRel = `${manifestDir}/files.json`;
+    writeJson(resolveContainedPath(dst, filesManifestRel), {
+      format: 1,
+      fileCount: Object.keys(slotFiles).length,
+      totalBytes,
+      files: slotFiles,
+    });
+
+    const suiteOut = {
+      ...suiteRaw,
+      schemaVersion: 1,
+      manifestDir,
+      release: {
+        ...(suiteRaw.release || {}),
+        ...(simDir ? { repository: repoSlug, tag } : {}),
+        promotedAt: suiteRaw.release?.promotedAt ?? new Date().toISOString(),
+      },
+      budgets: {
+        ...(suiteRaw.budgets || {}),
+        totalBytes,
+        fileCount,
+      },
+    };
+    writeJson(join(dst, 'suite.json'), suiteOut);
+    // Emit .gitattributes (* -text) so Windows core.autocrlf never rewrites promoted line endings in Git.
+    if (!existsSync(join(dst, '.gitattributes'))) {
+      replaceFile(join(dst, '.gitattributes'), Buffer.from('* -text\n', 'utf8'));
+    }
+
+    // Re-decode the written footprint to guarantee every hash and platform lockfile is valid.
+    const verified = readFolderFootprint(dst);
+    return {
+      event: 'promoted',
+      format: 'suite-v1',
+      suiteId: verified.footprint.suiteId,
+      revision: verified.footprint.revision,
+      shortSlotId: verified.footprint.shortSlotId,
+      fileCount,
+      totalBytes,
+      folder: dst,
+      ...(simulatedRelease ? { simulatedRelease } : {}),
+    };
+  }
+
+  // Legacy catalog-v1 / catalog-set-v1 promotion.
+  const listPath = join(src, 'suite-files.json');
+  if (!existsSync(listPath)) {
+    const bytes = readRegular(join(src, 'catalog.json'), CATALOG_LIMIT);
+    const catalog = decodeCatalog(bytes);
+    replaceFile(join(dst, 'catalog.json'), bytes);
+    return { event: 'promoted', format: 'catalog-v1', revision: catalog.revision, folder: dst };
+  }
+  const names = readJson(listPath, 4096);
+  checkCatalogNames(names);
+  const files = Object.create(null);
+  const objectsDir = ensureDir(join(dst, 'objects'));
+  for (const name of [...names].sort()) {
+    const data = readRegular(join(src, `${name}.json`), CATALOG_LIMIT);
+    const rev = decodeCatalog(data).revision;
+    files[name] = rev;
+    replaceFile(join(objectsDir, `${rev}.json`), data);
+  }
+  const manifestBytes = Buffer.from(JSON.stringify({ format: 'catalog-set-v1', files }), 'utf8');
+  replaceFile(join(dst, 'catalog.json'), manifestBytes);
+  return { event: 'promoted', format: 'catalog-set-v1', revision: digest(manifestBytes), folder: dst };
+}
+
+function launchViaWmi(commandLine) {
+  if (process.platform !== 'win32') throw new Error('WMI launch requires Windows');
+  const escaped = commandLine.replaceAll("'", "''");
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${escaped}' }
+    if ($res.ReturnValue -ne 0) { throw "Win32_Process.Create failed with code $($res.ReturnValue)" }
+    [pscustomobject]@{ pid = [int]$res.ProcessId; returnValue = [int]$res.ReturnValue } | ConvertTo-Json -Compress
+  `;
+  const enc = Buffer.from(script, 'utf16le').toString('base64');
+  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
+    env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 20000,
+  });
+  if (r.error || r.status !== 0) throw new Error(`WMI launch failed: ${(r.stderr || r.error?.message || '').trim()}`);
+  return JSON.parse(r.stdout.trim());
+}
+
+export function sendSupervisorCommand(rootInput, payload, { timeoutMs = 5000 } = {}) {
+  const root = normalizeLocalPath(rootInput);
+  const pipe = supervisorPipePath(root);
+  return new Promise((resolvePromise, rejectPromise) => {
+    const sock = createConnection(pipe);
+    let data = '';
+    const timer = setTimeout(() => {
+      sock.destroy();
+      rejectPromise(new Error(`Supervisor IPC timeout on ${pipe}`));
+    }, timeoutMs);
+    sock.setEncoding('utf8');
+    sock.on('connect', () => { sock.write(`${JSON.stringify(payload)}\n`); });
+    sock.on('data', chunk => {
+      data += chunk;
+      const nl = data.indexOf('\n');
+      if (nl !== -1) {
+        clearTimeout(timer);
+        sock.end();
+        try { resolvePromise(JSON.parse(data.slice(0, nl))); }
+        catch (err) { rejectPromise(err); }
+      }
+    });
+    sock.on('error', err => { clearTimeout(timer); rejectPromise(err); });
+  });
+}
+
+// Switchframe Supervisor: clean user-session daemon owning fs.watch + 30-min backup config polling,
+// remote reconcile timer, peer-restart service switchover, crash backoff, recurring jobs,
+// manager self-switchover, and local Named Pipe CLI control (zero TCP ports).
+export async function runSupervisor(rootInput, { localWatchOnly = false, configPollMs = null, skipInitialReconcile = false } = {}) {
+  const root = normalizeLocalPath(rootInput);
+  const runtimeDir = ensureDir(join(root, 'runtime'));
+  const lockPath = join(runtimeDir, 'supervisor.lock');
+  const supFile = join(runtimeDir, 'supervisor.json');
+  const legacyDaemonFile = join(root, 'daemon.json');
+  const configPath = join(root, 'config.json');
+  const mgrPtrPath = join(root, 'current-manager.json');
+  const dispatch = join(root, 'bin', 'dispatch.mjs');
+
+  // Single-instance Supervisor lock (recover stale lock if previous PID died).
+  let lockAcquired = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      try { writeFileSync(fd, `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })}\n`); }
+      finally { closeSync(fd); }
+      lockAcquired = true;
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      try {
+        const holder = readJson(lockPath, 2048);
+        if (holder && isProcessAlive(holder.pid) && holder.pid !== process.pid) {
+          return { event: 'already-running', pid: holder.pid };
+        }
+      } catch { /* Stale or unreadable. */ }
+      rmSync(lockPath, { force: true });
+    }
+  }
+  if (!lockAcquired) throw new Error(`Could not acquire Supervisor lock: ${lockPath}`);
+
+  const startedAt = new Date().toISOString();
+  let cycles = 0;
+  let localTriggers = 0;
+  let configReloads = 0;
+  let configPolls = 0;
+  let reconciling = false;
+  let shuttingDown = false;
+  let activeCfg = validateConfig(readJson(configPath, FILE_LIMIT));
+  let activeMgrVersion = existsSync(mgrPtrPath) ? readJson(mgrPtrPath, 8192).version : null;
+  let lastConfigHash = digest(readRegular(configPath, FILE_LIMIT));
+  let intervalMs = Math.max(60 * 60 * 1000, activeCfg.cadenceMinutes * 60 * 1000);
+  const effectiveConfigPollMs = Number.isSafeInteger(configPollMs) && configPollMs >= 50
+    ? configPollMs
+    : (activeCfg.configPollMinutes ? activeCfg.configPollMinutes * 60 * 1000 : DEFAULT_CONFIG_POLL_MS);
+  let lastCycleAt = null;
+  let sourceWatchers = [];
+  let suiteWatchers = new Map();
+  let remoteTimer = null;
+  let configPollTimer = null;
+  let localDebounce = null;
+  let cfgDebounce = null;
+  let ipcServer = null;
+
+  // Managed service state keyed by `${suiteId}/${appId}`
+  // Value: { suiteId, appId, activeGen, activeRevision, pid, crashes, backoffTimer, paused }
+  const managedServices = new Map();
+  const jobTimers = new Map();
+  const runningJobs = new Set();
+
+  const saveSupervisorState = () => {
+    const payload = {
+      pid: process.pid,
+      startedAt,
+      managerVersion: activeMgrVersion,
+      cadenceMinutes: activeCfg.cadenceMinutes,
+      configPollMs: effectiveConfigPollMs,
+      intervalMs,
+      localWatchOnly,
+      pipe: supervisorPipePath(root),
+      lastCycleAt,
+      cycles,
+      localTriggers,
+      configReloads,
+      configPolls,
+      services: Object.fromEntries([...managedServices.entries()].map(([k, v]) => [k, {
+        activeGen: v.activeGen,
+        activeRevision: v.activeRevision,
+        pid: v.pid,
+        alive: isProcessAlive(v.pid),
+        crashes: v.crashes,
+        paused: v.paused,
+      }])),
+    };
+    try { writeJson(supFile, payload); } catch { /* Best-effort. */ }
+    try { writeJson(legacyDaemonFile, payload); } catch { /* Legacy compat. */ }
+  };
+
+  function spawnServicePeer(suiteId, suiteDir, snap, app, state) {
+    const launch = resolveAppLaunch(suiteDir, snap, app);
+    const child = spawn(launch.exe, launch.args, {
+      cwd: launch.dataDir,
+      env: launch.env,
+      windowsHide: true,
+      shell: false,
+      detached: true,
+      stdio: 'ignore',
+    });
+    const gen = snap.generation ?? 1;
+    const rev = snap.revision;
+    state.activeGen = gen;
+    state.activeRevision = rev;
+    state.pid = child.pid;
+    state.startedAt = new Date().toISOString();
+    saveSupervisorState();
+
+    child.once('exit', () => {
+      if (shuttingDown) return;
+      // Only restart if this exited process is STILL the currently selected generation and not paused.
+      if (state.paused || state.activeGen !== gen || state.activeRevision !== rev) return;
+      state.crashes++;
+      const threshold = app.service?.crashLoopThreshold ?? 5;
+      if (state.crashes > threshold) {
+        saveSupervisorState();
+        return;
+      }
+      const minSec = app.service?.minBackoffSec ?? 2;
+      const maxSec = app.service?.maxBackoffSec ?? 300;
+      const delayMs = Math.min(maxSec, minSec * (2 ** (state.crashes - 1))) * 1000;
+      if (state.backoffTimer) clearTimeout(state.backoffTimer);
+      state.backoffTimer = setTimeout(() => {
+        state.backoffTimer = null;
+        if (shuttingDown || state.paused || state.activeGen !== gen) return;
+        try {
+          const latest = readInstalledSuiteSlot(suiteDir);
+          if (latest && latest.generation === gen && latest.revision === rev) {
+            const latestApp = latest.apps.find(a => a.id === app.id);
+            if (latestApp) spawnServicePeer(suiteId, suiteDir, latest, latestApp, state);
+          }
+        } catch { /* Will retry on next reconcile/watch. */ }
+      }, delayMs);
+      state.backoffTimer.unref();
+      saveSupervisorState();
+    });
+    child.unref();
+  }
+
+  function reconcileSuiteRuntime(suiteId, policy) {
+    const suiteDir = resolveSuiteDir(root, suiteId, policy);
+    let snap = null;
+    try { snap = readInstalledSuiteSlot(suiteDir); } catch { return; }
+    if (!snap || snap.format !== 'suite-v1') return;
+
+    // 1. Resident services (immediate peer-restart on generation change; old peer drains on its own)
+    const activeAppKeys = new Set();
+    for (const app of snap.apps) {
+      if (app.kind === 'service') {
+        const key = `${suiteId}/${app.id}`;
+        activeAppKeys.add(key);
+        let state = managedServices.get(key);
+        if (!state) {
+          state = { suiteId, appId: app.id, activeGen: null, activeRevision: null, pid: null, crashes: 0, backoffTimer: null, paused: false };
+          managedServices.set(key, state);
+        }
+        const gen = snap.generation ?? 1;
+        if (state.paused && state.activeGen === gen) continue;
+        const needLaunch = state.activeGen !== gen || state.activeRevision !== snap.revision || !isProcessAlive(state.pid);
+        if (needLaunch) {
+          if (state.activeGen !== gen) {
+            state.crashes = 0;
+            state.paused = false;
+          }
+          if (state.backoffTimer) { clearTimeout(state.backoffTimer); state.backoffTimer = null; }
+          if (app.service?.switchoverMode === 'in-process' && isProcessAlive(state.pid)) {
+            state.activeGen = gen;
+            state.activeRevision = snap.revision;
+            saveSupervisorState();
+          } else {
+            spawnServicePeer(suiteId, suiteDir, snap, app, state);
+          }
+        }
+      } else if (app.kind === 'job') {
+        const jKey = `${suiteId}/${app.id}`;
+        activeAppKeys.add(jKey);
+        if (!jobTimers.has(jKey)) {
+          const runJobOnce = () => {
+            if (shuttingDown) return;
+            if (runningJobs.has(jKey) && app.job.overlap === 'skip') return;
+            runningJobs.add(jKey);
+            try {
+              const latest = readInstalledSuiteSlot(suiteDir);
+              const latestApp = latest?.apps?.find(a => a.id === app.id);
+              if (latest && latestApp) {
+                const launch = resolveAppLaunch(suiteDir, latest, latestApp);
+                const jChild = spawn(launch.exe, launch.args, {
+                  cwd: launch.dataDir, env: launch.env, windowsHide: true, shell: false, stdio: 'ignore',
+                });
+                const killT = setTimeout(() => { try { jChild.kill(); } catch {} }, (latestApp.job?.timeoutSec ?? 60) * 1000);
+                killT.unref();
+                jChild.once('exit', () => { clearTimeout(killT); runningJobs.delete(jKey); });
+              } else {
+                runningJobs.delete(jKey);
+              }
+            } catch { runningJobs.delete(jKey); }
+          };
+          const t = setInterval(runJobOnce, app.job.intervalSec * 1000);
+          t.unref();
+          jobTimers.set(jKey, t);
+        }
+      }
+    }
+    // Clear timers for removed jobs of this suite
+    for (const [jKey, t] of [...jobTimers.entries()]) {
+      if (jKey.startsWith(`${suiteId}/`) && !activeAppKeys.has(jKey)) {
+        clearInterval(t);
+        jobTimers.delete(jKey);
+      }
+    }
+  }
+
+  const runReconcileChild = (extraArgs, isLocal) => {
+    if (reconciling || shuttingDown) return;
+    reconciling = true;
+    try {
+      spawnSync(process.execPath, [dispatch, 'reconcile', ...extraArgs], {
+        cwd: root,
+        env: buildMinimalEnv({ extraPath: [dirname(process.execPath)] }),
+        windowsHide: true,
+        shell: false,
+        encoding: 'utf8',
+        timeout: 360_000,
+      });
+      if (isLocal) localTriggers++; else cycles++;
+      lastCycleAt = new Date().toISOString();
+      // Immediately reconcile services after reconcile in case fs.watch event coalesced
+      for (const [id, pol] of Object.entries(activeCfg.suites)) reconcileSuiteRuntime(id, pol);
+      saveSupervisorState();
+    } catch { /* Failures are recorded in state.json. */ }
+    finally { reconciling = false; }
+  };
+
+  const onLocalChange = () => {
+    if (localDebounce) clearTimeout(localDebounce);
+    localDebounce = setTimeout(() => { localDebounce = null; runReconcileChild(['--local-only'], true); }, 200);
+  };
+
+  function closeWatchers() {
+    for (const w of sourceWatchers) { try { w.close(); } catch {} }
+    sourceWatchers = [];
+    for (const w of suiteWatchers.values()) { try { w.close(); } catch {} }
+    suiteWatchers.clear();
+  }
+
+  function applyConfig(cfg, isReload) {
+    activeCfg = cfg;
+    intervalMs = Math.max(60 * 60 * 1000, cfg.cadenceMinutes * 60 * 1000);
+    closeWatchers();
+
+    const watchDirs = new Set();
+    for (const [id, policy] of Object.entries(cfg.suites)) {
+      const suiteDir = ensureDir(resolveSuiteDir(root, id, policy));
+      // Watch each suite's current.json for near-instant service peer switchover!
+      try {
+        let sDebounce = null;
+        const sw = fsWatch(suiteDir, { persistent: true }, (_ev, name) => {
+          if (name && name !== 'current.json') return;
+          if (sDebounce) clearTimeout(sDebounce);
+          sDebounce = setTimeout(() => {
+            sDebounce = null;
+            reconcileSuiteRuntime(id, policy);
+          }, 40);
+        });
+        sw.on('error', () => {});
+        suiteWatchers.set(id, sw);
+      } catch { /* Fallback sweep still checks. */ }
+
+      // Launch or verify any already-selected suite-v1 services immediately.
+      reconcileSuiteRuntime(id, policy);
+
+      if (policy.mode === 'local-dev') watchDirs.add(policy.folder ?? join(suiteDir, 'staging'));
+      else if (policy.mode === 'local-folder') watchDirs.add(policy.folder);
+      else if (policy.mode === 'local-pin') {
+        watchDirs.add(policy.pinCheckout);
+        if (existsSync(join(policy.pinCheckout, '.git'))) watchDirs.add(join(policy.pinCheckout, '.git'));
+        if (existsSync(join(policy.pinCheckout, '.git', 'refs', 'heads'))) watchDirs.add(join(policy.pinCheckout, '.git', 'refs', 'heads'));
+      }
+    }
+
+    for (const dir of watchDirs) {
+      try {
+        if (existsSync(dir)) {
+          const w = fsWatch(dir, { persistent: true }, (_ev, name) => {
+            if (name && name.startsWith('.tmp-')) return;
+            onLocalChange();
+          });
+          w.on('error', () => {});
+          sourceWatchers.push(w);
+        }
+      } catch { /* Scheduled reconcile remains as fallback. */ }
+    }
+
+    if (remoteTimer) { clearInterval(remoteTimer); remoteTimer = null; }
+    if (!localWatchOnly) {
+      remoteTimer = setInterval(() => runReconcileChild([], false), intervalMs);
+    }
+    if (isReload) configReloads++;
+    saveSupervisorState();
+  }
+
+  function checkConfigAndManager(fromPoll = false) {
+    if (fromPoll) configPolls++;
+    try {
+      const rawBytes = readRegular(configPath, FILE_LIMIT);
+      const nextHash = digest(rawBytes);
+      if (nextHash !== lastConfigHash) {
+        const nextCfg = validateConfig(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBytes)));
+        lastConfigHash = nextHash;
+        applyConfig(nextCfg, true);
+      } else if (fromPoll) {
+        saveSupervisorState();
+      }
+    } catch { /* Keep previous valid config active while an edit is transient or invalid. */ }
+
+    // Check for Switchframe manager self-switchover (zero UAC!)
+    try {
+      if (existsSync(mgrPtrPath)) {
+        const ptr = readJson(mgrPtrPath, 8192);
+        if (activeMgrVersion && ptr.version && ptr.version !== activeMgrVersion) {
+          handoffToNewSupervisor();
+        }
+      }
+    } catch { /* Ignore transient read errors. */ }
+  }
+
+  function cleanupAndExit(code = 0) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (remoteTimer) clearInterval(remoteTimer);
+    if (configPollTimer) clearInterval(configPollTimer);
+    if (localDebounce) clearTimeout(localDebounce);
+    if (cfgDebounce) clearTimeout(cfgDebounce);
+    for (const t of jobTimers.values()) clearInterval(t);
+    for (const s of managedServices.values()) { if (s.backoffTimer) clearTimeout(s.backoffTimer); }
+    closeWatchers();
+    try { cfgWatcher?.close(); } catch {}
+    try { ipcServer?.close(); } catch {}
+    if (process.platform !== 'win32') {
+      try { rmSync(supervisorPipePath(root), { force: true }); } catch {}
+    }
+    try { rmSync(lockPath, { force: true }); } catch {}
+    process.exit(code);
+  }
+
+  function handoffToNewSupervisor() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (remoteTimer) clearInterval(remoteTimer);
+    if (configPollTimer) clearInterval(configPollTimer);
+    closeWatchers();
+    try { cfgWatcher?.close(); } catch {}
+    try { ipcServer?.close(); } catch {}
+    try { rmSync(lockPath, { force: true }); } catch {}
+    // Re-trigger the registered RunLevel=Limited task (zero UAC) only when that task actually runs supervisor;
+    // otherwise (legacy reconcile-mode tasks or --local-only) spawn a clean detached successor supervisor directly.
+    const env = buildMinimalEnv({ extraPath: [dirname(process.execPath)] });
+    let triggered = false;
+    if (process.platform === 'win32' && !localWatchOnly && activeCfg.taskName && activeCfg.taskMode === 'supervisor' && !/reconcile/iu.test(activeCfg.taskName)) {
+      const q = spawnSync('schtasks.exe', ['/Run', '/TN', activeCfg.taskName], { env, windowsHide: true, shell: false, timeout: 10_000 });
+      triggered = !q.error && q.status === 0;
+    }
+    if (!triggered) {
+      const child = spawn(process.execPath, [dispatch, 'supervisor', ...(localWatchOnly ? ['--local-only'] : [])], {
+        cwd: root, env, windowsHide: true, shell: false, detached: true, stdio: 'ignore',
+      });
+      child.unref();
+    }
+    process.exit(0);
+  }
+
+  // Local-only per-user Named Pipe (Windows) / Unix domain socket (POSIX) for CLI control.
+  const pipePath = supervisorPipePath(root);
+  if (process.platform !== 'win32') rmSync(pipePath, { force: true });
+  ipcServer = createNetServer(socket => {
+    let buf = '';
+    socket.setEncoding('utf8');
+    socket.on('data', chunk => {
+      buf += chunk;
+      const nl = buf.indexOf('\n');
+      if (nl === -1) return;
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      let response;
+      try {
+        const req = JSON.parse(line);
+        if (req.cmd === 'ping') {
+          response = { ok: true, pid: process.pid, managerVersion: activeMgrVersion, startedAt };
+        } else if (req.cmd === 'status') {
+          response = { ok: true, pid: process.pid, configReloads, configPolls, cycles, localTriggers, services: Object.fromEntries([...managedServices.entries()].map(([k, v]) => [k, { activeGen: v.activeGen, pid: v.pid, alive: isProcessAlive(v.pid), crashes: v.crashes, paused: v.paused }])) };
+        } else if (req.cmd === 'reload-config') {
+          checkConfigAndManager(false);
+          response = { ok: true, configReloads };
+        } else if (req.cmd === 'restart-service') {
+          const key = `${req.suiteId}/${req.appId}`;
+          const st = managedServices.get(key);
+          const pol = activeCfg.suites[req.suiteId];
+          if (!pol) throw new Error(`Unknown suite: ${req.suiteId}`);
+          const sDir = resolveSuiteDir(root, req.suiteId, pol);
+          const snap = readInstalledSuiteSlot(sDir);
+          const app = snap?.apps?.find(a => a.id === req.appId && a.kind === 'service');
+          if (!app) throw new Error(`Unknown service ${key}`);
+          if (st?.pid && isProcessAlive(st.pid)) { try { process.kill(st.pid); } catch {} }
+          const nextState = st || { suiteId: req.suiteId, appId: req.appId, activeGen: null, activeRevision: null, pid: null, crashes: 0, backoffTimer: null, paused: false };
+          nextState.paused = false;
+          nextState.crashes = 0;
+          managedServices.set(key, nextState);
+          spawnServicePeer(req.suiteId, sDir, snap, app, nextState);
+          response = { ok: true, service: key, pid: nextState.pid, generation: nextState.activeGen };
+        } else if (req.cmd === 'stop-service') {
+          const key = `${req.suiteId}/${req.appId}`;
+          const st = managedServices.get(key);
+          if (st) {
+            st.paused = true;
+            if (st.backoffTimer) { clearTimeout(st.backoffTimer); st.backoffTimer = null; }
+            if (st.pid && isProcessAlive(st.pid)) { try { process.kill(st.pid); } catch {} }
+            saveSupervisorState();
+          }
+          response = { ok: true, service: key, stopped: true };
+        } else if (req.cmd === 'gc') {
+          response = { ok: true, gc: runGarbageCollection(root, activeCfg) };
+        } else if (req.cmd === 'shutdown') {
+          socket.end(`${JSON.stringify({ ok: true, shuttingDown: true })}\n`, () => cleanupAndExit(0));
+          return;
+        } else {
+          response = { ok: false, error: `Unknown command: ${req.cmd}` };
+        }
+      } catch (err) {
+        response = { ok: false, error: err.message };
+      }
+      socket.end(`${JSON.stringify(response)}\n`);
+    });
+  });
+  ipcServer.on('error', () => { /* Continue without IPC if pipe is unavailable. */ });
+  ipcServer.listen(pipePath);
+
+  applyConfig(activeCfg, false);
+
+  // Watch config.json and current-manager.json via OS fs.watch
+  let cfgWatcher = null;
+  try {
+    cfgWatcher = fsWatch(root, { persistent: true }, (_ev, name) => {
+      if (name && name !== 'config.json' && name !== 'current-manager.json') return;
+      if (cfgDebounce) clearTimeout(cfgDebounce);
+      cfgDebounce = setTimeout(() => { cfgDebounce = null; checkConfigAndManager(false); }, 150);
+    });
+    cfgWatcher.on('error', () => {});
+  } catch { /* Backup config poll guarantees reload even if fs.watch fails. */ }
+
+  // Guaranteed 30-minute backup config poll, independent of remote polling interval!
+  configPollTimer = setInterval(() => checkConfigAndManager(true), effectiveConfigPollMs);
+
+  if (!localWatchOnly && !skipInitialReconcile) {
+    runReconcileChild([], false);
+  }
+
+  process.on('SIGTERM', () => cleanupAndExit(0));
+  process.on('SIGINT', () => cleanupAndExit(0));
+}
+
+export const runDaemon = runSupervisor;
+
+export function startSupervisor(rootInput, { localWatchOnly = false, configPollMs = null } = {}) {
+  const root = normalizeLocalPath(rootInput);
+  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  for (const p of [join(root, 'runtime', 'supervisor.json'), join(root, 'daemon.json')]) {
+    if (existsSync(p)) {
+      try {
+        const existing = readJson(p, 8192);
+        if (isProcessAlive(existing.pid)) return { started: false, alreadyRunning: true, pid: existing.pid };
+      } catch { /* Launch fresh below. */ }
+    }
+  }
+  const env = buildMinimalEnv({ extraPath: [dirname(process.execPath)] });
+  // Prefer triggering the registered RunLevel=Limited Scheduled Task so launch is born cleanly outside SSH.
+  if (process.platform === 'win32' && !localWatchOnly && !configPollMs && cfg.taskMode === 'supervisor') {
+    const q = spawnSync('schtasks.exe', ['/Query', '/TN', cfg.taskName], { env, windowsHide: true, shell: false, timeout: 10_000 });
+    if (!q.error && q.status === 0) {
+      const r = spawnSync('schtasks.exe', ['/Run', '/TN', cfg.taskName], { env, windowsHide: true, shell: false, timeout: 10_000 });
+      if (!r.error && r.status === 0) return { started: true, via: 'scheduled-task', taskName: cfg.taskName };
+    }
+  }
+  const dispatch = join(root, 'bin', 'dispatch.mjs');
+  const flag = localWatchOnly ? ' --local-only' : '';
+  const pollFlag = configPollMs ? ` --config-poll-ms ${configPollMs}` : '';
+  const cmd = `conhost.exe --headless "${process.execPath}" "${dispatch}" supervisor${flag}${pollFlag}`;
+  const launched = launchViaWmi(cmd);
+  return { started: true, via: 'wmi', localWatchOnly, launcherPid: launched.pid };
+}
+
+export const startDaemon = startSupervisor;
+
+export function startResidentApp(rootInput, suiteId) {
+  const root = normalizeLocalPath(rootInput);
+  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  if (!Object.hasOwn(cfg.suites, suiteId)) throw new Error(`Unknown suite: ${suiteId}`);
+  if (process.platform !== 'win32') throw new Error('Resident app launch requires Windows');
+  const suiteDir = resolveSuiteDir(root, suiteId, cfg.suites[suiteId]);
+  const portPath = join(suiteDir, 'runtime', 'port.json');
+  if (existsSync(portPath)) {
+    try {
+      const info = readJson(portPath, 4096);
+      if (isProcessAlive(info.pid)) return { started: false, alreadyRunning: true, suiteId, pid: info.pid };
+    } catch { /* Launch fresh below. */ }
+  }
+  const appTask = `${cfg.taskName}-App-${suiteId}`;
+  const dispatch = join(root, 'bin', 'dispatch.mjs');
+  const nodeExe = process.execPath;
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $taskName = '${appTask}'
+    $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless "${nodeExe}" "${dispatch}" serve-app --suite "${suiteId}"'
+    $tLogon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Days 30) -MultipleInstances IgnoreNew
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $tLogon -Settings $settings -Principal $principal -Force | Out-Null
+  `;
+  const enc = Buffer.from(script, 'utf16le').toString('base64');
+  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
+    env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 20000,
+  });
+  if (r.error || r.status !== 0) throw new Error(`Failed to register resident app task: ${(r.stderr || '').trim()}`);
+  const launched = launchViaWmi(`conhost.exe --headless "${nodeExe}" "${dispatch}" serve-app --suite "${suiteId}"`);
+  return { started: true, taskName: appTask, suiteId, launcherPid: launched.pid };
+}
+
+export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = false } = {}) {
+  const root = normalizeLocalPath(rootInput);
+  let taskResult = { removed: false };
+  const removedAppTasks = [];
+  const stoppedPids = [];
+  const suiteDirsToClean = [];
+
+  for (const p of [join(root, 'runtime', 'supervisor.json'), join(root, 'daemon.json')]) {
+    if (existsSync(p)) {
+      try {
+        const info = readJson(p, 16384);
+        if (isProcessAlive(info.pid)) {
+          process.kill(info.pid);
+          stoppedPids.push(info.pid);
+        }
+      } catch { /* Already exited. */ }
+    }
+  }
+
+  if (existsSync(join(root, 'config.json'))) {
+    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    taskResult = unregisterWindowsTask(cfg.taskName);
+    for (const [id, policy] of Object.entries(cfg.suites)) {
+      const suiteDir = resolveSuiteDir(root, id, policy);
+      if (removeSuiteFiles) suiteDirsToClean.push(suiteDir);
+      try {
+        const appRes = unregisterWindowsTask(`${cfg.taskName}-App-${id}`);
+        if (appRes.removed) removedAppTasks.push(`${cfg.taskName}-App-${id}`);
+      } catch { /* App task may not exist. */ }
+      const portPath = join(suiteDir, 'runtime', 'port.json');
+      if (existsSync(portPath)) {
+        try {
+          const info = readJson(portPath, 4096);
+          if (isProcessAlive(info.pid)) {
+            process.kill(info.pid);
+            stoppedPids.push(info.pid);
+          }
+        } catch { /* Already exited. */ }
+      }
+      const peersDir = join(suiteDir, 'runtime', 'peers');
+      if (existsSync(peersDir)) {
+        for (const f of readdirSync(peersDir)) {
+          if (!f.endsWith('.json')) continue;
+          try {
+            const peer = readJson(join(peersDir, f), 16384);
+            if (peer && isProcessAlive(peer.pid)) {
+              process.kill(peer.pid);
+              stoppedPids.push(peer.pid);
+            }
+          } catch { /* Already exited. */ }
+        }
+      }
+    }
+  }
+
+  if (stoppedPids.length) {
+    const until = performance.now() + 3000;
+    while (performance.now() < until && stoppedPids.some(pid => isProcessAlive(pid))) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+  if (removeFiles && existsSync(root)) {
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+  for (const sDir of suiteDirsToClean) {
+    if (existsSync(sDir)) {
+      rmSync(sDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  }
+  return { event: 'uninstalled', root, task: taskResult, removedAppTasks, stoppedPids, filesRemoved: removeFiles, suitesRemoved: suiteDirsToClean };
+}
+

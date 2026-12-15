@@ -1,0 +1,209 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  bootstrap, doctor, gc, promote, reconcile, reconcileUnlocked, resolveBootstrapParams,
+  rollbackSuite, runSupervisor, selfCheck, sendSupervisorCommand, startResidentApp,
+  startSupervisor, status, uninstall, validateConfig,
+} from './manager.mjs';
+import { FILE_LIMIT, defaultRoot, normalizeLocalPath, readJson, resolveSuiteDir } from './store.mjs';
+import { runSuiteAppCommand, runSuiteCommand, serveSuiteApp } from './suite-app.mjs';
+
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {};
+  let passthrough = [];
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (token === '--') {
+      passthrough = argv.slice(i + 1);
+      break;
+    }
+    if (token.startsWith('--')) {
+      const key = token.slice(2);
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) flags[key] = true;
+      else { flags[key] = next; i++; }
+    } else {
+      positional.push(token);
+    }
+  }
+  return { positional, flags, passthrough };
+}
+
+function getSuiteDirFromConfig(root, suiteId) {
+  const cfgPath = join(root, 'config.json');
+  if (existsSync(cfgPath)) {
+    try {
+      const cfg = validateConfig(readJson(cfgPath, FILE_LIMIT));
+      if (cfg.suites[suiteId]) return resolveSuiteDir(root, suiteId, cfg.suites[suiteId]);
+    } catch { /* Fall back to default resolution. */ }
+  }
+  return resolveSuiteDir(root, suiteId, null);
+}
+
+export async function main(argv, context = {}) {
+  const { positional, flags, passthrough } = parseArgs(argv);
+  const [command, ...rest] = positional;
+  const root = flags.root ? normalizeLocalPath(flags.root) : (context.root || defaultRoot());
+
+  if (command === 'bootstrap') {
+    // Env vars may supply optional bootstrap parameters ONLY here during bootstrap execution.
+    const bp = resolveBootstrapParams(rest, flags, process.env);
+    if (!bp.configPath) {
+      throw new Error('Usage: bootstrap <config.json> [--root <dir>] [--no-schedule] [--no-uac]');
+    }
+    const result = await bootstrap(bp.configPath, bp.root, {
+      registerSchedule: bp.registerSchedule,
+      allowUac: bp.allowUac,
+      versionLabel: bp.versionLabel,
+      attended: bp.attended,
+    });
+    console.log(JSON.stringify(result));
+    return;
+  }
+
+  if (command === 'reconcile' || command === 'check') {
+    const fn = flags.unlocked ? reconcileUnlocked : reconcile;
+    const result = await fn(root, context, {
+      attended: Boolean(flags.attended),
+      skipSelfUpdate: Boolean(flags['skip-self-update']),
+      localOnly: Boolean(flags['local-only']),
+      onlySuite: typeof flags.suite === 'string' ? flags.suite : null,
+    });
+    console.log(JSON.stringify(result));
+    return;
+  }
+
+  if (command === 'gc') {
+    console.log(JSON.stringify(gc(root)));
+    return;
+  }
+
+  if (command === 'doctor') {
+    console.log(JSON.stringify(await doctor(root)));
+    return;
+  }
+
+  if (command === 'rollback') {
+    const suiteId = flags.suite || rest[0];
+    if (!suiteId) throw new Error('Usage: rollback --suite <suite-id> [--slot <slot-id>]');
+    console.log(JSON.stringify(rollbackSuite(root, suiteId, {
+      targetSlot: typeof flags.slot === 'string' ? flags.slot : null,
+    })));
+    return;
+  }
+
+  if (command === 'status') {
+    console.log(JSON.stringify(status(root)));
+    return;
+  }
+
+  if (command === 'self-check') {
+    console.log(JSON.stringify(selfCheck(root)));
+    return;
+  }
+
+  if (command === 'promote') {
+    const [src, dst] = rest;
+    if (!src || !dst) throw new Error('Usage: promote <input-dir> <target-staging-dir> [--simulate-release <dir>] [--release-repo <owner/repo>] [--release-tag <tag>]');
+    console.log(JSON.stringify(promote(src, dst, {
+      simulateReleaseDir: typeof flags['simulate-release'] === 'string' ? flags['simulate-release'] : null,
+      releaseRepo: typeof flags['release-repo'] === 'string' ? flags['release-repo'] : null,
+      releaseTag: typeof flags['release-tag'] === 'string' ? flags['release-tag'] : null,
+    })));
+    return;
+  }
+
+  if (command === 'suite-cmd') {
+    const suiteId = flags.suite || rest[0];
+    if (!suiteId) throw new Error('Usage: suite-cmd --suite <suite-id>');
+    console.log(JSON.stringify(runSuiteCommand(getSuiteDirFromConfig(root, suiteId))));
+    return;
+  }
+
+  if (command === 'run-app') {
+    const suiteId = flags.suite || rest[0];
+    const appId = flags.app || rest[1];
+    if (!suiteId || !appId) throw new Error('Usage: run-app --suite <suite-id> --app <app-or-cmd> [-- args...]');
+    const res = runSuiteAppCommand(getSuiteDirFromConfig(root, suiteId), appId, passthrough);
+    if (res.status === 'ready' && res.legacy) console.log(JSON.stringify(res.legacy));
+    process.exitCode = res.exitCode ?? 0;
+    return;
+  }
+
+  if (command === 'serve-app') {
+    const suiteId = flags.suite || rest[0];
+    if (!suiteId) throw new Error('Usage: serve-app --suite <suite-id> [--interval-ms 10000] [--heartbeat-ms 60000] [--max-lifetime-ms 0]');
+    const intervalMs = flags['interval-ms'] ? Number(flags['interval-ms']) : 10000;
+    const heartbeatMs = flags['heartbeat-ms'] ? Number(flags['heartbeat-ms']) : 60000;
+    const maxLifetimeMs = flags['max-lifetime-ms'] ? Number(flags['max-lifetime-ms']) : 0;
+    const { port } = await serveSuiteApp(getSuiteDirFromConfig(root, suiteId), { intervalMs, heartbeatMs, maxLifetimeMs });
+    console.log(JSON.stringify({ event: 'serving', suiteId, pid: process.pid, port }));
+    return;
+  }
+
+  if (command === 'supervisor' || command === 'daemon') {
+    await runSupervisor(root, {
+      localWatchOnly: Boolean(flags['local-only']),
+      configPollMs: flags['config-poll-ms'] ? Number(flags['config-poll-ms']) : null,
+      skipInitialReconcile: Boolean(flags['skip-initial-reconcile']),
+    });
+    return;
+  }
+
+  if (command === 'start-supervisor' || command === 'start-daemon') {
+    console.log(JSON.stringify(startSupervisor(root, {
+      localWatchOnly: Boolean(flags['local-only']),
+      configPollMs: flags['config-poll-ms'] ? Number(flags['config-poll-ms']) : null,
+    })));
+    return;
+  }
+
+  if (command === 'service') {
+    const [sub, target] = rest;
+    if (!sub) throw new Error('Usage: service <ping|status|reload-config|restart|stop|gc|shutdown> [suite/app]');
+    if (sub === 'ping' || sub === 'status' || sub === 'reload-config' || sub === 'gc' || sub === 'shutdown') {
+      console.log(JSON.stringify(await sendSupervisorCommand(root, { cmd: sub })));
+      return;
+    }
+    if (sub === 'restart' || sub === 'stop') {
+      const [suiteId, appId] = (target || '').split('/');
+      if (!suiteId || !appId) throw new Error(`Usage: service ${sub} <suite-id>/<app-id>`);
+      console.log(JSON.stringify(await sendSupervisorCommand(root, {
+        cmd: sub === 'restart' ? 'restart-service' : 'stop-service',
+        suiteId,
+        appId,
+      })));
+      return;
+    }
+    throw new Error(`Unknown service subcommand: ${sub}`);
+  }
+
+  if (command === 'start-app') {
+    const suiteId = flags.suite || rest[0];
+    if (!suiteId) throw new Error('Usage: start-app --suite <suite-id>');
+    console.log(JSON.stringify(startResidentApp(root, suiteId)));
+    return;
+  }
+
+  if (command === 'uninstall') {
+    console.log(JSON.stringify(uninstall(root, {
+      removeFiles: Boolean(flags['remove-files']),
+      removeSuiteFiles: Boolean(flags['remove-suites']),
+    })));
+    return;
+  }
+
+  throw new Error('Commands: bootstrap | check | reconcile | gc | supervisor | start-supervisor | service | status | self-check | promote | suite-cmd | run-app | serve-app | start-app | uninstall');
+}
+
+const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(normalizeLocalPath(process.argv[1])).href;
+if (invokedDirectly) {
+  main(process.argv.slice(2)).catch(err => {
+    console.error(err.message);
+    if (err.remediation) console.error(JSON.stringify({ event: 'auth-remediation-required', ...err.remediation }));
+    process.exitCode = 1;
+  });
+}
+

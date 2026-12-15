@@ -1,0 +1,710 @@
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
+  openSync, readFileSync, readSync, renameSync, rmSync, watch as fsWatch, writeFileSync,
+} from 'node:fs';
+import { constants as osConstants, setPriority } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+
+export const FILE_LIMIT = 256 * 1024;
+export const CATALOG_LIMIT = 65536;
+export const MANIFEST_LIMIT = 1024 * 1024;
+export const DEFAULT_CONFIG_POLL_MS = 30 * 60 * 1000;
+export const STAGE_BUDGETS = Object.freeze({
+  checkMaxMs: 10_000,
+  downloadMaxMs: 5 * 60 * 1000,
+  prepareMaxMs: 60 * 1000,
+  activateMaxMs: 1_000,
+  switchoverMaxMs: 5_000,
+  maxDefaultFileCount: 5_000,
+});
+
+const OS_ENV_ALLOWLIST = [
+  'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE',
+  'HOMEDRIVE', 'HOMEPATH', 'HOME', 'TEMP', 'TMP', 'USERNAME', 'USERDOMAIN',
+  'COMPUTERNAME', 'OS', 'PROCESSOR_ARCHITECTURE', 'ProgramFiles', 'ProgramFiles(x86)',
+  'ProgramW6432', 'CommonProgramFiles', 'SystemDrive', 'PATHEXT', 'NUMBER_OF_PROCESSORS',
+  'LANG', 'LC_ALL', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_RUNTIME_DIR',
+];
+
+export function currentPlatform() {
+  return `${process.platform}-${process.arch}`;
+}
+
+// Explicit minimal environment for every process-to-process launch:
+// never inherits caller SSH_*, COPILOT_*, GH_TOKEN, VIRTUAL_ENV, NODE_OPTIONS, or SWITCHFRAME_* vars.
+export function buildMinimalEnv({ extraPath = [], extraEnv = {}, includeSystemPath = true } = {}) {
+  const env = {};
+  for (const key of OS_ENV_ALLOWLIST) {
+    if (typeof process.env[key] === 'string' && process.env[key].length > 0) {
+      env[key] = process.env[key];
+    }
+  }
+  const pathParts = [];
+  for (const dir of extraPath) {
+    if (typeof dir === 'string' && dir.trim()) pathParts.push(dir);
+  }
+  if (includeSystemPath) {
+    if (process.platform === 'win32') {
+      const sysRoot = env.SYSTEMROOT || env.WINDIR || 'C:\\Windows';
+      pathParts.push(
+        join(sysRoot, 'System32'),
+        sysRoot,
+        join(sysRoot, 'System32', 'Wbem'),
+        join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0'),
+      );
+    } else {
+      pathParts.push('/usr/local/bin', '/usr/bin', '/bin');
+    }
+  }
+  const deduped = [];
+  const seen = new Set();
+  for (const p of pathParts) {
+    const k = process.platform === 'win32' ? p.toLowerCase() : p;
+    if (!seen.has(k)) { seen.add(k); deduped.push(p); }
+  }
+  env.PATH = deduped.join(process.platform === 'win32' ? ';' : ':');
+  for (const [k, v] of Object.entries(extraEnv)) {
+    if (v === undefined || v === null) delete env[k];
+    else env[k] = String(v);
+  }
+  return env;
+}
+
+export function setBelowNormalPriority(pid = process.pid) {
+  try {
+    setPriority(pid, osConstants.priority.PRIORITY_BELOW_NORMAL);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function withSingleFlightLock(lockPath, fn, { timeoutMs = 15_000, pollMs = 50 } = {}) {
+  ensureDir(dirname(lockPath));
+  const deadline = performance.now() + timeoutMs;
+  let acquired = false;
+  for (;;) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      try {
+        writeFileSync(fd, `${JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() })}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      // Recover automatically if the previous holder died.
+      try {
+        const holder = readJson(lockPath, 2048);
+        if (holder && Number.isSafeInteger(holder.pid) && !isProcessAlive(holder.pid)) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        try {
+          const st = lstatSync(lockPath, { throwIfNoEntry: false });
+          if (st && Date.now() - st.mtimeMs > 10_000) rmSync(lockPath, { force: true });
+        } catch { /* Retry. */ }
+      }
+      if (performance.now() >= deadline) {
+        throw new Error(`Timed out waiting for single-flight lock: ${lockPath}`);
+      }
+      await new Promise(r => setTimeout(r, pollMs));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    if (acquired) rmSync(lockPath, { force: true });
+  }
+}
+
+export function defaultApertureBase(root) {
+  const norm = normalizeLocalPath(root);
+  const parent = dirname(norm);
+  if (parent.toLowerCase().endsWith(`${sep}.aperture`)) return parent;
+  return join(parent, '.aperture');
+}
+
+export function resolveCachePaths(root, cfg = null) {
+  const base = defaultApertureBase(root);
+  const blobsDir = cfg?.cache?.blobsDir ? normalizeLocalPath(cfg.cache.blobsDir) : join(base, 'c');
+  const envsDir = cfg?.cache?.envsDir ? normalizeLocalPath(cfg.cache.envsDir) : join(base, 'e');
+  const readOnlyDirs = Array.isArray(cfg?.cache?.readOnlyDirs)
+    ? cfg.cache.readOnlyDirs.map(normalizeLocalPath)
+    : [];
+  const simulatedReleasesDir = cfg?.cache?.simulatedReleasesDir
+    ? normalizeLocalPath(cfg.cache.simulatedReleasesDir)
+    : null;
+  const maxBlobBytes = Number.isSafeInteger(cfg?.cache?.maxBlobBytes) ? cfg.cache.maxBlobBytes : 1024 * 1024 * 1024;
+  const maxBlobAgeDays = Number.isSafeInteger(cfg?.cache?.maxBlobAgeDays) ? cfg.cache.maxBlobAgeDays : 14;
+  const keepSlots = Number.isSafeInteger(cfg?.cache?.keepSlots) ? cfg.cache.keepSlots : 2;
+  const keepManagerSlots = Number.isSafeInteger(cfg?.cache?.keepManagerSlots) ? cfg.cache.keepManagerSlots : 2;
+  return { blobsDir, envsDir, readOnlyDirs, simulatedReleasesDir, maxBlobBytes, maxBlobAgeDays, keepSlots, keepManagerSlots };
+}
+
+// Flat per-suite roots directly under %LOCALAPPDATA%\<suiteId> (outside switchframe\)
+// to prevent Windows MAX_PATH exhaustion, while preserving legacy <root>\suites\<id>
+// paths for already-enrolled pilot suites.
+export function defaultSuiteInstallRoot(root, suiteId) {
+  const norm = normalizeLocalPath(root);
+  const legacyDir = join(norm, 'suites', suiteId);
+  if (existsSync(legacyDir)) return legacyDir;
+  const parent = dirname(norm);
+  if (parent.toLowerCase().endsWith(`${sep}.aperture`)) {
+    return join(dirname(parent), suiteId);
+  }
+  return join(parent, suiteId);
+}
+
+export function resolveSuiteDir(root, suiteId, policy = null) {
+  if (policy?.installRoot) return normalizeLocalPath(policy.installRoot);
+  return defaultSuiteInstallRoot(root, suiteId);
+}
+
+export function supervisorPipePath(root) {
+  const norm = normalizeLocalPath(root);
+  const key = digest(Buffer.from(process.platform === 'win32' ? norm.toLowerCase() : norm)).slice(0, 16);
+  if (process.platform === 'win32') return `\\\\.\\pipe\\aperture-sf-${key}`;
+  return join(norm, 'runtime', `sf-${key}.sock`);
+}
+
+export function assertSafeRelPath(rel) {
+  if (typeof rel !== 'string' || !rel || rel.length > 240 || rel.includes('\0') || isAbsolute(rel)) {
+    throw new Error(`Unsafe relative path: ${rel}`);
+  }
+  const normalized = rel.replaceAll('\\', '/');
+  if (normalized.startsWith('/') || /^[a-zA-Z]:/u.test(normalized)) {
+    throw new Error(`Path must be relative: ${rel}`);
+  }
+  const parts = normalized.split('/');
+  for (const part of parts) {
+    if (!part || part === '.' || part === '..') throw new Error(`Invalid path segment in: ${rel}`);
+  }
+  return normalized;
+}
+
+export function resolveContainedPath(baseDir, relPath) {
+  const safe = assertSafeRelPath(relPath);
+  const base = resolve(baseDir);
+  const full = resolve(base, ...safe.split('/'));
+  const rel = relative(base, full);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`Path escapes base directory: ${relPath}`);
+  }
+  return full;
+}
+
+export function digest(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+export function ensureDir(dir) {
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  if (!lstatSync(dir).isDirectory()) throw new Error(`Expected directory, not link: ${dir}`);
+  return dir;
+}
+
+export function readRegular(path, limit = FILE_LIMIT) {
+  const st = lstatSync(path);
+  if (!st.isFile() || st.size > limit) throw new Error(`Invalid file type or size: ${path}`);
+  const fd = openSync(path, 'r');
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.size > limit) throw new Error(`File changed or too large: ${path}`);
+    const buf = Buffer.alloc(fst.size);
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = readSync(fd, buf, offset, buf.length - offset, null);
+      if (!n) break;
+      offset += n;
+    }
+    if (offset !== fst.size) throw new Error(`File changed during read: ${path}`);
+    return buf;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function readJson(path, limit = FILE_LIMIT) {
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readRegular(path, limit)));
+}
+
+export function replaceFile(path, bytes) {
+  ensureDir(dirname(path));
+  const staging = join(dirname(path), `.tmp-${randomUUID()}`);
+  const data = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes, 'utf8');
+  const fd = openSync(staging, 'wx');
+  try {
+    try { writeFileSync(fd, data); } finally { closeSync(fd); }
+    const end = performance.now() + 800;
+    for (;;) {
+      try { renameSync(staging, path); return; }
+      catch (err) {
+        if (process.platform !== 'win32' || !['EPERM', 'EBUSY'].includes(err.code) || performance.now() >= end) throw err;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+    }
+  } catch (err) {
+    rmSync(staging, { force: true });
+    throw err;
+  }
+}
+
+export function writeJson(path, value) {
+  replaceFile(path, Buffer.from(`${JSON.stringify(value, null, 2)}\n`, 'utf8'));
+}
+
+export function publishNewFolder(from, to) {
+  const end = performance.now() + 800;
+  for (;;) {
+    if (lstatSync(to, { throwIfNoEntry: false })) return false;
+    try { renameSync(from, to); return true; }
+    catch (err) {
+      if (process.platform !== 'win32' || !['EPERM', 'EBUSY'].includes(err.code) || performance.now() >= end) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
+
+export function checkCatalogNames(names) {
+  if (!Array.isArray(names) || names.length < 1 || names.length > 16 || new Set(names).size !== names.length ||
+      !names.every(n => typeof n === 'string' && /^[a-z][a-z0-9-]{0,31}$/u.test(n) &&
+        !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|suite-files)$/u.test(n))) {
+    throw new Error('Expected 1 to 16 distinct portable catalog names');
+  }
+}
+
+export function decodeCatalog(bytes) {
+  const data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  if (data === null || typeof data !== 'object' || Array.isArray(data) ||
+      !Array.isArray(data.items) || data.items.length > 256 ||
+      !data.items.every(item => typeof item === 'string' && item.length > 0 &&
+        item.length <= 128 && !/[\u0000-\u001f\u007f-\u009f]/u.test(item))) {
+    throw new Error('Invalid catalog: expected items array of non-empty short strings');
+  }
+  const extraKeys = Object.keys(data).filter(k => !['items', 'version', 'label'].includes(k));
+  if (extraKeys.length) throw new Error(`Unexpected catalog fields: ${extraKeys.join(', ')}`);
+  return Object.freeze({
+    revision: digest(bytes),
+    items: Object.freeze([...data.items]),
+    ...(typeof data.version === 'string' ? { version: data.version } : {}),
+    ...(typeof data.label === 'string' ? { label: data.label } : {}),
+  });
+}
+
+export function decodeFootprint(bytes, baseFolder) {
+  const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  if (parsed?.format === 'catalog-set-v1') {
+    const { files } = parsed;
+    if (Object.keys(parsed).length !== 2 || !files || typeof files !== 'object' || Array.isArray(files)) {
+      throw new Error('Invalid catalog-set-v1 manifest');
+    }
+    checkCatalogNames(Object.keys(files));
+    const objects = new Map();
+    const catalogs = Object.create(null);
+    for (const [name, id] of Object.entries(files)) {
+      if (typeof id !== 'string' || !/^[a-f0-9]{64}$/u.test(id)) throw new Error(`Invalid object digest for ${name}`);
+      let data = objects.get(id);
+      if (!data) {
+        data = readRegular(join(baseFolder, 'objects', `${id}.json`), CATALOG_LIMIT);
+        objects.set(id, data);
+      }
+      const catalog = decodeCatalog(data);
+      if (catalog.revision !== id) throw new Error(`Object digest mismatch for ${name}`);
+      catalogs[name] = catalog;
+    }
+    const items = Object.keys(catalogs).sort().flatMap(k => catalogs[k].items.map(v => `${k}:${v}`));
+    return {
+      format: 'catalog-set-v1',
+      revision: digest(bytes),
+      bytes,
+      objects,
+      catalogs: Object.freeze(catalogs),
+      items: Object.freeze(items),
+    };
+  }
+  const catalog = decodeCatalog(bytes);
+  return {
+    format: 'catalog-v1',
+    revision: catalog.revision,
+    bytes,
+    objects: null,
+    catalogs: null,
+    items: catalog.items,
+    ...(catalog.version ? { version: catalog.version } : {}),
+    ...(catalog.label ? { label: catalog.label } : {}),
+  };
+}
+
+export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentPlatform()) {
+  const suite = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(suiteBytes));
+  if (!suite || typeof suite !== 'object' || Array.isArray(suite) || suite.schemaVersion !== 1) {
+    throw new Error('Invalid suite.json: expected schemaVersion 1');
+  }
+  if (typeof suite.suiteId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(suite.suiteId)) {
+    throw new Error(`Invalid suite.json suiteId: ${suite.suiteId}`);
+  }
+  const manifestDir = suite.manifestDir ? assertSafeRelPath(suite.manifestDir) : 'manifest';
+  if (!Array.isArray(suite.apps)) throw new Error('suite.json must declare an "apps" array (may be empty)');
+
+  const apps = [];
+  const seenAppIds = new Set();
+  const neededEnvs = new Set();
+  const neededRuntimes = new Set();
+  for (const app of suite.apps) {
+    if (!app || typeof app !== 'object' || Array.isArray(app)) throw new Error('Invalid app entry in suite.json');
+    if (typeof app.id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(app.id) || seenAppIds.has(app.id)) {
+      throw new Error(`Invalid or duplicate app id: ${app.id}`);
+    }
+    seenAppIds.add(app.id);
+    if (!['command', 'service', 'job'].includes(app.kind)) {
+      throw new Error(`Unsupported app kind "${app.kind}" for app ${app.id}`);
+    }
+    const entrypoint = assertSafeRelPath(app.entrypoint);
+    const runtime = typeof app.runtime === 'string' && app.runtime ? app.runtime : 'node';
+    if (runtime !== 'system') neededRuntimes.add(runtime);
+    const environment = typeof app.environment === 'string' && app.environment ? app.environment : null;
+    if (environment) neededEnvs.add(environment);
+    const args = Array.isArray(app.args) ? app.args.map(String) : [];
+    const commands = Array.isArray(app.commands)
+      ? app.commands.map(c => {
+          if (typeof c !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(c)) {
+            throw new Error(`Invalid public command name "${c}" for app ${app.id}`);
+          }
+          return c;
+        })
+      : (app.kind === 'command' ? [app.id] : []);
+    const service = app.kind === 'service' ? {
+      switchoverMode: app.service?.switchoverMode === 'in-process' ? 'in-process' : 'peer-restart',
+      readinessTimeoutSec: Number.isSafeInteger(app.service?.readiness?.timeoutSec) ? app.service.readiness.timeoutSec : 15,
+      drainGraceSec: Number.isSafeInteger(app.service?.drainGraceSec) ? app.service.drainGraceSec : 30,
+      forceTerminateAfterDrain: Boolean(app.service?.forceTerminateAfterDrain),
+      minBackoffSec: Number.isSafeInteger(app.service?.restartPolicy?.minBackoffSec) ? app.service.restartPolicy.minBackoffSec : 2,
+      maxBackoffSec: Number.isSafeInteger(app.service?.restartPolicy?.maxBackoffSec) ? app.service.restartPolicy.maxBackoffSec : 300,
+      crashLoopThreshold: Number.isSafeInteger(app.service?.restartPolicy?.crashLoopThreshold) ? app.service.restartPolicy.crashLoopThreshold : 5,
+    } : null;
+    const job = app.kind === 'job' ? {
+      intervalSec: Number.isSafeInteger(app.job?.intervalSec) && app.job.intervalSec >= 5 ? app.job.intervalSec : 300,
+      overlap: app.job?.overlap === 'queue' ? 'queue' : 'skip',
+      timeoutSec: Number.isSafeInteger(app.job?.timeoutSec) ? app.job.timeoutSec : 60,
+    } : null;
+    apps.push({
+      id: app.id,
+      kind: app.kind,
+      runtime,
+      environment,
+      entrypoint,
+      args,
+      commands,
+      dataSubdir: app.dataSubdir ? assertSafeRelPath(app.dataSubdir) : app.id,
+      service,
+      job,
+    });
+  }
+
+  // Load split manifest files on demand so suite.json stays small and only current-platform lockfiles are parsed.
+  const manifestBlobs = new Map();
+  const readOptional = rel => {
+    const data = loadRelFile(rel, true);
+    if (data) manifestBlobs.set(rel, data);
+    return data;
+  };
+  const readRequired = rel => {
+    const data = loadRelFile(rel, false);
+    if (!data) throw new Error(`Missing required manifest file: ${rel}`);
+    manifestBlobs.set(rel, data);
+    return data;
+  };
+
+  let runtimes = {};
+  const runtimesRel = `${manifestDir}/runtimes.json`;
+  const runtimesBytes = readOptional(runtimesRel);
+  if (runtimesBytes) {
+    const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(runtimesBytes));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) runtimes = parsed;
+  }
+
+  const environments = {};
+  for (const envName of [...neededEnvs].sort()) {
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(envName)) throw new Error(`Invalid environment name: ${envName}`);
+    const platformRel = `${manifestDir}/envs/${envName}.${platform}.json`;
+    const anyRel = `${manifestDir}/envs/${envName}.any.json`;
+    let envBytes = readOptional(platformRel);
+    let chosenRel = platformRel;
+    if (!envBytes) {
+      envBytes = readOptional(anyRel);
+      chosenRel = anyRel;
+    }
+    if (!envBytes) throw new Error(`Missing environment lock manifest for "${envName}" (${platform})`);
+    const envSpec = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(envBytes));
+    if (!envSpec || typeof envSpec !== 'object' || !['python-wheels', 'node-packages', 'archive'].includes(envSpec.kind)) {
+      throw new Error(`Invalid environment manifest ${chosenRel}`);
+    }
+    if (!Array.isArray(envSpec.packages)) throw new Error(`Environment ${chosenRel} must declare a packages array`);
+    for (const pkg of envSpec.packages) {
+      if (!pkg || typeof pkg.name !== 'string' || typeof pkg.filename !== 'string' ||
+          typeof pkg.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(pkg.sha256)) {
+        throw new Error(`Invalid locked package entry in ${chosenRel}`);
+      }
+      if (!Array.isArray(pkg.sources) || !pkg.sources.length) {
+        throw new Error(`Package ${pkg.name} in ${chosenRel} must declare at least one source`);
+      }
+    }
+    const computedEnvHash = digest(Buffer.from(JSON.stringify({
+      kind: envSpec.kind,
+      platform: envSpec.platform ?? platform,
+      runtime: envSpec.runtime ?? null,
+      packages: [...envSpec.packages].sort((a, b) => a.name.localeCompare(b.name) || a.filename.localeCompare(b.filename))
+        .map(p => ({ name: p.name, version: p.version ?? '', filename: p.filename, sha256: p.sha256 })),
+    })));
+    if (envSpec.envHash && envSpec.envHash !== computedEnvHash) {
+      throw new Error(`Environment envHash mismatch in ${chosenRel}`);
+    }
+    environments[envName] = {
+      ...envSpec,
+      name: envName,
+      relPath: chosenRel,
+      envHash: computedEnvHash,
+      shortHash: computedEnvHash.slice(0, 16),
+    };
+  }
+
+  const filesRel = `${manifestDir}/files.json`;
+  const filesBytes = readRequired(filesRel);
+  const filesParsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(filesBytes));
+  if (!filesParsed || typeof filesParsed !== 'object' || Array.isArray(filesParsed) || !filesParsed.files || typeof filesParsed.files !== 'object') {
+    throw new Error(`Invalid ${filesRel}: expected { files: { relPath: sha256 } }`);
+  }
+  const slotFiles = {};
+  for (const [rel, expectedSha] of Object.entries(filesParsed.files)) {
+    const safeRel = assertSafeRelPath(rel);
+    if (typeof expectedSha !== 'string' || !/^[a-f0-9]{64}$/u.test(expectedSha)) {
+      throw new Error(`Invalid SHA-256 for slot file ${safeRel}`);
+    }
+    slotFiles[safeRel] = expectedSha;
+  }
+
+  const revisionParts = [`suite.json:${digest(suiteBytes)}`];
+  for (const rel of [...manifestBlobs.keys()].sort()) {
+    revisionParts.push(`${rel}:${digest(manifestBlobs.get(rel))}`);
+  }
+  const revision = digest(Buffer.from(revisionParts.join('\n')));
+
+  return {
+    format: 'suite-v1',
+    suiteId: suite.suiteId,
+    revision,
+    shortSlotId: revision.slice(0, 16),
+    release: suite.release ?? {},
+    budgets: suite.budgets ?? {},
+    manifestDir,
+    suiteBytes,
+    manifestBlobs,
+    runtimes,
+    environments,
+    slotFiles,
+    apps,
+    items: Object.freeze(apps.map(a => `${a.kind}:${a.id}`)),
+  };
+}
+
+export function readInstalledSuiteSlot(suiteDir) {
+  const pointerPath = join(suiteDir, 'current.json');
+  if (!existsSync(pointerPath)) return null;
+  const pointer = readJson(pointerPath, 16384);
+  if (!pointer || typeof pointer.revision !== 'string' || !/^[a-f0-9]{64}$/u.test(pointer.revision)) {
+    throw new Error('Invalid suite current.json selection');
+  }
+  if (pointer.format === 'suite-v1' || pointer.slotLayout === 'v') {
+    const slotRel = pointer.slotId || pointer.revision.slice(0, 16);
+    const slotDir = join(suiteDir, 'v', slotRel);
+    const suiteBytes = readRegular(join(slotDir, 'suite.json'), FILE_LIMIT);
+    const decoded = decodeSuiteManifest(suiteBytes, (rel, optional) => {
+      const full = resolveContainedPath(slotDir, rel);
+      if (!existsSync(full)) {
+        if (optional) return null;
+        throw new Error(`Missing installed manifest file: ${rel}`);
+      }
+      return readRegular(full, MANIFEST_LIMIT);
+    });
+    if (decoded.revision !== pointer.revision) {
+      throw new Error('Installed suite-v1 slot bytes do not match selected revision');
+    }
+    const meta = existsSync(join(slotDir, 'metadata.json')) ? readJson(join(slotDir, 'metadata.json'), 32768) : {};
+    return Object.freeze({
+      suiteId: pointer.suiteId,
+      generation: Number.isSafeInteger(pointer.generation) ? pointer.generation : 1,
+      revision: decoded.revision,
+      shortSlotId: decoded.shortSlotId,
+      commit: pointer.commit ?? null,
+      pinCommit: pointer.pinCommit ?? null,
+      policy: pointer.policy ?? null,
+      installedByManager: pointer.installedByManager ?? null,
+      selectedAt: pointer.selectedAt ?? null,
+      slotDir,
+      format: 'suite-v1',
+      release: decoded.release,
+      apps: decoded.apps,
+      runtimes: decoded.runtimes,
+      environments: decoded.environments,
+      envDirs: meta.envDirs ?? pointer.envDirs ?? {},
+      items: decoded.items,
+      catalogs: null,
+    });
+  }
+  const slotDir = join(suiteDir, 'versions', pointer.revision);
+  const catalogBytes = readRegular(join(slotDir, 'catalog.json'), CATALOG_LIMIT);
+  const footprint = decodeFootprint(catalogBytes, slotDir);
+  if (footprint.revision !== pointer.revision) {
+    throw new Error('Installed suite slot bytes do not match selected revision');
+  }
+  return Object.freeze({
+    suiteId: pointer.suiteId,
+    generation: Number.isSafeInteger(pointer.generation) ? pointer.generation : 1,
+    revision: footprint.revision,
+    commit: pointer.commit ?? null,
+    pinCommit: pointer.pinCommit ?? null,
+    policy: pointer.policy ?? null,
+    installedByManager: pointer.installedByManager ?? null,
+    selectedAt: pointer.selectedAt ?? null,
+    slotDir,
+    format: footprint.format,
+    apps: [],
+    envDirs: {},
+    items: footprint.items,
+    catalogs: footprint.catalogs,
+  });
+}
+
+export function verifyManagerSlot(slotDir) {
+  const manifest = readJson(join(slotDir, 'manifest.json'), 16384);
+  if (!manifest || manifest.format !== 1 || typeof manifest.version !== 'string' || !manifest.files || typeof manifest.files !== 'object') {
+    throw new Error(`Invalid manager manifest in ${slotDir}`);
+  }
+  for (const [name, expected] of Object.entries(manifest.files)) {
+    if (!/^[a-z0-9._-]+\.mjs$/u.test(name) || typeof expected !== 'string' || !/^[a-f0-9]{64}$/u.test(expected)) {
+      throw new Error(`Invalid manager manifest entry: ${name}`);
+    }
+    const actual = digest(readRegular(join(slotDir, name), FILE_LIMIT));
+    if (actual !== expected) throw new Error(`Manager slot file integrity mismatch: ${name}`);
+  }
+  return manifest;
+}
+
+// Shared app helper: start once at app startup. Uses OS fs.watch for instant switchover
+// with near-zero idle CPU, plus a stat-gated fallback timer in case an OS event is missed.
+export function followSlot(suiteDir, { intervalMs = 10000, onUpdate } = {}) {
+  if (!Number.isSafeInteger(intervalMs) || intervalMs < 20 || intervalMs > 60000) {
+    throw new Error('intervalMs must be between 20 and 60000');
+  }
+  let current = null;
+  let error = null;
+  let lastPointerHash = null;
+  let lastStatSig = null;
+
+  function observe(force = false) {
+    try {
+      const pointerPath = join(suiteDir, 'current.json');
+      const st = lstatSync(pointerPath, { throwIfNoEntry: false });
+      if (!st) {
+        error = null;
+        return;
+      }
+      const sig = `${st.mtimeMs}:${st.size}:${st.ino}`;
+      if (!force && sig === lastStatSig) {
+        error = null;
+        return;
+      }
+      const raw = readRegular(pointerPath, 8192);
+      const ptrHash = digest(raw);
+      lastStatSig = sig;
+      if (ptrHash !== lastPointerHash) {
+        const next = readInstalledSuiteSlot(suiteDir);
+        const prev = current;
+        current = next;
+        lastPointerHash = ptrHash;
+        if (next && typeof onUpdate === 'function') {
+          try { onUpdate(next, prev); } catch { /* App callback errors must not break observation. */ }
+        }
+      }
+      error = null;
+    } catch (err) {
+      error = err.code ?? err.message;
+    }
+  }
+
+  observe(true);
+  let watcher = null;
+  let debounce = null;
+  try {
+    ensureDir(suiteDir);
+    watcher = fsWatch(suiteDir, { persistent: false }, (_event, filename) => {
+      if (filename && filename !== 'current.json') return;
+      if (debounce) return;
+      debounce = setTimeout(() => { debounce = null; observe(true); }, 30);
+      debounce.unref();
+    });
+    watcher.on('error', () => { /* Fallback timer keeps observing. */ });
+  } catch { /* Fallback timer keeps observing if fs.watch is unavailable. */ }
+
+  const timer = setInterval(() => observe(false), intervalMs);
+  timer.unref();
+  return Object.freeze({
+    get current() { return current; },
+    get error() { return error; },
+    refresh: () => observe(true),
+    close() {
+      clearInterval(timer);
+      if (debounce) clearTimeout(debounce);
+      try { watcher?.close(); } catch { /* Ignore close errors. */ }
+    },
+  });
+}
+
+export function normalizeLocalPath(input) {
+  if (typeof input !== 'string' || !input.trim()) throw new Error('Expected a non-empty local path');
+  const full = resolve(input);
+  if (!isAbsolute(full) || /^[\\/]{2}/u.test(full)) throw new Error(`Expected an ordinary local path: ${input}`);
+  return full;
+}
+
+export function defaultRoot() {
+  const base = process.env.LOCALAPPDATA || process.env.HOME || process.env.USERPROFILE;
+  if (!base) throw new Error('Cannot resolve default Switchframe root');
+  return join(base, '.aperture', 'switchframe');
+}
+
+export function installImmutableSlot(versionsDir, id, writer) {
+  ensureDir(versionsDir);
+  const target = join(versionsDir, id);
+  if (lstatSync(target, { throwIfNoEntry: false })) {
+    if (!lstatSync(target).isDirectory()) throw new Error(`Slot path is not a directory: ${target}`);
+    return { slotDir: target, created: false };
+  }
+  const pending = mkdtempSync(join(versionsDir, '.pending-'));
+  try {
+    writer(pending);
+    const published = publishNewFolder(pending, target);
+    return { slotDir: target, created: published };
+  } finally {
+    rmSync(pending, { recursive: true, force: true });
+  }
+}
+
+export function isProcessAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+export function safeReadText(path) {
+  return readFileSync(path, 'utf8');
+}
