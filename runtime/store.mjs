@@ -85,45 +85,101 @@ export function setBelowNormalPriority(pid = process.pid) {
   }
 }
 
-export async function withSingleFlightLock(lockPath, fn, { timeoutMs = 15_000, pollMs = 50 } = {}) {
+function tryAcquireLockOnce(lockPath, token) {
+  try {
+    const fd = openSync(lockPath, 'wx');
+    try {
+      writeFileSync(fd, `${JSON.stringify({ pid: process.pid, token, acquiredAt: new Date().toISOString() })}\n`);
+    } finally {
+      closeSync(fd);
+    }
+    return true;
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+    try {
+      const holder = readJson(lockPath, 2048);
+      if (holder && Number.isSafeInteger(holder.pid) && !isProcessAlive(holder.pid)) {
+        rmSync(lockPath, { force: true });
+      }
+    } catch {
+      try {
+        const st = lstatSync(lockPath, { throwIfNoEntry: false });
+        if (st && Date.now() - st.mtimeMs > 10_000) rmSync(lockPath, { force: true });
+      } catch { /* Retry. */ }
+    }
+    return false;
+  }
+}
+
+function releaseLockIfOwned(lockPath, token) {
+  try {
+    const holder = readJson(lockPath, 2048);
+    if (holder && holder.token === token && holder.pid === process.pid) {
+      rmSync(lockPath, { force: true });
+    }
+  } catch { /* Already cleaned or unreadable. */ }
+}
+
+function assertInheritedLockValid(lockPath) {
+  if (!existsSync(lockPath)) {
+    throw new Error(`Expected inherited single-flight lock at ${lockPath}`);
+  }
+  const holder = readJson(lockPath, 2048);
+  if (!holder || !Number.isSafeInteger(holder.pid) || holder.pid !== process.ppid || !isProcessAlive(holder.pid)) {
+    throw new Error(`Inherited single-flight lock must be held by direct parent process (${process.ppid}): ${lockPath}`);
+  }
+}
+
+export async function withSingleFlightLock(lockPath, fn, { timeoutMs = 15_000, pollMs = 50, inheritLock = false } = {}) {
+  if (inheritLock) {
+    assertInheritedLockValid(lockPath);
+    return await fn();
+  }
   ensureDir(dirname(lockPath));
+  const token = randomUUID();
   const deadline = performance.now() + timeoutMs;
   let acquired = false;
   for (;;) {
-    try {
-      const fd = openSync(lockPath, 'wx');
-      try {
-        writeFileSync(fd, `${JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() })}\n`);
-      } finally {
-        closeSync(fd);
-      }
+    if (tryAcquireLockOnce(lockPath, token)) {
       acquired = true;
       break;
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
-      // Recover automatically if the previous holder died.
-      try {
-        const holder = readJson(lockPath, 2048);
-        if (holder && Number.isSafeInteger(holder.pid) && !isProcessAlive(holder.pid)) {
-          rmSync(lockPath, { force: true });
-          continue;
-        }
-      } catch {
-        try {
-          const st = lstatSync(lockPath, { throwIfNoEntry: false });
-          if (st && Date.now() - st.mtimeMs > 10_000) rmSync(lockPath, { force: true });
-        } catch { /* Retry. */ }
-      }
-      if (performance.now() >= deadline) {
-        throw new Error(`Timed out waiting for single-flight lock: ${lockPath}`);
-      }
-      await new Promise(r => setTimeout(r, pollMs));
     }
+    if (performance.now() >= deadline) {
+      throw new Error(`Timed out waiting for single-flight lock: ${lockPath}`);
+    }
+    await new Promise(r => setTimeout(r, pollMs));
   }
   try {
     return await fn();
   } finally {
-    if (acquired) rmSync(lockPath, { force: true });
+    if (acquired) releaseLockIfOwned(lockPath, token);
+  }
+}
+
+export function withSingleFlightLockSync(lockPath, fn, { timeoutMs = 15_000, pollMs = 50, inheritLock = false } = {}) {
+  if (inheritLock) {
+    assertInheritedLockValid(lockPath);
+    return fn();
+  }
+  ensureDir(dirname(lockPath));
+  const token = randomUUID();
+  const deadline = performance.now() + timeoutMs;
+  const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+  let acquired = false;
+  for (;;) {
+    if (tryAcquireLockOnce(lockPath, token)) {
+      acquired = true;
+      break;
+    }
+    if (performance.now() >= deadline) {
+      throw new Error(`Timed out waiting for single-flight lock: ${lockPath}`);
+    }
+    Atomics.wait(waitBuf, 0, 0, pollMs);
+  }
+  try {
+    return fn();
+  } finally {
+    if (acquired) releaseLockIfOwned(lockPath, token);
   }
 }
 
@@ -347,6 +403,10 @@ export function decodeFootprint(bytes, baseFolder) {
   };
 }
 
+export const MANAGER_FEATURES = Object.freeze(['suite-v1', 'sequenced-gates', 'flat-roots', 'bounded-gc']);
+const GATE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
+const VALID_GATE_KINDS = new Set(['elevated', 'loadout', 'disruptive']);
+
 export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentPlatform()) {
   const suite = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(suiteBytes));
   if (!suite || typeof suite !== 'object' || Array.isArray(suite) || suite.schemaVersion !== 1) {
@@ -354,6 +414,45 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
   }
   if (typeof suite.suiteId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(suite.suiteId)) {
     throw new Error(`Invalid suite.json suiteId: ${suite.suiteId}`);
+  }
+  if (Array.isArray(suite.requiredManagerFeatures)) {
+    const missing = suite.requiredManagerFeatures.filter(f => !MANAGER_FEATURES.includes(f));
+    if (missing.length) {
+      throw new Error(`Suite ${suite.suiteId} requires unsupported manager features: ${missing.join(', ')}`);
+    }
+  }
+  const gates = [];
+  if (suite.gates !== undefined) {
+    if (!Array.isArray(suite.gates)) throw new Error('suite.json "gates" must be an array when present');
+    if (suite.gates.length > 32) throw new Error(`suite.json declares too many gates (${suite.gates.length}, max 32)`);
+    const seenGateIds = new Set();
+    for (const g of suite.gates) {
+      if (!g || typeof g !== 'object' || Array.isArray(g)) throw new Error('Invalid gate entry in suite.json');
+      if (typeof g.id !== 'string' || !GATE_ID_RE.test(g.id)) {
+        throw new Error(`Invalid gate id in suite.json: "${g.id}"`);
+      }
+      const normId = g.id.toLowerCase();
+      if (seenGateIds.has(normId)) {
+        throw new Error(`Duplicate gate id in suite.json: "${g.id}"`);
+      }
+      seenGateIds.add(normId);
+      if (!VALID_GATE_KINDS.has(g.kind)) {
+        throw new Error(`Invalid gate kind "${g.kind}" for gate "${g.id}" (expected elevated|loadout|disruptive)`);
+      }
+      if (typeof g.title !== 'string' || !g.title.trim() || g.title.trim().length > 200) {
+        throw new Error(`Gate "${g.id}" must declare a non-empty string title (<= 200 chars)`);
+      }
+      const summary = typeof g.summary === 'string' && g.summary.trim() ? g.summary.trim() : null;
+      if (summary && summary.length > 1000) {
+        throw new Error(`Gate "${g.id}" summary exceeds 1000 characters`);
+      }
+      gates.push({
+        id: g.id,
+        kind: g.kind,
+        title: g.title.trim(),
+        summary,
+      });
+    }
   }
   const manifestDir = suite.manifestDir ? assertSafeRelPath(suite.manifestDir) : 'manifest';
   if (!Array.isArray(suite.apps)) throw new Error('suite.json must declare an "apps" array (may be empty)');
@@ -515,6 +614,7 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
     environments,
     slotFiles,
     apps,
+    gates,
     items: Object.freeze(apps.map(a => `${a.kind}:${a.id}`)),
   };
 }
