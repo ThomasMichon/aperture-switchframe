@@ -10,10 +10,10 @@ import { dirname, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { pruneGitStore } from './git.mjs';
 import {
-  FILE_LIMIT, assertSafeRelPath, buildMinimalEnv, currentPlatform, digest, ensureDir,
-  followSlot, isProcessAlive, publishNewFolder, readInstalledSuiteSlot, readJson,
-  readRegular, resolveCachePaths, resolveContainedPath, resolveSuiteDir,
-  setBelowNormalPriority, writeJson,
+  FILE_LIMIT, activeSuitePolicies, assertSafeRelPath, buildMinimalEnv, currentPlatform, digest,
+  ensureDir, followSlot, isProcessAlive, loadoutDir, loadoutPointerPath, publishNewFolder,
+  readEffectiveLoadout, readInstalledSuiteSlot, readJson, readRegular, resolveCachePaths,
+  resolveContainedPath, resolveSuiteDir, setBelowNormalPriority, writeJson,
 } from './store.mjs';
 
 const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
@@ -571,13 +571,42 @@ export function runGarbageCollection(root, cfg) {
     }
   }
 
+  // Read committed loadout & applied membership (fail closed if loadout current.json is corrupt).
+  let effectiveLoadout = null;
+  if (existsSync(loadoutPointerPath(root))) {
+    effectiveLoadout = readEffectiveLoadout(root);
+  }
+  const appliedLoadoutFile = join(loadoutDir(root), 'applied.json');
+  const appliedLoadout = existsSync(appliedLoadoutFile) ? readJson(appliedLoadoutFile, FILE_LIMIT) : null;
+  const activePolicies = activeSuitePolicies(cfg, effectiveLoadout?.snapshot || appliedLoadout);
+
+  // Include active suites, staged loadout additions, any withdrawn allowedSuites still on disk,
+  // AND any durably recorded retiredSuites (survives binding removal!) so draining peers keep
+  // their slots & shared environments protected until they exit!
+  const gcSuiteEntries = new Map(Object.entries(activePolicies).map(([k, v]) => [k, { policy: v, active: true }]));
+  for (const [sid, pol] of Object.entries(cfg.loadout?.allowedSuites || {})) {
+    if (!gcSuiteEntries.has(sid)) {
+      const isPendingAdd = Boolean(gateLedger?.pendingLoadout?.stagedAdditions?.[sid]);
+      const suiteDir = resolveSuiteDir(root, sid, pol);
+      if (isPendingAdd || existsSync(suiteDir)) {
+        gcSuiteEntries.set(sid, { policy: pol, active: false, pendingAdd: isPendingAdd });
+      }
+    }
+  }
+  for (const [sid, info] of Object.entries(appliedLoadout?.retiredSuites || {})) {
+    if (!gcSuiteEntries.has(sid) && info?.installRoot && existsSync(info.installRoot)) {
+      gcSuiteEntries.set(sid, { policy: { installRoot: info.installRoot }, active: false, pendingAdd: false });
+    }
+  }
+
   // 2. Per-suite slot retention & live peer attestation scan.
-  for (const [id, policy] of Object.entries(cfg.suites || {})) {
+  for (const [id, entryMeta] of gcSuiteEntries.entries()) {
+    const policy = entryMeta.policy;
     const suiteDir = resolveSuiteDir(root, id, policy);
     if (!existsSync(suiteDir)) continue;
     const keepSlotNames = new Set();
     const ptrPath = join(suiteDir, 'current.json');
-    if (existsSync(ptrPath)) {
+    if (entryMeta.active && existsSync(ptrPath)) {
       try {
         const ptr = readJson(ptrPath, 16384);
         if (ptr.slotId) keepSlotNames.add(ptr.slotId);
@@ -593,7 +622,7 @@ export function runGarbageCollection(root, cfg) {
         if (ptr.lastKnownGood) keepSlotNames.add(ptr.lastKnownGood);
       } catch { /* Keep scanning. */ }
     }
-    // Pin any staged release awaiting a sequenced gate (and any in-flight release target).
+    // Pin any staged release awaiting a sequenced gate (suite gate or pending loadout addition).
     const pendingGate = gateLedger?.pending?.[id];
     if (pendingGate && typeof pendingGate === 'object') {
       if (pendingGate.slotId) keepSlotNames.add(pendingGate.slotId);
@@ -605,6 +634,14 @@ export function runGarbageCollection(root, cfg) {
       if (pendingGate.releasing?.revision) {
         keepSlotNames.add(pendingGate.releasing.revision);
         keepSlotNames.add(pendingGate.releasing.revision.slice(0, 16));
+      }
+    }
+    const stagedAdd = gateLedger?.pendingLoadout?.stagedAdditions?.[id];
+    if (stagedAdd && typeof stagedAdd === 'object') {
+      if (stagedAdd.slotId) keepSlotNames.add(stagedAdd.slotId);
+      if (stagedAdd.revision) {
+        keepSlotNames.add(stagedAdd.revision);
+        keepSlotNames.add(stagedAdd.revision.slice(0, 16));
       }
     }
     // Protect any slot attested by a live peer heartbeat, and prune obsolete dead retired peer files.
@@ -779,7 +816,10 @@ export function runGarbageCollection(root, cfg) {
     const activeSources = new Set();
     if (cfg.product && cfg.product.mode !== 'local-folder') activeSources.add('product');
     if (cfg.product?.mode === 'git-pin') activeSources.add('pin-product');
-    for (const [id, policy] of Object.entries(cfg.suites || {})) {
+    if (cfg.loadout?.source?.mode === 'git-main') activeSources.add('loadout');
+    for (const [id, entryMeta] of gcSuiteEntries.entries()) {
+      if (!entryMeta.active && !entryMeta.pendingAdd) continue;
+      const policy = entryMeta.policy;
       if (['git-main', 'git-pin', 'local-pin'].includes(policy.mode)) activeSources.add(`suite-${id}`);
       if (policy.mode === 'git-pin') activeSources.add(`pin-${id}`);
     }
@@ -803,6 +843,54 @@ export function runGarbageCollection(root, cfg) {
     }
   }
 
+  // 6. Prune obsolete immutable loadout snapshots & staged tracked loadout sources (respecting live CLI pins!).
+  const pinnedSnapshots = new Set();
+  const loPinsDir = join(loadoutDir(root), 'pins');
+  if (existsSync(loPinsDir)) {
+    for (const entry of readdirSync(loPinsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const full = join(loPinsDir, entry.name);
+      try {
+        const pin = readJson(full, 4096);
+        if (pin && Number.isSafeInteger(pin.pid) && isProcessAlive(pin.pid) && typeof pin.snapshotHash === 'string') {
+          pinnedSnapshots.add(pin.snapshotHash);
+        } else {
+          safeRemovePath(full, deferred);
+        }
+      } catch {
+        safeRemovePath(full, deferred);
+      }
+    }
+  }
+  const loVDir = join(loadoutDir(root), 'v');
+  if (existsSync(loVDir)) {
+    const keepSnapshots = new Set([
+      effectiveLoadout?.pointer?.snapshotHash,
+      effectiveLoadout?.pointer?.previousSnapshotHash,
+      ...pinnedSnapshots,
+    ].filter(Boolean));
+    for (const entry of readdirSync(loVDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || keepSnapshots.has(entry.name)) continue;
+      const full = join(loVDir, entry.name);
+      const bytes = dirSizeBytes(full);
+      if (safeRemovePath(full, deferred)) reclaimedBytes += bytes;
+    }
+  }
+  const loSrcDir = join(loadoutDir(root), 'src');
+  if (existsSync(loSrcDir)) {
+    const keepSrc = new Set([
+      effectiveLoadout?.pointer?.trackedNormalizedSha,
+      appliedLoadout?.trackedNormalizedSha,
+      gateLedger?.pendingLoadout?.candidateTrackedSha,
+    ].filter(Boolean).map(s => `${s}.json`));
+    for (const entry of readdirSync(loSrcDir, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.name.startsWith('.') || keepSrc.has(entry.name)) continue;
+      const full = join(loSrcDir, entry.name);
+      const bytes = statSync(full).size;
+      if (safeRemovePath(full, deferred)) reclaimedBytes += bytes;
+    }
+  }
+
   return {
     event: 'gc-complete',
     ranAt: new Date().toISOString(),
@@ -815,7 +903,7 @@ export function runGarbageCollection(root, cfg) {
   };
 }
 
-export function resolveAppLaunch(suiteDir, snap, app, extraArgs = []) {
+export function resolveAppLaunch(suiteDir, snap, app, extraArgs = [], { root = null, loadoutSnapshotPath = null } = {}) {
   const dataDir = ensureDir(join(suiteDir, 'state', app.dataSubdir || app.id));
   const runtimeDir = ensureDir(join(suiteDir, 'runtime'));
   const entrypoint = resolveContainedPath(snap.slotDir, app.entrypoint);
@@ -834,6 +922,13 @@ export function resolveAppLaunch(suiteDir, snap, app, extraArgs = []) {
     exe = process.execPath;
   }
 
+  let effectiveLoadoutArg = null;
+  if (loadoutSnapshotPath) {
+    effectiveLoadoutArg = loadoutSnapshotPath;
+  } else if (root && existsSync(loadoutPointerPath(root))) {
+    effectiveLoadoutArg = loadoutPointerPath(root);
+  }
+
   const launchArgs = [
     entrypoint,
     ...app.args,
@@ -842,6 +937,7 @@ export function resolveAppLaunch(suiteDir, snap, app, extraArgs = []) {
     '--runtime-dir', runtimeDir,
     '--selection-file', join(suiteDir, 'current.json'),
     '--generation', String(snap.generation ?? 1),
+    ...(effectiveLoadoutArg ? ['--loadout-file', effectiveLoadoutArg] : []),
     ...(envDir ? ['--env-dir', envDir] : []),
     ...extraArgs,
   ];
@@ -849,26 +945,42 @@ export function resolveAppLaunch(suiteDir, snap, app, extraArgs = []) {
   return { exe, args: launchArgs, env, dataDir, runtimeDir, envDir };
 }
 
-export function runSuiteAppCommand(suiteDir, appId, extraArgs = [], { cwd = process.cwd() } = {}) {
-  const snap = readInstalledSuiteSlot(suiteDir);
-  if (!snap) {
-    return { status: 'awaiting-footprint', suiteDir, exitCode: 1 };
+export function runSuiteAppCommand(suiteDir, appId, extraArgs = [], { cwd = process.cwd(), root = null } = {}) {
+  let loadoutSnapshotPath = null;
+  let pinPath = null;
+  if (root && existsSync(loadoutPointerPath(root))) {
+    const lo = readEffectiveLoadout(root);
+    loadoutSnapshotPath = lo.snapshotPath;
+    // Pin the snapshot for this CLI process's lifetime so concurrent GC never sweeps it mid-execution.
+    try {
+      const pinsDir = ensureDir(join(loadoutDir(root), 'pins'));
+      pinPath = join(pinsDir, `${process.pid}-${lo.pointer.snapshotHash}.json`);
+      writeJson(pinPath, { pid: process.pid, snapshotHash: lo.pointer.snapshotHash, createdAt: new Date().toISOString() });
+    } catch { pinPath = null; }
   }
-  if (snap.format !== 'suite-v1') {
-    return { status: 'ready', exitCode: 0, legacy: runSuiteCommand(suiteDir) };
+  try {
+    const snap = readInstalledSuiteSlot(suiteDir);
+    if (!snap) {
+      return { status: 'awaiting-footprint', suiteDir, exitCode: 1 };
+    }
+    if (snap.format !== 'suite-v1') {
+      return { status: 'ready', exitCode: 0, legacy: runSuiteCommand(suiteDir) };
+    }
+    const app = snap.apps.find(a => a.id === appId || a.commands.includes(appId));
+    if (!app) throw new Error(`Unknown command or app "${appId}" in suite ${snap.suiteId}`);
+    const launch = resolveAppLaunch(suiteDir, snap, app, extraArgs, { root, loadoutSnapshotPath });
+    const r = spawnSync(launch.exe, launch.args, {
+      cwd,
+      env: launch.env,
+      windowsHide: true,
+      shell: false,
+      stdio: 'inherit',
+    });
+    if (r.error) throw r.error;
+    return { status: 'executed', appId: app.id, generation: snap.generation, revision: snap.revision, exitCode: r.status ?? 0 };
+  } finally {
+    if (pinPath) { try { rmSync(pinPath, { force: true }); } catch {} }
   }
-  const app = snap.apps.find(a => a.id === appId || a.commands.includes(appId));
-  if (!app) throw new Error(`Unknown command or app "${appId}" in suite ${snap.suiteId}`);
-  const launch = resolveAppLaunch(suiteDir, snap, app, extraArgs);
-  const r = spawnSync(launch.exe, launch.args, {
-    cwd,
-    env: launch.env,
-    windowsHide: true,
-    shell: false,
-    stdio: 'inherit',
-  });
-  if (r.error) throw r.error;
-  return { status: 'executed', appId: app.id, generation: snap.generation, revision: snap.revision, exitCode: r.status ?? 0 };
 }
 
 // Fixed, inspectable suite application using Switchframe's shared followSlot helper.

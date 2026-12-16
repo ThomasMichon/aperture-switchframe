@@ -12,12 +12,14 @@ import {
 } from './git.mjs';
 import {
   CATALOG_LIMIT, DEFAULT_CONFIG_POLL_MS, FILE_LIMIT, MANAGER_FEATURES, MANIFEST_LIMIT, STAGE_BUDGETS,
-  assertSafeRelPath, buildMinimalEnv, checkCatalogNames, currentPlatform, decodeCatalog,
-  decodeFootprint, decodeSuiteManifest, defaultRoot, defaultSuiteInstallRoot, digest,
-  ensureDir, installImmutableSlot, isProcessAlive, normalizeLocalPath,
-  readInstalledSuiteSlot, readJson, readRegular, replaceFile, resolveCachePaths,
-  resolveContainedPath, resolveSuiteDir, setBelowNormalPriority, supervisorPipePath,
-  verifyManagerSlot, withSingleFlightLock, withSingleFlightLockSync, writeJson,
+  activeSuitePolicies, assertSafeRelPath, buildMinimalEnv, checkCatalogNames, currentPlatform,
+  decodeCatalog, decodeFootprint, decodeLocalOverrides, decodeSuiteManifest, decodeTrackedLoadout,
+  defaultRoot, defaultSuiteInstallRoot, digest, ensureDir, installImmutableSlot, isProcessAlive,
+  loadoutDir, loadoutPointerPath, localOverridesPath, normalizeLocalPath, publishEffectiveLoadout,
+  readEffectiveLoadout, readInstalledSuiteSlot, readJson, readRegular, replaceFile,
+  resolveCachePaths, resolveContainedPath, resolveEffectiveLoadout, resolveSuiteDir,
+  setBelowNormalPriority, supervisorPipePath, verifyManagerSlot, withSingleFlightLock,
+  withSingleFlightLockSync, writeJson,
 } from './store.mjs';
 import {
   findHostExecutable, linkSlotEnvironments, provisionSuiteEnvironments, resolveAppLaunch, runGarbageCollection,
@@ -39,7 +41,7 @@ function gatesLedgerPath(root) {
 }
 
 function emptyGateLedger() {
-  return { format: 1, completed: {}, pending: {}, dedupe: {} };
+  return { format: 1, completed: {}, pending: {}, pendingLoadout: null, completedLoadouts: [], dedupe: {} };
 }
 
 function readGateLedger(root) {
@@ -53,23 +55,184 @@ function readGateLedger(root) {
     format: 1,
     completed: parsed.completed && typeof parsed.completed === 'object' ? { ...parsed.completed } : {},
     pending: parsed.pending && typeof parsed.pending === 'object' ? { ...parsed.pending } : {},
+    pendingLoadout: parsed.pendingLoadout && typeof parsed.pendingLoadout === 'object' ? { ...parsed.pendingLoadout } : null,
+    completedLoadouts: Array.isArray(parsed.completedLoadouts) ? [...parsed.completedLoadouts] : [],
     dedupe: parsed.dedupe && typeof parsed.dedupe === 'object' ? { ...parsed.dedupe } : {},
   };
 }
 
 function writeGateLedger(root, ledger) {
-  // Bound retained dedupe keys and validate serialized size <= FILE_LIMIT before replacing ledger!
+  // Bound retained dedupe keys & completed loadout history and validate serialized size <= FILE_LIMIT!
   const keys = Object.keys(ledger.dedupe || {});
   if (keys.length > 200) {
     const trimmed = {};
     for (const k of keys.slice(keys.length - 200)) trimmed[k] = ledger.dedupe[k];
     ledger.dedupe = trimmed;
   }
+  if (Array.isArray(ledger.completedLoadouts) && ledger.completedLoadouts.length > 100) {
+    ledger.completedLoadouts = ledger.completedLoadouts.slice(ledger.completedLoadouts.length - 100);
+  }
   const serializedBytes = Buffer.byteLength(`${JSON.stringify(ledger, null, 2)}\n`, 'utf8');
   if (serializedBytes > FILE_LIMIT) {
     throw new Error(`Refusing to write oversized gates.json ledger (${serializedBytes} bytes > ${FILE_LIMIT} byte limit)`);
   }
   writeJson(gatesLedgerPath(root), ledger);
+}
+
+// --- Applied Loadout Durable State (<root>/loadout/applied.json & src/<sha>.json) ---
+
+function appliedLoadoutPath(root) {
+  return join(loadoutDir(root), 'applied.json');
+}
+
+function trackedSourceSlotPath(root, normalizedSha) {
+  return join(loadoutDir(root), 'src', `${normalizedSha}.json`);
+}
+
+function readAppliedLoadoutState(root) {
+  const path = appliedLoadoutPath(root);
+  if (!existsSync(path)) {
+    return {
+      format: 1,
+      machineId: null,
+      epoch: 0,
+      appliedTrackedSuites: [],
+      appliedPolicies: {},
+      retiredSuites: {},
+      bindings: {},
+      trackedNormalizedSha: null,
+      trackedSourceMeta: null,
+      lastLocalOverrides: null,
+      updatedAt: null,
+    };
+  }
+  const parsed = readJson(path, FILE_LIMIT);
+  if (!parsed || typeof parsed !== 'object' || parsed.format !== 1) {
+    throw new Error(`Invalid applied loadout state at ${path}`);
+  }
+  return {
+    format: 1,
+    machineId: typeof parsed.machineId === 'string' ? parsed.machineId : null,
+    epoch: Number.isSafeInteger(parsed.epoch) && parsed.epoch >= 0 ? parsed.epoch : 0,
+    appliedTrackedSuites: Array.isArray(parsed.appliedTrackedSuites) ? [...parsed.appliedTrackedSuites] : [],
+    appliedPolicies: parsed.appliedPolicies && typeof parsed.appliedPolicies === 'object' ? { ...parsed.appliedPolicies } : {},
+    retiredSuites: parsed.retiredSuites && typeof parsed.retiredSuites === 'object' ? { ...parsed.retiredSuites } : {},
+    bindings: parsed.bindings && typeof parsed.bindings === 'object' ? { ...parsed.bindings } : {},
+    trackedNormalizedSha: typeof parsed.trackedNormalizedSha === 'string' ? parsed.trackedNormalizedSha : null,
+    trackedSourceMeta: parsed.trackedSourceMeta && typeof parsed.trackedSourceMeta === 'object' ? { ...parsed.trackedSourceMeta } : null,
+    lastLocalOverrides: parsed.lastLocalOverrides && typeof parsed.lastLocalOverrides === 'object' ? parsed.lastLocalOverrides : null,
+    updatedAt: parsed.updatedAt || null,
+  };
+}
+
+function writeAppliedLoadoutState(root, state) {
+  const payload = {
+    format: 1,
+    machineId: state.machineId ?? null,
+    epoch: state.epoch ?? 0,
+    appliedTrackedSuites: [...new Set(state.appliedTrackedSuites || [])].sort(),
+    appliedPolicies: state.appliedPolicies || {},
+    retiredSuites: state.retiredSuites || {},
+    bindings: state.bindings || {},
+    trackedNormalizedSha: state.trackedNormalizedSha ?? null,
+    trackedSourceMeta: state.trackedSourceMeta ?? null,
+    lastLocalOverrides: state.lastLocalOverrides ?? null,
+    updatedAt: new Date().toISOString(),
+  };
+  const bytes = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  if (bytes.length > FILE_LIMIT) {
+    throw new Error(`Refusing to write oversized applied.json (${bytes.length} bytes > ${FILE_LIMIT} byte limit)`);
+  }
+  replaceFile(appliedLoadoutPath(root), bytes);
+}
+
+function loadoutSourceDigest(source) {
+  return source ? digest(Buffer.from(JSON.stringify(source), 'utf8')) : null;
+}
+
+function stageTrackedSourceDoc(root, decoded) {
+  const srcDir = ensureDir(join(loadoutDir(root), 'src'));
+  const target = join(srcDir, `${decoded.normalizedSha}.json`);
+  if (!existsSync(target)) {
+    replaceFile(target, decoded.canonicalBytes);
+  }
+  return target;
+}
+
+function readStagedTrackedDoc(root, normalizedSha) {
+  if (!normalizedSha) return null;
+  const p = trackedSourceSlotPath(root, normalizedSha);
+  if (!existsSync(p)) return null;
+  const parsed = readJson(p, FILE_LIMIT);
+  return { ...parsed, normalizedSha };
+}
+
+function suiteBindingDigest(policy) {
+  return digest(Buffer.from(JSON.stringify(policy), 'utf8'));
+}
+
+function computeLoadoutBindingsHash(cfg, suiteIds) {
+  const allowed = cfg.loadout?.allowedSuites || {};
+  const map = {};
+  for (const sid of [...suiteIds].sort()) {
+    map[sid] = allowed[sid] ? suiteBindingDigest(allowed[sid]) : null;
+  }
+  return digest(Buffer.from(JSON.stringify(map), 'utf8'));
+}
+
+function shouldPublishLoadoutSnapshot(root, cfg, appliedState, policies) {
+  if (cfg.loadout) return true;
+  if (cfg.harnessOverlays && Object.keys(cfg.harnessOverlays).length > 0) return true;
+  if (existsSync(localOverridesPath(root)) || appliedState.lastLocalOverrides) return true;
+  if (existsSync(loadoutPointerPath(root))) return true;
+  for (const [sid, pol] of Object.entries(policies)) {
+    try {
+      const snap = readInstalledSuiteSlot(resolveSuiteDir(root, sid, pol));
+      if (snap?.configDefaults && Object.keys(snap.configDefaults).length > 0) return true;
+      if (snap?.configOverlays && Object.keys(snap.configOverlays).length > 0) return true;
+    } catch { /* Ignore unreadable slot here. */ }
+  }
+  return false;
+}
+
+function readEffectiveLocalOverrides(root, appliedState) {
+  const p = localOverridesPath(root);
+  if (existsSync(p)) {
+    try {
+      const decoded = decodeLocalOverrides(readRegular(p, FILE_LIMIT));
+      return { overrides: decoded, event: 'loaded', error: null };
+    } catch (err) {
+      return { overrides: appliedState.lastLocalOverrides || null, event: 'rejected', error: err.message };
+    }
+  }
+  // Transient disappearance of a previously applied local-overrides.json is NOT a reset;
+  // operators reset explicitly with `{"format": 1, "apps": {}}`.
+  return { overrides: appliedState.lastLocalOverrides || null, event: appliedState.lastLocalOverrides ? 'retained-missing' : 'absent', error: null };
+}
+
+function publishCurrentLoadoutSnapshot(root, cfg, appliedState = null) {
+  const applied = appliedState || readAppliedLoadoutState(root);
+  const policies = activeSuitePolicies(cfg, applied);
+  if (!shouldPublishLoadoutSnapshot(root, cfg, applied, policies)) return null;
+  const trackedDoc = readStagedTrackedDoc(root, applied.trackedNormalizedSha);
+  const localRes = readEffectiveLocalOverrides(root, applied);
+  // Build & publish snapshot FIRST (validating FILE_LIMIT before advancing applied.json!).
+  const snapshot = resolveEffectiveLoadout({
+    root,
+    cfg,
+    epoch: applied.epoch,
+    appliedTrackedSuites: applied.appliedTrackedSuites,
+    appliedPolicies: applied.appliedPolicies,
+    trackedDoc,
+    trackedSourceMeta: applied.trackedSourceMeta,
+    localOverrides: localRes.overrides,
+  });
+  const pub = publishEffectiveLoadout(root, snapshot);
+  if (localRes.event === 'loaded' && localRes.overrides?.hash !== applied.lastLocalOverrides?.hash) {
+    applied.lastLocalOverrides = localRes.overrides;
+    writeAppliedLoadoutState(root, applied);
+  }
+  return { ...pub, snapshot, localOverridesEvent: localRes.event, localOverridesError: localRes.error };
 }
 
 function gateCompletionKey(suiteId, gateId) {
@@ -155,14 +318,65 @@ function buildActivatedSlotsHistory(beforePtr, newSlotId) {
 function recoverPendingReleases(root, cfg) {
   if (!existsSync(gatesLedgerPath(root))) return;
   const ledger = readGateLedger(root);
+  const applied = readAppliedLoadoutState(root);
   let dirty = false;
+
+  // Crash-recovery for an in-flight `--loadout` gate release!
+  if (ledger.pendingLoadout?.releasing) {
+    const rel = ledger.pendingLoadout.releasing;
+    const pend = ledger.pendingLoadout;
+    if (rel.nextAppliedState) {
+      writeAppliedLoadoutState(root, rel.nextAppliedState);
+      const pub = publishCurrentLoadoutSnapshot(root, cfg, rel.nextAppliedState);
+      ledger.completedLoadouts.push({
+        revision: pend.revision,
+        machineId: pend.machineId,
+        epoch: rel.nextAppliedState.epoch,
+        add: pend.add,
+        remove: pend.remove,
+        releasedAt: rel.startedAt || new Date().toISOString(),
+        releasedBy: rel.releasedBy || 'recovery',
+        ...(rel.dedupeKey ? { dedupeKey: rel.dedupeKey } : {}),
+      });
+      if (rel.dedupeKey && rel.requestSig && !ledger.dedupe[rel.dedupeKey]) {
+        ledger.dedupe[rel.dedupeKey] = {
+          requestSig: rel.requestSig,
+          recordedAt: rel.startedAt || new Date().toISOString(),
+          result: {
+            event: 'loadout-released',
+            machineId: pend.machineId,
+            epoch: rel.nextAppliedState.epoch,
+            revision: pend.revision,
+            added: pend.add,
+            removed: pend.remove,
+            activatedSuites: rel.activatedSuites || {},
+            snapshotHash: pub?.snapshotHash ?? null,
+            dedupeKey: rel.dedupeKey,
+          },
+        };
+      }
+      ledger.pendingLoadout = null;
+      dirty = true;
+    }
+  }
+
+  const freshApplied = dirty ? readAppliedLoadoutState(root) : applied;
+  const allKnownPolicies = {
+    ...(cfg.suites || {}),
+    ...(cfg.loadout?.allowedSuites || {}),
+    ...(freshApplied.appliedPolicies || {}),
+  };
+  const activePolicies = activeSuitePolicies(cfg, freshApplied);
+  const pendingAdditionIds = new Set(ledger.pendingLoadout?.add || []);
   for (const [suiteId, rec] of Object.entries({ ...ledger.pending })) {
-    const policy = cfg.suites?.[suiteId];
-    if (!policy) {
+    const isActive = Boolean(activePolicies[suiteId]);
+    const isPendingAddition = pendingAdditionIds.has(suiteId) && Boolean(allKnownPolicies[suiteId]);
+    if (!isActive && !isPendingAddition) {
       delete ledger.pending[suiteId];
       dirty = true;
       continue;
     }
+    const policy = allKnownPolicies[suiteId];
     if (!rec?.releasing) continue;
     const suiteDir = resolveSuiteDir(root, suiteId, policy);
     const curPtr = existsSync(join(suiteDir, 'current.json')) ? readJson(join(suiteDir, 'current.json'), 16384) : null;
@@ -239,6 +453,54 @@ export function buildVersionId(filesMap) {
   return `sf-${digest(Buffer.from(composite)).slice(0, 12)}`;
 }
 
+function validateSuitePolicy(id, policy) {
+  if (!SUITE_ID_RE.test(id)) throw new Error(`Invalid suite ID: ${id}`);
+  if (!policy || typeof policy !== 'object' || Array.isArray(policy)) throw new Error(`Invalid policy for suite ${id}`);
+  const installRoot = policy.installRoot ? { installRoot: normalizeLocalPath(policy.installRoot) } : {};
+  const mode = policy.mode;
+  if (mode === 'git-main') {
+    return { mode, repo: validateRepoUrl(policy.repo), branch: validateBranch(policy.branch ?? 'main'), ...installRoot };
+  }
+  if (mode === 'git-pin') {
+    if (!policy.pin || typeof policy.pin !== 'object') throw new Error(`Suite ${id} git-pin requires "pin" object`);
+    return {
+      mode,
+      repo: validateRepoUrl(policy.repo),
+      pin: {
+        repo: validateRepoUrl(policy.pin.repo),
+        branch: validateBranch(policy.pin.branch ?? 'main'),
+        file: typeof policy.pin.file === 'string' && /^[a-z0-9._/-]{1,128}$/iu.test(policy.pin.file) ? policy.pin.file : 'suite-commit.txt',
+      },
+      ...installRoot,
+    };
+  }
+  if (mode === 'local-pin') {
+    if (!policy.pinCheckout) throw new Error(`Suite ${id} local-pin requires "pinCheckout" path`);
+    return {
+      mode,
+      repo: validateRepoUrl(policy.repo),
+      pinCheckout: normalizeLocalPath(policy.pinCheckout),
+      pinBranch: policy.pinBranch === 'HEAD' || !policy.pinBranch ? 'HEAD' : validateBranch(policy.pinBranch),
+      pinFile: typeof policy.pinFile === 'string' && /^[a-z0-9._/-]{1,128}$/iu.test(policy.pinFile) ? policy.pinFile : 'suite-commit.txt',
+      readWorkingTree: Boolean(policy.readWorkingTree),
+      ...installRoot,
+    };
+  }
+  if (mode === 'local-dev') {
+    return {
+      mode,
+      ...(policy.repo ? { repo: validateRepoUrl(policy.repo) } : {}),
+      lane: 'dev',
+      ...(policy.folder ? { folder: normalizeLocalPath(policy.folder) } : {}),
+      ...installRoot,
+    };
+  }
+  if (mode === 'local-folder') {
+    return { mode, folder: normalizeLocalPath(policy.folder), ...installRoot };
+  }
+  throw new Error(`Unsupported suite mode "${mode}" for ${id}`);
+}
+
 export function validateConfig(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Config must be a JSON object');
   const suites = raw.suites;
@@ -247,47 +509,56 @@ export function validateConfig(raw) {
   }
   const validatedSuites = {};
   for (const [id, policy] of Object.entries(suites)) {
-    if (!SUITE_ID_RE.test(id)) throw new Error(`Invalid suite ID: ${id}`);
-    if (!policy || typeof policy !== 'object' || Array.isArray(policy)) throw new Error(`Invalid policy for suite ${id}`);
-    const installRoot = policy.installRoot ? { installRoot: normalizeLocalPath(policy.installRoot) } : {};
-    const mode = policy.mode;
-    if (mode === 'git-main') {
-      validatedSuites[id] = { mode, repo: validateRepoUrl(policy.repo), branch: validateBranch(policy.branch ?? 'main'), ...installRoot };
-    } else if (mode === 'git-pin') {
-      if (!policy.pin || typeof policy.pin !== 'object') throw new Error(`Suite ${id} git-pin requires "pin" object`);
-      validatedSuites[id] = {
-        mode,
-        repo: validateRepoUrl(policy.repo),
-        pin: {
-          repo: validateRepoUrl(policy.pin.repo),
-          branch: validateBranch(policy.pin.branch ?? 'main'),
-          file: typeof policy.pin.file === 'string' && /^[a-z0-9._/-]{1,128}$/iu.test(policy.pin.file) ? policy.pin.file : 'suite-commit.txt',
-        },
-        ...installRoot,
-      };
-    } else if (mode === 'local-pin') {
-      if (!policy.pinCheckout) throw new Error(`Suite ${id} local-pin requires "pinCheckout" path`);
-      validatedSuites[id] = {
-        mode,
-        repo: validateRepoUrl(policy.repo),
-        pinCheckout: normalizeLocalPath(policy.pinCheckout),
-        pinBranch: policy.pinBranch === 'HEAD' || !policy.pinBranch ? 'HEAD' : validateBranch(policy.pinBranch),
-        pinFile: typeof policy.pinFile === 'string' && /^[a-z0-9._/-]{1,128}$/iu.test(policy.pinFile) ? policy.pinFile : 'suite-commit.txt',
-        readWorkingTree: Boolean(policy.readWorkingTree),
-        ...installRoot,
-      };
-    } else if (mode === 'local-dev') {
-      validatedSuites[id] = {
-        mode,
-        ...(policy.repo ? { repo: validateRepoUrl(policy.repo) } : {}),
-        lane: 'dev',
-        ...(policy.folder ? { folder: normalizeLocalPath(policy.folder) } : {}),
-        ...installRoot,
-      };
-    } else if (mode === 'local-folder') {
-      validatedSuites[id] = { mode, folder: normalizeLocalPath(policy.folder), ...installRoot };
+    validatedSuites[id] = validateSuitePolicy(id, policy);
+  }
+
+  let loadout = null;
+  if (raw.loadout !== undefined && raw.loadout !== null) {
+    const lo = raw.loadout;
+    if (!lo || typeof lo !== 'object' || Array.isArray(lo)) {
+      throw new Error('Config "loadout" must be a JSON object');
+    }
+    if (typeof lo.machineId !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/iu.test(lo.machineId)) {
+      throw new Error(`Invalid loadout.machineId: "${lo.machineId}"`);
+    }
+    const src = lo.source;
+    if (!src || typeof src !== 'object' || Array.isArray(src)) {
+      throw new Error('Config loadout requires a "source" object');
+    }
+    const file = src.file === undefined ? 'loadout.json' : assertSafeRelPath(src.file);
+    let validatedSource;
+    if (src.mode === 'git-main') {
+      validatedSource = { mode: 'git-main', repo: validateRepoUrl(src.repo), branch: validateBranch(src.branch ?? 'main'), file };
+    } else if (src.mode === 'local-folder') {
+      validatedSource = { mode: 'local-folder', folder: normalizeLocalPath(src.folder), file };
     } else {
-      throw new Error(`Unsupported suite mode "${mode}" for ${id}`);
+      throw new Error(`Unsupported loadout.source.mode "${src.mode}" (expected git-main or local-folder)`);
+    }
+    const allowedSuites = {};
+    if (lo.allowedSuites !== undefined) {
+      if (!lo.allowedSuites || typeof lo.allowedSuites !== 'object' || Array.isArray(lo.allowedSuites)) {
+        throw new Error('Config loadout.allowedSuites must be an object keyed by suiteId');
+      }
+      for (const [id, policy] of Object.entries(lo.allowedSuites)) {
+        if (Object.prototype.hasOwnProperty.call(validatedSuites, id)) {
+          throw new Error(`Suite "${id}" cannot appear in both baseline "suites" and "loadout.allowedSuites"`);
+        }
+        allowedSuites[id] = validateSuitePolicy(id, policy);
+      }
+    }
+    loadout = { machineId: lo.machineId, source: validatedSource, allowedSuites };
+  }
+
+  const harnessOverlays = {};
+  if (raw.harnessOverlays !== undefined && raw.harnessOverlays !== null) {
+    if (!raw.harnessOverlays || typeof raw.harnessOverlays !== 'object' || Array.isArray(raw.harnessOverlays)) {
+      throw new Error('Config "harnessOverlays" must be an object mapping targetSuiteId -> harnessSuiteId');
+    }
+    for (const [targetId, harnessId] of Object.entries(raw.harnessOverlays)) {
+      if (!SUITE_ID_RE.test(targetId) || typeof harnessId !== 'string' || !SUITE_ID_RE.test(harnessId)) {
+        throw new Error(`Invalid harnessOverlays entry: "${targetId}" -> "${harnessId}"`);
+      }
+      harnessOverlays[targetId] = harnessId;
     }
   }
 
@@ -346,7 +617,7 @@ export function validateConfig(raw) {
     };
   }
 
-  return { format: 1, product, suites: validatedSuites, cadenceMinutes, configPollMinutes, taskName, taskMode, cache };
+  return { format: 1, product, suites: validatedSuites, loadout, harnessOverlays, cadenceMinutes, configPollMinutes, taskName, taskMode, cache };
 }
 
 function writeStableEntryStubs(root, nodeExe) {
@@ -456,6 +727,7 @@ function buildWindowsTaskScript(root, taskName, cadenceMinutes, nodeExe, taskMod
     $tRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(${watchdogMins}) -RepetitionInterval (New-TimeSpan -Minutes ${watchdogMins}) -RepetitionDuration (New-TimeSpan -Days 365)
     $tLogon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ${execLimit} -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    $settings.Priority = 4
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($tRepeat, $tLogon) -Settings $settings -Principal $principal -Force | Out-Null
     [pscustomobject]@{ registered = $true; taskName = $taskName; taskMode = '${taskMode}'; runLevel = 'Limited'; logonType = 'Interactive'; state = 'Ready' } | ConvertTo-Json -Compress
@@ -474,6 +746,7 @@ function registerFallbackNoUacTask(root, taskName, cadenceMinutes, nodeExe, task
     $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless "${nodeExe}" "${dispatch}" ${commandArg}'
     $tRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(${watchdogMins}) -RepetitionInterval (New-TimeSpan -Minutes ${watchdogMins}) -RepetitionDuration (New-TimeSpan -Days 365)
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
+    $settings.Priority = 4
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $tRepeat -Settings $settings -Principal $principal -Force | Out-Null
     Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name $taskName -Value '${cmdLine.replaceAll("'", "''")}'
@@ -698,7 +971,7 @@ function resolveSuiteCandidate(root, suiteId, policy, before, { attended = false
   throw new Error(`Unsupported suite mode: ${policy.mode}`);
 }
 
-async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, managerVersion, before) {
+async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, managerVersion, before, { stageOnly = false, deferLedgerWrite = false } = {}) {
   const suiteDir = ensureDir(resolveSuiteDir(root, suiteId, policy));
   const fp = candidate.footprint;
   const nextGeneration = (before?.generation ?? 0) + 1;
@@ -745,26 +1018,34 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
     // Releases with unmet gates remain staged in the verified immutable slot until released!
     const ledger = readGateLedger(root);
     const unmetGates = unmetGatesForSuite(ledger, suiteId, fp.gates || []);
-    if (unmetGates.length > 0) {
-      ledger.pending[suiteId] = {
-        suiteId,
-        slotId: fp.shortSlotId,
-        revision: fp.revision,
-        commit: candidate.commit ?? null,
-        pinCommit: candidate.pinCommit ?? null,
-        policy: policy.mode,
-        source: policy.repo || policy.folder || null,
-        envDirs: prov.envDirs,
-        blobShas: prov.blobShas,
-        fileCount: Object.keys(fp.slotFiles).length + fp.manifestBlobs.size + 1,
-        depStats: prov.stats,
-        managerVersion,
-        queuedAt: new Date().toISOString(),
-        gates: unmetGates,
-      };
-      writeGateLedger(root, ledger);
+    if (unmetGates.length > 0 || stageOnly) {
+      const pendingGateRecord = unmetGates.length > 0
+        ? {
+            suiteId,
+            slotId: fp.shortSlotId,
+            revision: fp.revision,
+            commit: candidate.commit ?? null,
+            pinCommit: candidate.pinCommit ?? null,
+            policy: policy.mode,
+            source: policy.repo || policy.folder || null,
+            envDirs: prov.envDirs,
+            blobShas: prov.blobShas,
+            fileCount: Object.keys(fp.slotFiles).length + fp.manifestBlobs.size + 1,
+            depStats: prov.stats,
+            managerVersion,
+            stagedForLoadout: Boolean(stageOnly),
+            queuedAt: new Date().toISOString(),
+            gates: unmetGates,
+          }
+        : null;
+      if (pendingGateRecord && !deferLedgerWrite) {
+        ledger.pending[suiteId] = pendingGateRecord;
+        writeGateLedger(root, ledger);
+      }
       return {
-        gated: true,
+        gated: unmetGates.length > 0,
+        stagedOnly: Boolean(stageOnly),
+        pendingGateRecord,
         slotDir,
         pointer: null,
         pendingGates: unmetGates,
@@ -772,6 +1053,8 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
         slotId: fp.shortSlotId,
         commit: candidate.commit ?? null,
         pinCommit: candidate.pinCommit ?? null,
+        envDirs: prov.envDirs,
+        blobShas: prov.blobShas,
         prepareMs,
         activateMs: 0,
         fileCount: Object.keys(fp.slotFiles).length + fp.manifestBlobs.size + 1,
@@ -962,14 +1245,16 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
           if (check.error || check.status !== 0) {
             throw new Error(`Incoming manager ${prod.version} self-check failed: ${(check.stderr || check.error?.message || '').trim()}`);
           }
-          // Never downgrade to a pre-gate manager while gated releases are pending!
+          // Never downgrade to a manager lacking required active state support!
           const curLedger = readGateLedger(root);
-          if (Object.keys(curLedger.pending).length > 0) {
-            let checkInfo = null;
-            try { checkInfo = JSON.parse((check.stdout || '').trim()); } catch {}
-            if (!Array.isArray(checkInfo?.features) || !checkInfo.features.includes('sequenced-gates')) {
-              throw new Error(`Refusing manager transition to ${prod.version}: incoming manager lacks sequenced-gates support while gates are pending`);
-            }
+          let checkInfo = null;
+          try { checkInfo = JSON.parse((check.stdout || '').trim()); } catch {}
+          const features = Array.isArray(checkInfo?.features) ? checkInfo.features : [];
+          if (Object.keys(curLedger.pending).length > 0 && !features.includes('sequenced-gates')) {
+            throw new Error(`Refusing manager transition to ${prod.version}: incoming manager lacks sequenced-gates support while gates are pending`);
+          }
+          if ((cfg.loadout || curLedger.pendingLoadout || existsSync(loadoutPointerPath(root))) && !features.includes('dynamic-loadout-v1')) {
+            throw new Error(`Refusing manager transition to ${prod.version}: incoming manager lacks dynamic-loadout-v1 support while loadout state is active`);
           }
           writeJson(join(root, 'current-manager.json'), {
             version: prod.version,
@@ -1015,9 +1300,194 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       }
     }
 
-    // Step 2: Reconcile registered suites under their own policies (installer never spawns suite services!)
+    // Step 1.5: Tracked loadout evaluation (staging + membership gate).
+    // Failures never wipe last-known-good applied loadout or block updates to enrolled suites.
+    const appliedState = readAppliedLoadoutState(root);
+    let loadoutResult = null;
+    if (cfg.loadout) {
+      if (appliedState.machineId && appliedState.machineId !== cfg.loadout.machineId) {
+        loadoutResult = {
+          event: 'rejected',
+          reason: `Loadout machineId changed from "${appliedState.machineId}" to "${cfg.loadout.machineId}"; reset loadout state explicitly before retargeting`,
+          checkedAt: now,
+        };
+      } else {
+        // Guard against silent local policy retargeting of an already-applied tracked suite.
+        let bindingMismatch = null;
+        for (const sid of appliedState.appliedTrackedSuites) {
+          const curPol = cfg.loadout.allowedSuites[sid];
+          const prevHash = appliedState.bindings?.[sid];
+          if (!curPol || (prevHash && suiteBindingDigest(curPol) !== prevHash)) {
+            bindingMismatch = `Local policy binding for active tracked suite "${sid}" changed; withdraw and re-enroll it before retargeting`;
+            break;
+          }
+        }
+        if (bindingMismatch) {
+          loadoutResult = { event: 'rejected', reason: bindingMismatch, checkedAt: now };
+        } else if (!localOnly || cfg.loadout.source.mode === 'local-folder') {
+          try {
+            const src = cfg.loadout.source;
+            let rawBytes;
+            let sourceMeta;
+            if (src.mode === 'git-main') {
+              const store = join(root, 'sources', 'loadout');
+              const commit = fetchBranch(store, src.repo, src.branch, { attended, remediate });
+              rawBytes = readCommittedFile(store, commit, src.file, FILE_LIMIT);
+              sourceMeta = { mode: 'git-main', repo: src.repo, branch: src.branch, file: src.file, commit };
+            } else {
+              const full = resolveContainedPath(src.folder, src.file);
+              if (!existsSync(full)) throw new Error(`Tracked loadout file not found: ${full}`);
+              rawBytes = readRegular(full, FILE_LIMIT);
+              sourceMeta = { mode: 'local-folder', folder: src.folder, file: src.file, commit: null };
+            }
+            const decoded = decodeTrackedLoadout(rawBytes, cfg.loadout.machineId);
+            for (const sid of decoded.suites) {
+              if (!Object.prototype.hasOwnProperty.call(cfg.loadout.allowedSuites, sid)) {
+                throw new Error(`Tracked loadout requested disallowed suite "${sid}" (not declared in config.json loadout.allowedSuites)`);
+              }
+            }
+            stageTrackedSourceDoc(root, decoded);
+
+            const appliedSet = new Set(appliedState.appliedTrackedSuites);
+            const candidateSet = new Set(decoded.suites);
+            const add = decoded.suites.filter(s => !appliedSet.has(s));
+            const remove = appliedState.appliedTrackedSuites.filter(s => !candidateSet.has(s));
+
+            if (add.length === 0 && remove.length === 0) {
+              const changed = appliedState.trackedNormalizedSha !== decoded.normalizedSha;
+              appliedState.machineId = cfg.loadout.machineId;
+              appliedState.trackedNormalizedSha = decoded.normalizedSha;
+              appliedState.trackedSourceMeta = sourceMeta;
+              writeAppliedLoadoutState(root, appliedState);
+              const ledger = readGateLedger(root);
+              if (ledger.pendingLoadout) {
+                ledger.pendingLoadout = null;
+                writeGateLedger(root, ledger);
+              }
+              loadoutResult = {
+                event: changed ? 'updated' : 'unchanged',
+                machineId: cfg.loadout.machineId,
+                epoch: appliedState.epoch,
+                trackedNormalizedSha: decoded.normalizedSha,
+                appliedTrackedSuites: appliedState.appliedTrackedSuites,
+                checkedAt: now,
+              };
+            } else {
+              // Membership change (add or remove): stage added suites behind an explicit loadout gate!
+              const bindingsHash = computeLoadoutBindingsHash(cfg, decoded.suites);
+              const sourceHash = loadoutSourceDigest(cfg.loadout.source);
+              const loadoutRevision = digest(Buffer.from(JSON.stringify({
+                machineId: cfg.loadout.machineId,
+                epoch: appliedState.epoch,
+                candidateSuites: decoded.suites,
+                candidateTrackedSha: decoded.normalizedSha,
+                bindingsHash,
+                sourceHash,
+              }), 'utf8'));
+
+              const stagedAdditions = {};
+              const deferredSuiteGates = {};
+              for (const addId of add) {
+                const addPol = cfg.loadout.allowedSuites[addId];
+                const addDir = resolveSuiteDir(root, addId, addPol);
+                let addBefore = null;
+                try { addBefore = readInstalledSuiteSlot(addDir); } catch {}
+                const addCand = resolveSuiteCandidate(root, addId, addPol, addBefore, { attended, remediate });
+                if (addCand.waiting) {
+                  throw new Error(`Proposed tracked suite "${addId}" is awaiting footprint in ${addCand.folder}`);
+                }
+                if (addCand.unchanged && addBefore) {
+                  if (addBefore.format !== 'suite-v1') {
+                    throw new Error(`Tracked loadout additions require suite-v1 format (got ${addBefore.format} for "${addId}")`);
+                  }
+                  stagedAdditions[addId] = {
+                    suiteId: addId,
+                    slotId: addBefore.shortSlotId,
+                    revision: addBefore.revision,
+                    commit: addBefore.commit ?? null,
+                    pinCommit: addBefore.pinCommit ?? null,
+                    envDirs: addBefore.envDirs ?? {},
+                    pendingSuiteGates: [],
+                  };
+                } else {
+                  if (addCand.footprint.format !== 'suite-v1') {
+                    throw new Error(`Tracked loadout additions require suite-v1 format (got ${addCand.footprint.format} for "${addId}")`);
+                  }
+                  const staged = await installSuiteFootprint(root, cfg, addId, addCand, addPol, activeVersion, addBefore, {
+                    stageOnly: true,
+                    deferLedgerWrite: true,
+                  });
+                  if (staged.pendingGateRecord) deferredSuiteGates[addId] = staged.pendingGateRecord;
+                  stagedAdditions[addId] = {
+                    suiteId: addId,
+                    slotId: staged.slotId,
+                    revision: staged.revision,
+                    commit: staged.commit ?? null,
+                    pinCommit: staged.pinCommit ?? null,
+                    envDirs: staged.envDirs ?? {},
+                    pendingSuiteGates: staged.pendingGates || [],
+                  };
+                }
+              }
+
+              // Commit the pending loadout AND all matching staged suite gate records in ONE atomic ledger write!
+              const ledger = readGateLedger(root);
+              const prevPendingAddIds = new Set(ledger.pendingLoadout?.add || []);
+              for (const oldAddId of prevPendingAddIds) {
+                if (!add.includes(oldAddId) && ledger.pending[oldAddId]?.stagedForLoadout) {
+                  delete ledger.pending[oldAddId];
+                }
+              }
+              for (const [sid, gateRec] of Object.entries(deferredSuiteGates)) {
+                ledger.pending[sid] = gateRec;
+              }
+              ledger.pendingLoadout = {
+                kind: 'loadout',
+                revision: loadoutRevision,
+                machineId: cfg.loadout.machineId,
+                epoch: appliedState.epoch,
+                add,
+                remove,
+                candidateSuites: decoded.suites,
+                candidateTrackedSha: decoded.normalizedSha,
+                bindingsHash,
+                sourceHash,
+                sourceMeta,
+                stagedAdditions,
+                queuedAt: now,
+              };
+              writeGateLedger(root, ledger);
+              loadoutResult = {
+                event: 'gated',
+                kind: 'loadout',
+                revision: loadoutRevision,
+                machineId: cfg.loadout.machineId,
+                epoch: appliedState.epoch,
+                add,
+                remove,
+                stagedAdditions,
+                checkedAt: now,
+              };
+            }
+          } catch (err) {
+            if (attended && err.remediation) throw err;
+            loadoutResult = {
+              event: 'rejected',
+              machineId: cfg.loadout.machineId,
+              epoch: appliedState.epoch,
+              appliedTrackedSuites: appliedState.appliedTrackedSuites,
+              reason: err.message,
+              checkedAt: now,
+            };
+          }
+        }
+      }
+    }
+
+    // Step 2: Reconcile enrolled suites (baseline + APPLIED tracked suites only; never unapproved candidates!)
+    const enrolledPolicies = activeSuitePolicies(cfg, appliedState);
     const suiteResults = localOnly && prevState?.suites ? { ...prevState.suites } : {};
-    for (const [id, policy] of Object.entries(cfg.suites)) {
+    for (const [id, policy] of Object.entries(enrolledPolicies)) {
       if (onlySuite && id !== onlySuite) {
         if (prevState?.suites?.[id]) suiteResults[id] = prevState.suites[id];
         continue;
@@ -1137,6 +1607,24 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       }
     }
 
+    // Step 2.5: Atomically publish the single committed loadout/config selection snapshot!
+    let effectiveLoadoutResult = null;
+    try {
+      const pub = publishCurrentLoadoutSnapshot(root, cfg, appliedState);
+      if (pub) {
+        effectiveLoadoutResult = {
+          snapshotHash: pub.snapshotHash,
+          changed: pub.changed,
+          epoch: pub.snapshot.epoch,
+          appliedTrackedSuites: pub.snapshot.appliedTrackedSuites,
+          localOverrides: pub.localOverridesEvent,
+          ...(pub.localOverridesError ? { localOverridesError: pub.localOverridesError } : {}),
+        };
+      }
+    } catch (err) {
+      effectiveLoadoutResult = { event: 'error', reason: err.message };
+    }
+
     // Step 3: Automatic safe cache & slot purging as auto-updates progress.
     let gcResult = null;
     if (cfg.cache?.autoGc !== false) {
@@ -1150,6 +1638,8 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       root,
       totalMs: Math.round(performance.now() - totalStart),
       manager: managerResult,
+      ...(loadoutResult ? { loadout: loadoutResult } : {}),
+      ...(effectiveLoadoutResult ? { effectiveLoadout: effectiveLoadoutResult } : {}),
       suites: suiteResults,
       gc: gcResult,
     };
@@ -1185,7 +1675,7 @@ export async function gcAsync(rootInput, { timeoutMs = 2000 } = {}) {
   }, { timeoutMs });
 }
 
-// Read-only view of pending and completed sequenced gates.
+// Read-only view of pending and completed sequenced gates (suite gates + loadout membership gate).
 export function listGates(rootInput, { suiteId = null } = {}) {
   const root = normalizeLocalPath(rootInput);
   const ledger = readGateLedger(root);
@@ -1195,32 +1685,43 @@ export function listGates(rootInput, { suiteId = null } = {}) {
   const completed = suiteId
     ? Object.fromEntries(Object.entries(ledger.completed).filter(([k]) => k.startsWith(`${suiteId}:`)))
     : ledger.completed;
+  const pendingLoadout = suiteId ? null : ledger.pendingLoadout;
   return {
     root,
-    pendingCount: Object.keys(pending).length,
+    pendingCount: Object.keys(pending).length + (pendingLoadout ? 1 : 0),
     pending,
+    ...(pendingLoadout ? { pendingLoadout } : {}),
     completed,
+    ...(ledger.completedLoadouts?.length && !suiteId ? { completedLoadouts: ledger.completedLoadouts } : {}),
   };
 }
 
-// Releases one sequenced gate (or all pending gates for an explicit suite / --all) and activates
-// the accumulated staged release once zero unmet gates remain.
+// Releases one sequenced gate (or all pending suite gates for an explicit suite / --all), OR
+// releases an explicit loadout membership gate (`--loadout --revision <digest>`).
+// `--all` intentionally NEVER releases a loadout membership gate.
 export function releaseGates(rootInput, {
   suiteId = null,
   gateId = null,
   all = false,
+  loadout = false,
   expectedRevision = null,
   dedupeKey = null,
   releasedBy = 'operator',
 } = {}) {
-  if (!suiteId && !all) {
-    throw new Error('Explicit scope required: pass --suite <suite-id> or --all');
+  if (loadout && (suiteId || gateId || all)) {
+    throw new Error('--loadout cannot be combined with --suite, --gate, or --all');
+  }
+  if (loadout && !expectedRevision) {
+    throw new Error('--loadout requires an exact --revision <digest>');
+  }
+  if (!loadout && !suiteId && !all) {
+    throw new Error('Explicit scope required: pass --suite <suite-id>, --all, or --loadout --revision <digest>');
   }
   if (gateId && !suiteId) {
     throw new Error('--gate <gate-id> requires --suite <suite-id>');
   }
-  if (expectedRevision && !suiteId) {
-    throw new Error('--revision <sha> requires --suite <suite-id>');
+  if (!loadout && expectedRevision && !suiteId) {
+    throw new Error('--revision <sha> requires --suite <suite-id> or --loadout');
   }
   if (dedupeKey !== null && (typeof dedupeKey !== 'string' || !DEDUPE_KEY_RE.test(dedupeKey))) {
     throw new Error(`Invalid dedupeKey: "${dedupeKey}"`);
@@ -1231,13 +1732,23 @@ export function releaseGates(rootInput, {
     const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
     recoverPendingReleases(root, cfg);
     const ledger = readGateLedger(root);
+    const appliedState = readAppliedLoadoutState(root);
 
-    const requestSig = JSON.stringify({
-      suiteId: suiteId || null,
-      gateId: gateId ? String(gateId).toLowerCase() : null,
-      all: Boolean(all),
-      expectedRevision: expectedRevision || null,
-    });
+    // Preserve pre-upgrade 4-field signature for suite-gate dedupe keys; add loadout flag only for loadout releases.
+    const requestSig = loadout
+      ? JSON.stringify({
+          loadout: true,
+          suiteId: null,
+          gateId: null,
+          all: false,
+          expectedRevision: expectedRevision || null,
+        })
+      : JSON.stringify({
+          suiteId: suiteId || null,
+          gateId: gateId ? String(gateId).toLowerCase() : null,
+          all: Boolean(all),
+          expectedRevision: expectedRevision || null,
+        });
     if (dedupeKey && ledger.dedupe[dedupeKey]) {
       const prior = ledger.dedupe[dedupeKey];
       if (prior.requestSig !== requestSig) {
@@ -1246,22 +1757,183 @@ export function releaseGates(rootInput, {
       return { ...prior.result, event: 'already-released', dedupeKey };
     }
 
+    const now = new Date().toISOString();
+
+    if (loadout) {
+      if (!cfg.loadout) throw new Error('No tracked loadout is configured in config.json');
+      const pend = ledger.pendingLoadout;
+      if (!pend) throw new Error('No pending loadout membership gate to release');
+      if (pend.revision !== expectedRevision) {
+        throw new Error(`Pending loadout revision is ${pend.revision}, does not match expected ${expectedRevision}`);
+      }
+      if (pend.machineId !== cfg.loadout.machineId) {
+        throw new Error(`Pending loadout machineId "${pend.machineId}" does not match configured "${cfg.loadout.machineId}"`);
+      }
+      if (pend.epoch !== appliedState.epoch) {
+        throw new Error(`Pending loadout epoch ${pend.epoch} is stale (current applied epoch is ${appliedState.epoch})`);
+      }
+      const curBindingsHash = computeLoadoutBindingsHash(cfg, pend.candidateSuites || []);
+      if (curBindingsHash !== pend.bindingsHash) {
+        throw new Error('Local loadout.allowedSuites bindings changed since this loadout candidate was staged; run check again');
+      }
+      const curSourceHash = loadoutSourceDigest(cfg.loadout.source);
+      if (pend.sourceHash && curSourceHash !== pend.sourceHash) {
+        throw new Error('Configured loadout.source changed since this loadout candidate was staged; run check again');
+      }
+      const trackedDoc = readStagedTrackedDoc(root, pend.candidateTrackedSha);
+      if (!trackedDoc) {
+        throw new Error(`Staged tracked loadout document ${pend.candidateTrackedSha} is missing`);
+      }
+
+      // Verify every addition is staged, intact, AND has zero unmet suite-level gates!
+      const verifiedAdditions = [];
+      for (const addId of pend.add || []) {
+        const addPol = cfg.loadout.allowedSuites[addId];
+        if (!addPol) throw new Error(`Proposed addition "${addId}" is no longer in loadout.allowedSuites`);
+        const suitePend = ledger.pending[addId];
+        if (suitePend) {
+          const unmet = unmetGatesForSuite(ledger, addId, suitePend.gates || []);
+          if (unmet.length > 0) {
+            throw new Error(`Cannot release loadout: suite "${addId}" has unmet suite gate(s) [${unmet.map(g => g.id).join(', ')}]; release those suite gates first`);
+          }
+        }
+        const stagedRec = pend.stagedAdditions?.[addId];
+        if (!stagedRec) throw new Error(`Missing staged slot record for loadout addition "${addId}"`);
+        const addDir = resolveSuiteDir(root, addId, addPol);
+        const { decoded, envDirs } = verifyStagedSlotIntegrity(addDir, stagedRec);
+        const unmetOnSlot = unmetGatesForSuite(ledger, addId, decoded.gates || []);
+        if (unmetOnSlot.length > 0) {
+          throw new Error(`Cannot release loadout: suite "${addId}" has unmet suite gate(s) [${unmetOnSlot.map(g => g.id).join(', ')}]; release those suite gates first`);
+        }
+        verifiedAdditions.push({ addId, addPol, addDir, stagedRec, decoded, envDirs });
+      }
+
+      // Activate every verified added suite (emit outer stubs + flip suite current.json).
+      const activatedSuites = {};
+      const currentManager = existsSync(join(root, 'current-manager.json'))
+        ? readJson(join(root, 'current-manager.json'), 8192)
+        : null;
+      for (const { addId, addPol, addDir, stagedRec, decoded, envDirs } of verifiedAdditions) {
+        for (const app of decoded.apps) {
+          if (app.kind === 'command') {
+            for (const cmdName of app.commands) {
+              writeSuiteCommandStub(root, addDir, addId, cmdName, process.execPath, 'run-app');
+            }
+          }
+        }
+        const before = existsSync(join(addDir, 'current.json')) ? (() => { try { return readInstalledSuiteSlot(addDir); } catch { return null; } })() : null;
+        const beforePtr = existsSync(join(addDir, 'current.json')) ? (() => { try { return readJson(join(addDir, 'current.json'), 16384); } catch { return null; } })() : null;
+        const nextGeneration = (before?.generation ?? 0) + 1;
+        const pointer = {
+          format: 'suite-v1',
+          slotLayout: 'v',
+          suiteId: addId,
+          generation: nextGeneration,
+          slotId: stagedRec.slotId,
+          revision: stagedRec.revision,
+          previousSlotId: before?.shortSlotId ?? null,
+          previousRevision: before?.revision ?? null,
+          activatedSlots: buildActivatedSlotsHistory(beforePtr, stagedRec.slotId),
+          commit: stagedRec.commit ?? null,
+          pinCommit: stagedRec.pinCommit ?? null,
+          policy: addPol.mode,
+          installedByManager: currentManager?.version ?? null,
+          envDirs,
+          selectedAt: now,
+        };
+        writeJson(join(addDir, 'current.json'), pointer);
+        delete ledger.pending[addId];
+        activatedSuites[addId] = { generation: nextGeneration, slotId: stagedRec.slotId, revision: stagedRec.revision };
+      }
+
+      // Prepare next applied state (persisting approved policies & retired suite roots for crash/GC/Supervisor safety).
+      const nextBindings = {};
+      const nextAppliedPolicies = {};
+      for (const sid of pend.candidateSuites) {
+        const pol = appliedState.appliedPolicies?.[sid] || cfg.loadout.allowedSuites[sid];
+        nextAppliedPolicies[sid] = pol;
+        nextBindings[sid] = suiteBindingDigest(pol);
+      }
+      const nextRetiredSuites = { ...(appliedState.retiredSuites || {}) };
+      for (const addId of pend.add || []) delete nextRetiredSuites[addId];
+      for (const remId of pend.remove || []) {
+        const remPol = appliedState.appliedPolicies?.[remId] || cfg.loadout.allowedSuites?.[remId] || null;
+        const remRoot = resolveSuiteDir(root, remId, remPol);
+        nextRetiredSuites[remId] = { installRoot: remRoot, retiredAt: now };
+      }
+      const nextAppliedState = {
+        ...appliedState,
+        machineId: cfg.loadout.machineId,
+        epoch: appliedState.epoch + 1,
+        appliedTrackedSuites: [...pend.candidateSuites].sort(),
+        appliedPolicies: nextAppliedPolicies,
+        retiredSuites: nextRetiredSuites,
+        bindings: nextBindings,
+        trackedNormalizedSha: pend.candidateTrackedSha,
+        trackedSourceMeta: pend.sourceMeta,
+      };
+
+      // Journal release intent BEFORE mutating applied.json / current.json so crashes recover idempotently!
+      ledger.pendingLoadout.releasing = {
+        targetEpoch: nextAppliedState.epoch,
+        nextAppliedState,
+        activatedSuites,
+        startedAt: now,
+        releasedBy,
+        ...(dedupeKey ? { dedupeKey, requestSig } : {}),
+      };
+      writeGateLedger(root, ledger);
+
+      writeAppliedLoadoutState(root, nextAppliedState);
+      const pub = publishCurrentLoadoutSnapshot(root, cfg, nextAppliedState);
+
+      ledger.pendingLoadout = null;
+      ledger.completedLoadouts.push({
+        revision: pend.revision,
+        machineId: pend.machineId,
+        epoch: nextAppliedState.epoch,
+        add: pend.add,
+        remove: pend.remove,
+        releasedAt: now,
+        releasedBy,
+        ...(dedupeKey ? { dedupeKey } : {}),
+      });
+      const result = {
+        event: 'loadout-released',
+        machineId: pend.machineId,
+        epoch: nextAppliedState.epoch,
+        revision: pend.revision,
+        added: pend.add,
+        removed: pend.remove,
+        activatedSuites,
+        snapshotHash: pub?.snapshotHash ?? null,
+        ...(dedupeKey ? { dedupeKey } : {}),
+      };
+      if (dedupeKey) {
+        ledger.dedupe[dedupeKey] = { requestSig, recordedAt: now, result };
+      }
+      writeGateLedger(root, ledger);
+      return result;
+    }
+
+    const activePolicies = activeSuitePolicies(cfg, appliedState);
+    const pendingLoadoutAddSet = new Set(ledger.pendingLoadout?.add || []);
     const targetSuiteIds = suiteId ? [suiteId] : Object.keys(ledger.pending).sort();
     if (!targetSuiteIds.length) {
       const res = { event: 'unchanged', releasedSuites: {} };
       if (dedupeKey) {
-        ledger.dedupe[dedupeKey] = { requestSig, recordedAt: new Date().toISOString(), result: res };
+        ledger.dedupe[dedupeKey] = { requestSig, recordedAt: now, result: res };
         writeGateLedger(root, ledger);
       }
       return res;
     }
 
-    const now = new Date().toISOString();
     const results = {};
     let anyChanged = false;
 
     for (const sid of targetSuiteIds) {
-      const policy = cfg.suites[sid];
+      const isPendingLoadoutAddition = !activePolicies[sid] && pendingLoadoutAddSet.has(sid) && Boolean(cfg.loadout?.allowedSuites?.[sid]);
+      const policy = activePolicies[sid] || (isPendingLoadoutAddition ? cfg.loadout.allowedSuites[sid] : null);
       if (!policy) throw new Error(`Suite "${sid}" is no longer enrolled in config.json`);
       const rec = ledger.pending[sid];
       if (!rec) {
@@ -1291,7 +1963,7 @@ export function releaseGates(rootInput, {
       }
 
       const stillUnmet = remaining.slice(toRelease.length);
-      if (stillUnmet.length > 0) {
+      if (stillUnmet.length > 0 || isPendingLoadoutAddition) {
         for (const g of toRelease) {
           ledger.completed[gateCompletionKey(sid, g.id)] = {
             gateId: g.id,
@@ -1303,10 +1975,15 @@ export function releaseGates(rootInput, {
             ...(dedupeKey ? { dedupeKey } : {}),
           };
         }
-        rec.gates = stillUnmet;
+        if (stillUnmet.length > 0) {
+          rec.gates = stillUnmet;
+        } else {
+          // Pending loadout addition satisfied its suite gates, but stays staged until `--loadout` is released!
+          delete ledger.pending[sid];
+        }
         anyChanged = true;
         results[sid] = {
-          event: 'gate-released',
+          event: isPendingLoadoutAddition && stillUnmet.length === 0 ? 'suite-gates-satisfied-awaiting-loadout' : 'gate-released',
           releasedGates: toRelease.map(g => g.id),
           remainingGates: stillUnmet,
           stagedRevision: rec.revision,
@@ -1404,6 +2081,10 @@ export function releaseGates(rootInput, {
       writeGateLedger(root, ledger);
     }
 
+    if (anyChanged) {
+      try { publishCurrentLoadoutSnapshot(root, cfg, appliedState); } catch { /* Best-effort snapshot refresh. */ }
+    }
+
     const summary = {
       event: anyChanged ? 'released' : 'unchanged',
       releasedSuites: results,
@@ -1425,8 +2106,10 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
   return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
     const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
     recoverPendingReleases(root, cfg);
-    const policy = cfg.suites[suiteId];
-    if (!policy) throw new Error(`Unknown suite: ${suiteId}`);
+    const appliedState = readAppliedLoadoutState(root);
+    const enrolled = activeSuitePolicies(cfg, appliedState);
+    const policy = enrolled[suiteId];
+    if (!policy) throw new Error(`Unknown or withdrawn suite: ${suiteId}`);
     const suiteDir = resolveSuiteDir(root, suiteId, policy);
     const pointerPath = join(suiteDir, 'current.json');
     if (!existsSync(pointerPath)) throw new Error(`Suite ${suiteId} has no current selection to roll back`);
@@ -1525,6 +2208,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
     writeJson(pointerPath, nextPointer);
     const verified = readInstalledSuiteSlot(suiteDir);
     if (!verified || verified.revision !== revision) throw new Error(`Rollback verification failed for ${suiteId}`);
+    const pub = publishCurrentLoadoutSnapshot(root, cfg, appliedState);
     return {
       event: 'rolled-back',
       suiteId,
@@ -1533,6 +2217,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
       slotId: chosen.name,
       revision,
       commit: nextPointer.commit,
+      ...(pub ? { loadoutSnapshotHash: pub.snapshotHash } : {}),
     };
   });
 }
@@ -1597,8 +2282,10 @@ export async function doctor(rootInput) {
     envCount: countDir(cachePaths.envsDir),
   };
 
+  const docApplied = readAppliedLoadoutState(root);
+  const docPolicies = activeSuitePolicies(cfg, docApplied);
   const suites = {};
-  for (const [id, policy] of Object.entries(cfg.suites)) {
+  for (const [id, policy] of Object.entries(docPolicies)) {
     const suiteDir = resolveSuiteDir(root, id, policy);
     const outsideSwitchframe = !suiteDir.toLowerCase().startsWith(root.toLowerCase());
     let slotOk = false;
@@ -1649,8 +2336,10 @@ export function status(rootInput) {
     }
   }
 
+  const applied = readAppliedLoadoutState(root);
+  const enrolledPolicies = activeSuitePolicies(cfg, applied);
   const suites = {};
-  for (const [id, policy] of Object.entries(cfg.suites)) {
+  for (const [id, policy] of Object.entries(enrolledPolicies)) {
     const suiteDir = resolveSuiteDir(root, id, policy);
     let installed = null;
     try { installed = readInstalledSuiteSlot(suiteDir); } catch { /* Corrupted or absent. */ }
@@ -1700,6 +2389,8 @@ export function status(rootInput) {
 
   let gateLedger = null;
   try { gateLedger = readGateLedger(root); } catch { /* Report null if unreadable. */ }
+  let effectiveLoadout = null;
+  try { effectiveLoadout = readEffectiveLoadout(root)?.pointer ?? null; } catch { /* Report null if unreadable. */ }
 
   return {
     observedAt: new Date().toISOString(),
@@ -1717,7 +2408,9 @@ export function status(rootInput) {
       selectedAt: currentManager.selectedAt,
       lastReconcile: lastState?.manager ?? null,
     },
+    loadout: effectiveLoadout,
     pendingGates: gateLedger ? gateLedger.pending : null,
+    pendingLoadout: gateLedger ? gateLedger.pendingLoadout : null,
     lastGc: lastState?.gc ?? null,
     suites,
   };
@@ -2029,19 +2722,82 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   let lastCycleAt = null;
   let sourceWatchers = [];
   let suiteWatchers = new Map();
+  let loadoutWatcher = null;
   let remoteTimer = null;
   let configPollTimer = null;
   let localDebounce = null;
   let cfgDebounce = null;
+  let loadoutDebounce = null;
   let ipcServer = null;
+  let reconcilePending = null;
+  let nextLaunchSeq = 0;
 
-  // Managed service state keyed by `${suiteId}/${appId}`
-  // Value: { suiteId, appId, activeGen, activeRevision, pid, crashes, backoffTimer, paused }
+  // Managed service state keyed by `${suiteId}/${appId}`.
+  // Tracks desired eligibility (`desiredEnabled`), manual IPC pause (`paused`), crash backoff,
+  // per-launch identity (`launchId`), and retiring peer (`retiringPid`) independently so
+  // disable -> enable during drain or backoff never miscounts crashes or overlaps two instances.
   const managedServices = new Map();
   const jobTimers = new Map();
   const runningJobs = new Set();
 
+  function readCommittedLoadoutSafe() {
+    try { return readEffectiveLoadout(root); } catch { return null; }
+  }
+
+  function currentActivePolicies(cfg = activeCfg) {
+    const lo = readCommittedLoadoutSafe();
+    if (lo?.snapshot) return activeSuitePolicies(cfg, lo.snapshot);
+    try { return activeSuitePolicies(cfg, readAppliedLoadoutState(root)); } catch { return { ...(cfg.suites || {}) }; }
+  }
+
+  function isServiceDesiredEnabled(suiteId, appId, committedLoadout = null, snap = null) {
+    const lo = committedLoadout ?? readCommittedLoadoutSafe();
+    const loSuite = lo?.snapshot?.suites?.[suiteId];
+    const entry = lo?.snapshot?.apps?.[suiteId]?.[appId];
+    // If loadout snapshot matches this slot revision (or no snap supplied), trust committed snapshot.
+    if (entry && typeof entry.enabled === 'boolean' && (!snap || !loSuite || loSuite.revision === snap.revision)) {
+      return entry.enabled;
+    }
+    // If a brand-new slot arrived before loadout/current.json finished updating, honor its configDefaults.enabled
+    // so a default-dormant service never launches prematurely during the reconcile window!
+    if (snap?.configDefaults?.[appId] && typeof snap.configDefaults[appId].enabled === 'boolean') {
+      return snap.configDefaults[appId].enabled;
+    }
+    if (entry && typeof entry.enabled === 'boolean') return entry.enabled;
+    return true;
+  }
+
+  function retirePeersInSuiteDir(suiteDir) {
+    const peersDir = join(suiteDir, 'runtime', 'peers');
+    if (!existsSync(peersDir)) return 0;
+    let aliveCount = 0;
+    for (const file of readdirSync(peersDir)) {
+      if (!file.endsWith('.json')) continue;
+      try {
+        const peer = readJson(join(peersDir, file), 16384);
+        if (peer && isProcessAlive(peer.pid)) {
+          aliveCount++;
+          try { process.kill(peer.pid, 'SIGTERM'); } catch {
+            try { process.kill(peer.pid); } catch {}
+          }
+        }
+      } catch { /* Ignore unreadable peer file. */ }
+    }
+    return aliveCount;
+  }
+
+  function findLiveAdoptedPeerPid(suiteDir, appId, gen) {
+    const peerPath = join(suiteDir, 'runtime', 'peers', `${appId}-gen${gen}.json`);
+    if (!existsSync(peerPath)) return null;
+    try {
+      const p = readJson(peerPath, 16384);
+      if (p && p.status !== 'retired' && isProcessAlive(p.pid)) return p.pid;
+    } catch { /* Ignore unreadable peer file. */ }
+    return null;
+  }
+
   const saveSupervisorState = () => {
+    const lo = readCommittedLoadoutSafe();
     const payload = {
       pid: process.pid,
       startedAt,
@@ -2051,6 +2807,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       intervalMs,
       localWatchOnly,
       pipe: supervisorPipePath(root),
+      loadoutSnapshotHash: lo?.pointer?.snapshotHash ?? null,
       lastCycleAt,
       cycles,
       localTriggers,
@@ -2060,7 +2817,10 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         activeGen: v.activeGen,
         activeRevision: v.activeRevision,
         pid: v.pid,
+        retiringPid: v.retiringPid,
         alive: isProcessAlive(v.pid),
+        desiredEnabled: v.desiredEnabled,
+        dormant: !v.desiredEnabled,
         crashes: v.crashes,
         paused: v.paused,
       }])),
@@ -2069,8 +2829,47 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     try { writeJson(legacyDaemonFile, payload); } catch { /* Legacy compat. */ }
   };
 
+  function retireServicePeer(state, { onRetired = null } = {}) {
+    if (state.backoffTimer) { clearTimeout(state.backoffTimer); state.backoffTimer = null; }
+    if (state.retirePollTimer) { clearInterval(state.retirePollTimer); state.retirePollTimer = null; }
+    const pidToStop = state.pid || state.retiringPid;
+    state.pid = null;
+    state.launchId = ++nextLaunchSeq; // Invalidate any pending exit/backoff callbacks from prior launch!
+    if (!pidToStop || !isProcessAlive(pidToStop)) {
+      state.retiringPid = null;
+      saveSupervisorState();
+      if (onRetired) onRetired();
+      return;
+    }
+    state.retiringPid = pidToStop;
+    try { process.kill(pidToStop, 'SIGTERM'); } catch {
+      try { process.kill(pidToStop); } catch {}
+    }
+    saveSupervisorState();
+    const poll = setInterval(() => {
+      if (shuttingDown) { clearInterval(poll); return; }
+      if (!isProcessAlive(pidToStop)) {
+        clearInterval(poll);
+        if (state.retirePollTimer === poll) state.retirePollTimer = null;
+        if (state.retiringPid === pidToStop) state.retiringPid = null;
+        saveSupervisorState();
+        if (onRetired) onRetired();
+      }
+    }, 60);
+    poll.unref();
+    state.retirePollTimer = poll;
+  }
+
   function spawnServicePeer(suiteId, suiteDir, snap, app, state) {
-    const launch = resolveAppLaunch(suiteDir, snap, app);
+    // Wait until any retiring peer finishes exiting before spawning a replacement so two instances never overlap.
+    if (state.retiringPid && isProcessAlive(state.retiringPid)) {
+      state.pendingRelaunch = { suiteId, suiteDir, appId: app.id };
+      return;
+    }
+    state.retiringPid = null;
+    state.pendingRelaunch = null;
+
+    const launch = resolveAppLaunch(suiteDir, snap, app, [], { root });
     const child = spawn(launch.exe, launch.args, {
       cwd: launch.dataDir,
       env: launch.env,
@@ -2081,6 +2880,8 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     });
     const gen = snap.generation ?? 1;
     const rev = snap.revision;
+    const myLaunchId = ++nextLaunchSeq;
+    state.launchId = myLaunchId;
     state.activeGen = gen;
     state.activeRevision = rev;
     state.pid = child.pid;
@@ -2089,8 +2890,22 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
 
     child.once('exit', () => {
       if (shuttingDown) return;
-      // Only restart if this exited process is STILL the currently selected generation and not paused.
-      if (state.paused || state.activeGen !== gen || state.activeRevision !== rev) return;
+      // Ignore exits from superseded/retired/dormant/paused launches (never count intentional retirement as a crash!).
+      if (state.launchId !== myLaunchId || !state.desiredEnabled || state.paused || state.activeGen !== gen || state.activeRevision !== rev) {
+        if (state.retiringPid === child.pid) {
+          state.retiringPid = null;
+          if (state.retirePollTimer) { clearInterval(state.retirePollTimer); state.retirePollTimer = null; }
+        }
+        saveSupervisorState();
+        if (state.pendingRelaunch && state.desiredEnabled && !state.paused) {
+          const pending = state.pendingRelaunch;
+          state.pendingRelaunch = null;
+          const pol = currentActivePolicies()[pending.suiteId];
+          if (pol) reconcileSuiteRuntime(pending.suiteId, pol);
+        }
+        return;
+      }
+      state.pid = null;
       state.crashes++;
       const threshold = app.service?.crashLoopThreshold ?? 5;
       if (state.crashes > threshold) {
@@ -2103,7 +2918,9 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       if (state.backoffTimer) clearTimeout(state.backoffTimer);
       state.backoffTimer = setTimeout(() => {
         state.backoffTimer = null;
-        if (shuttingDown || state.paused || state.activeGen !== gen) return;
+        if (shuttingDown || state.launchId !== myLaunchId || state.paused || !state.desiredEnabled || state.activeGen !== gen) return;
+        const activePols = currentActivePolicies();
+        if (!activePols[suiteId] || !isServiceDesiredEnabled(suiteId, app.id)) return;
         try {
           const latest = readInstalledSuiteSlot(suiteDir);
           if (latest && latest.generation === gen && latest.revision === rev) {
@@ -2118,13 +2935,13 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     child.unref();
   }
 
-  function reconcileSuiteRuntime(suiteId, policy) {
+  function reconcileSuiteRuntime(suiteId, policy, committedLoadout = null) {
     const suiteDir = resolveSuiteDir(root, suiteId, policy);
     let snap = null;
     try { snap = readInstalledSuiteSlot(suiteDir); } catch { return; }
     if (!snap || snap.format !== 'suite-v1') return;
 
-    // 1. Resident services (immediate peer-restart on generation change; old peer drains on its own)
+    const lo = committedLoadout ?? readCommittedLoadoutSafe();
     const activeAppKeys = new Set();
     for (const app of snap.apps) {
       if (app.kind === 'service') {
@@ -2132,18 +2949,87 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         activeAppKeys.add(key);
         let state = managedServices.get(key);
         if (!state) {
-          state = { suiteId, appId: app.id, activeGen: null, activeRevision: null, pid: null, crashes: 0, backoffTimer: null, paused: false };
+          state = {
+            suiteId, appId: app.id, activeGen: null, activeRevision: null,
+            launchId: 0, pid: null, retiringPid: null, pendingRelaunch: null,
+            retirePollTimer: null, desiredEnabled: true, crashes: 0, backoffTimer: null, paused: false,
+          };
           managedServices.set(key, state);
         }
         const gen = snap.generation ?? 1;
+        const enabled = isServiceDesiredEnabled(suiteId, app.id, lo, snap);
+        const wasEnabled = state.desiredEnabled;
+        state.desiredEnabled = enabled;
+
+        if (!enabled) {
+          // App elected dormant: cancel retries and retire cleanly without marking paused or crashed!
+          if (state.backoffTimer) { clearTimeout(state.backoffTimer); state.backoffTimer = null; }
+          state.pendingRelaunch = null;
+          if (state.pid && isProcessAlive(state.pid)) {
+            retireServicePeer(state);
+          } else {
+            const adoptedPid = findLiveAdoptedPeerPid(suiteDir, app.id, gen);
+            if (adoptedPid) {
+              state.pid = adoptedPid;
+              retireServicePeer(state);
+            } else {
+              state.pid = null;
+              state.activeGen = gen;
+              state.activeRevision = snap.revision;
+              saveSupervisorState();
+            }
+          }
+          continue;
+        }
+
+        // App is desired-enabled!
+        if (!wasEnabled) {
+          // Transitioning dormant -> enabled resets crash budget.
+          state.crashes = 0;
+        }
         if (state.paused && state.activeGen === gen) continue;
-        const needLaunch = state.activeGen !== gen || state.activeRevision !== snap.revision || !isProcessAlive(state.pid);
+
+        // If a prior retirement is still draining, schedule relaunch right after it exits!
+        if (state.retiringPid && isProcessAlive(state.retiringPid)) {
+          state.pendingRelaunch = { suiteId, suiteDir, appId: app.id };
+          if (!state.retirePollTimer) {
+            retireServicePeer(state, {
+              onRetired: () => {
+                if (state.desiredEnabled && !state.paused) {
+                  const pol = currentActivePolicies()[suiteId];
+                  if (pol) reconcileSuiteRuntime(suiteId, pol);
+                }
+              },
+            });
+          }
+          continue;
+        }
+
+        // On Supervisor restart/handoff, adopt an already-running live peer for the exact active gen!
+        if (!state.pid && state.activeGen === null) {
+          const adopted = findLiveAdoptedPeerPid(suiteDir, app.id, gen);
+          if (adopted) {
+            state.pid = adopted;
+            state.activeGen = gen;
+            state.activeRevision = snap.revision;
+            saveSupervisorState();
+            continue;
+          }
+        }
+
+        const sameSelection = state.activeGen === gen && state.activeRevision === snap.revision;
+        const threshold = app.service?.crashLoopThreshold ?? 5;
+        // Honor active crash backoff and crash-loop suppression for the same generation during periodic polls!
+        if (sameSelection && (state.backoffTimer !== null || state.crashes > threshold)) {
+          continue;
+        }
+        const needLaunch = !sameSelection || !isProcessAlive(state.pid);
         if (needLaunch) {
           if (state.activeGen !== gen) {
             state.crashes = 0;
             state.paused = false;
+            if (state.backoffTimer) { clearTimeout(state.backoffTimer); state.backoffTimer = null; }
           }
-          if (state.backoffTimer) { clearTimeout(state.backoffTimer); state.backoffTimer = null; }
           if (app.service?.switchoverMode === 'in-process' && isProcessAlive(state.pid)) {
             state.activeGen = gen;
             state.activeRevision = snap.revision;
@@ -2155,16 +3041,22 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       } else if (app.kind === 'job') {
         const jKey = `${suiteId}/${app.id}`;
         activeAppKeys.add(jKey);
+        const enabled = isServiceDesiredEnabled(suiteId, app.id, lo);
+        if (!enabled) {
+          if (jobTimers.has(jKey)) { clearInterval(jobTimers.get(jKey)); jobTimers.delete(jKey); }
+          continue;
+        }
         if (!jobTimers.has(jKey)) {
           const runJobOnce = () => {
             if (shuttingDown) return;
+            if (!currentActivePolicies()[suiteId] || !isServiceDesiredEnabled(suiteId, app.id)) return;
             if (runningJobs.has(jKey) && app.job.overlap === 'skip') return;
             runningJobs.add(jKey);
             try {
               const latest = readInstalledSuiteSlot(suiteDir);
               const latestApp = latest?.apps?.find(a => a.id === app.id);
               if (latest && latestApp) {
-                const launch = resolveAppLaunch(suiteDir, latest, latestApp);
+                const launch = resolveAppLaunch(suiteDir, latest, latestApp, [], { root });
                 const jChild = spawn(launch.exe, launch.args, {
                   cwd: launch.dataDir, env: launch.env, windowsHide: true, shell: false, stdio: 'ignore',
                 });
@@ -2182,6 +3074,14 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         }
       }
     }
+    // Retire any managed services removed from this suite's app list
+    for (const [sKey, st] of [...managedServices.entries()]) {
+      if (sKey.startsWith(`${suiteId}/`) && !activeAppKeys.has(sKey)) {
+        st.desiredEnabled = false;
+        retireServicePeer(st);
+        managedServices.delete(sKey);
+      }
+    }
     // Clear timers for removed jobs of this suite
     for (const [jKey, t] of [...jobTimers.entries()]) {
       if (jKey.startsWith(`${suiteId}/`) && !activeAppKeys.has(jKey)) {
@@ -2191,65 +3091,15 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     }
   }
 
-  const runReconcileChild = (extraArgs, isLocal) => {
-    if (reconciling || shuttingDown) return;
-    reconciling = true;
-    try {
-      spawnSync(process.execPath, [dispatch, 'reconcile', ...extraArgs], {
-        cwd: root,
-        env: buildMinimalEnv({ extraPath: [dirname(process.execPath)] }),
-        windowsHide: true,
-        shell: false,
-        encoding: 'utf8',
-        timeout: 360_000,
-      });
-      if (isLocal) localTriggers++; else cycles++;
-      lastCycleAt = new Date().toISOString();
-      // Immediately reconcile services after reconcile in case fs.watch event coalesced
-      for (const [id, pol] of Object.entries(activeCfg.suites)) reconcileSuiteRuntime(id, pol);
-      saveSupervisorState();
-    } catch { /* Failures are recorded in state.json. */ }
-    finally { reconciling = false; }
-  };
+  let lastWatchedSourceKey = '';
 
-  const onLocalChange = () => {
-    if (localDebounce) clearTimeout(localDebounce);
-    localDebounce = setTimeout(() => { localDebounce = null; runReconcileChild(['--local-only'], true); }, 200);
-  };
-
-  function closeWatchers() {
-    for (const w of sourceWatchers) { try { w.close(); } catch {} }
-    sourceWatchers = [];
-    for (const w of suiteWatchers.values()) { try { w.close(); } catch {} }
-    suiteWatchers.clear();
-  }
-
-  function applyConfig(cfg, isReload) {
-    activeCfg = cfg;
-    intervalMs = Math.max(60 * 60 * 1000, cfg.cadenceMinutes * 60 * 1000);
-    closeWatchers();
-
+  function refreshSourceWatchers(cfg, policies) {
     const watchDirs = new Set();
-    for (const [id, policy] of Object.entries(cfg.suites)) {
+    if (cfg.loadout?.source?.mode === 'local-folder') {
+      watchDirs.add(cfg.loadout.source.folder);
+    }
+    for (const [id, policy] of Object.entries(policies)) {
       const suiteDir = ensureDir(resolveSuiteDir(root, id, policy));
-      // Watch each suite's current.json for near-instant service peer switchover!
-      try {
-        let sDebounce = null;
-        const sw = fsWatch(suiteDir, { persistent: true }, (_ev, name) => {
-          if (name && name !== 'current.json') return;
-          if (sDebounce) clearTimeout(sDebounce);
-          sDebounce = setTimeout(() => {
-            sDebounce = null;
-            reconcileSuiteRuntime(id, policy);
-          }, 40);
-        });
-        sw.on('error', () => {});
-        suiteWatchers.set(id, sw);
-      } catch { /* Fallback sweep still checks. */ }
-
-      // Launch or verify any already-selected suite-v1 services immediately.
-      reconcileSuiteRuntime(id, policy);
-
       if (policy.mode === 'local-dev') watchDirs.add(policy.folder ?? join(suiteDir, 'staging'));
       else if (policy.mode === 'local-folder') watchDirs.add(policy.folder);
       else if (policy.mode === 'local-pin') {
@@ -2258,7 +3108,11 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         if (existsSync(join(policy.pinCheckout, '.git', 'refs', 'heads'))) watchDirs.add(join(policy.pinCheckout, '.git', 'refs', 'heads'));
       }
     }
-
+    const key = [...watchDirs].sort().join('|');
+    if (key === lastWatchedSourceKey) return;
+    lastWatchedSourceKey = key;
+    for (const w of sourceWatchers) { try { w.close(); } catch {} }
+    sourceWatchers = [];
     for (const dir of watchDirs) {
       try {
         if (existsSync(dir)) {
@@ -2271,6 +3125,154 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         }
       } catch { /* Scheduled reconcile remains as fallback. */ }
     }
+  }
+
+  function reconcileAllEnrolledRuntimes() {
+    const lo = readCommittedLoadoutSafe();
+    const policies = currentActivePolicies();
+    const activeIds = new Set(Object.keys(policies));
+
+    // Retire services & jobs belonging to suites withdrawn from active membership!
+    for (const [sKey, st] of [...managedServices.entries()]) {
+      if (!activeIds.has(st.suiteId)) {
+        st.desiredEnabled = false;
+        retireServicePeer(st);
+        managedServices.delete(sKey);
+      }
+    }
+    // Also discover & retire any surviving detached peers of withdrawn suites across Supervisor restarts!
+    try {
+      const appState = readAppliedLoadoutState(root);
+      let retiredDirty = false;
+      for (const [remId, info] of Object.entries({ ...(appState.retiredSuites || {}) })) {
+        if (activeIds.has(remId)) {
+          delete appState.retiredSuites[remId];
+          retiredDirty = true;
+          continue;
+        }
+        if (info?.installRoot && existsSync(info.installRoot)) {
+          const stillAlive = retirePeersInSuiteDir(info.installRoot);
+          if (stillAlive === 0) {
+            delete appState.retiredSuites[remId];
+            retiredDirty = true;
+          }
+        } else {
+          delete appState.retiredSuites[remId];
+          retiredDirty = true;
+        }
+      }
+      if (retiredDirty) writeAppliedLoadoutState(root, appState);
+    } catch { /* Best-effort retired peer cleanup. */ }
+    for (const [jKey, t] of [...jobTimers.entries()]) {
+      const sid = jKey.split('/')[0];
+      if (!activeIds.has(sid)) {
+        clearInterval(t);
+        jobTimers.delete(jKey);
+      }
+    }
+    // Sync suite watchers & local source watchers for newly enrolled / withdrawn suites
+    for (const [sid, w] of [...suiteWatchers.entries()]) {
+      if (!activeIds.has(sid)) {
+        try { w.close(); } catch {}
+        suiteWatchers.delete(sid);
+      }
+    }
+    refreshSourceWatchers(activeCfg, policies);
+    for (const [id, policy] of Object.entries(policies)) {
+      const suiteDir = ensureDir(resolveSuiteDir(root, id, policy));
+      if (!suiteWatchers.has(id)) {
+        try {
+          let sDebounce = null;
+          const sw = fsWatch(suiteDir, { persistent: true }, (_ev, name) => {
+            if (name && name !== 'current.json') return;
+            if (sDebounce) clearTimeout(sDebounce);
+            sDebounce = setTimeout(() => {
+              sDebounce = null;
+              const curPol = currentActivePolicies()[id];
+              if (curPol) reconcileSuiteRuntime(id, curPol);
+            }, 40);
+          });
+          sw.on('error', () => {});
+          suiteWatchers.set(id, sw);
+        } catch { /* Fallback sweep still checks. */ }
+      }
+      reconcileSuiteRuntime(id, policy, lo);
+    }
+    saveSupervisorState();
+  }
+
+  // Asynchronous reconcile child with single coalesced follow-up so Named Pipe IPC stays responsive!
+  const runReconcileChild = (extraArgs, isLocal) => {
+    if (shuttingDown) return;
+    if (reconciling) {
+      // Coalesce at most one follow-up; a full reconcile supersedes a local-only one.
+      if (!reconcilePending || (reconcilePending.isLocal && !isLocal)) {
+        reconcilePending = { extraArgs, isLocal };
+      }
+      return;
+    }
+    reconciling = true;
+    const child = spawn(process.execPath, [dispatch, 'reconcile', ...extraArgs], {
+      cwd: root,
+      env: buildMinimalEnv({ extraPath: [dirname(process.execPath)] }),
+      windowsHide: true,
+      shell: false,
+      stdio: 'ignore',
+    });
+    const killTimer = setTimeout(() => { try { child.kill(); } catch {} }, 360_000);
+    killTimer.unref();
+    const finish = () => {
+      clearTimeout(killTimer);
+      reconciling = false;
+      if (shuttingDown) return;
+      if (isLocal) localTriggers++; else cycles++;
+      lastCycleAt = new Date().toISOString();
+      reconcileAllEnrolledRuntimes();
+      checkConfigAndManager(false);
+      if (reconcilePending) {
+        const next = reconcilePending;
+        reconcilePending = null;
+        runReconcileChild(next.extraArgs, next.isLocal);
+      }
+    };
+    child.once('exit', finish);
+    child.once('error', finish);
+  };
+
+  const onLocalChange = () => {
+    if (localDebounce) clearTimeout(localDebounce);
+    localDebounce = setTimeout(() => { localDebounce = null; runReconcileChild(['--local-only'], true); }, 200);
+  };
+
+  function closeWatchers() {
+    for (const w of sourceWatchers) { try { w.close(); } catch {} }
+    sourceWatchers = [];
+    lastWatchedSourceKey = '';
+    for (const w of suiteWatchers.values()) { try { w.close(); } catch {} }
+    suiteWatchers.clear();
+    if (loadoutWatcher) { try { loadoutWatcher.close(); } catch {} loadoutWatcher = null; }
+  }
+
+  function applyConfig(cfg, isReload) {
+    activeCfg = cfg;
+    intervalMs = Math.max(60 * 60 * 1000, cfg.cadenceMinutes * 60 * 1000);
+    closeWatchers();
+
+    // Watch <root>/loadout for atomic current.json commits (gate release, config-only update, rollback).
+    try {
+      const loDir = ensureDir(loadoutDir(root));
+      loadoutWatcher = fsWatch(loDir, { persistent: true }, (_ev, name) => {
+        if (name && name !== 'current.json') return;
+        if (loadoutDebounce) clearTimeout(loadoutDebounce);
+        loadoutDebounce = setTimeout(() => {
+          loadoutDebounce = null;
+          reconcileAllEnrolledRuntimes();
+        }, 50);
+      });
+      loadoutWatcher.on('error', () => {});
+    } catch { /* Backup poll still refreshes committed loadout. */ }
+
+    reconcileAllEnrolledRuntimes();
 
     if (remoteTimer) { clearInterval(remoteTimer); remoteTimer = null; }
     if (!localWatchOnly) {
@@ -2279,6 +3281,10 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     if (isReload) configReloads++;
     saveSupervisorState();
   }
+
+  let lastLocalOverridesSig = existsSync(localOverridesPath(root))
+    ? (() => { try { return digest(readRegular(localOverridesPath(root), FILE_LIMIT)); } catch { return null; } })()
+    : null;
 
   function checkConfigAndManager(fromPoll = false) {
     if (fromPoll) configPolls++;
@@ -2290,9 +3296,21 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         lastConfigHash = nextHash;
         applyConfig(nextCfg, true);
       } else if (fromPoll) {
-        saveSupervisorState();
+        reconcileAllEnrolledRuntimes();
       }
     } catch { /* Keep previous valid config active while an edit is transient or invalid. */ }
+
+    // Detect local-overrides.json edits (live fs.watch or 30-min backup poll) and refresh committed snapshot!
+    try {
+      const loPath = localOverridesPath(root);
+      if (existsSync(loPath)) {
+        const sig = digest(readRegular(loPath, FILE_LIMIT));
+        if (sig !== lastLocalOverridesSig) {
+          lastLocalOverridesSig = sig;
+          onLocalChange();
+        }
+      }
+    } catch { /* Ignore transient mid-edit read errors. */ }
 
     // Check for Switchframe manager self-switchover (zero UAC!)
     try {
@@ -2312,8 +3330,12 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     if (configPollTimer) clearInterval(configPollTimer);
     if (localDebounce) clearTimeout(localDebounce);
     if (cfgDebounce) clearTimeout(cfgDebounce);
+    if (loadoutDebounce) clearTimeout(loadoutDebounce);
     for (const t of jobTimers.values()) clearInterval(t);
-    for (const s of managedServices.values()) { if (s.backoffTimer) clearTimeout(s.backoffTimer); }
+    for (const s of managedServices.values()) {
+      if (s.backoffTimer) clearTimeout(s.backoffTimer);
+      if (s.retirePollTimer) clearInterval(s.retirePollTimer);
+    }
     closeWatchers();
     try { cfgWatcher?.close(); } catch {}
     try { ipcServer?.close(); } catch {}
@@ -2368,34 +3390,47 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         if (req.cmd === 'ping') {
           response = { ok: true, pid: process.pid, managerVersion: activeMgrVersion, startedAt };
         } else if (req.cmd === 'status') {
-          response = { ok: true, pid: process.pid, configReloads, configPolls, cycles, localTriggers, services: Object.fromEntries([...managedServices.entries()].map(([k, v]) => [k, { activeGen: v.activeGen, pid: v.pid, alive: isProcessAlive(v.pid), crashes: v.crashes, paused: v.paused }])) };
+          response = { ok: true, pid: process.pid, configReloads, configPolls, cycles, localTriggers, services: Object.fromEntries([...managedServices.entries()].map(([k, v]) => [k, { activeGen: v.activeGen, pid: v.pid, retiringPid: v.retiringPid, alive: isProcessAlive(v.pid), desiredEnabled: v.desiredEnabled, dormant: !v.desiredEnabled, crashes: v.crashes, paused: v.paused }])) };
         } else if (req.cmd === 'reload-config') {
           checkConfigAndManager(false);
           response = { ok: true, configReloads };
         } else if (req.cmd === 'restart-service') {
           const key = `${req.suiteId}/${req.appId}`;
           const st = managedServices.get(key);
-          const pol = activeCfg.suites[req.suiteId];
-          if (!pol) throw new Error(`Unknown suite: ${req.suiteId}`);
+          const pol = currentActivePolicies()[req.suiteId];
+          if (!pol) throw new Error(`Unknown or withdrawn suite: ${req.suiteId}`);
+          if (!isServiceDesiredEnabled(req.suiteId, req.appId)) {
+            throw new Error(`Service ${key} is currently dormant by effective loadout configuration`);
+          }
           const sDir = resolveSuiteDir(root, req.suiteId, pol);
           const snap = readInstalledSuiteSlot(sDir);
           const app = snap?.apps?.find(a => a.id === req.appId && a.kind === 'service');
           if (!app) throw new Error(`Unknown service ${key}`);
-          if (st?.pid && isProcessAlive(st.pid)) { try { process.kill(st.pid); } catch {} }
-          const nextState = st || { suiteId: req.suiteId, appId: req.appId, activeGen: null, activeRevision: null, pid: null, crashes: 0, backoffTimer: null, paused: false };
+          const nextState = st || {
+            suiteId: req.suiteId, appId: req.appId, activeGen: null, activeRevision: null,
+            launchId: 0, pid: null, retiringPid: null, pendingRelaunch: null,
+            retirePollTimer: null, desiredEnabled: true, crashes: 0, backoffTimer: null, paused: false,
+          };
+          nextState.desiredEnabled = true;
           nextState.paused = false;
           nextState.crashes = 0;
           managedServices.set(key, nextState);
-          spawnServicePeer(req.suiteId, sDir, snap, app, nextState);
-          response = { ok: true, service: key, pid: nextState.pid, generation: nextState.activeGen };
+          retireServicePeer(nextState, {
+            onRetired: () => {
+              if (nextState.desiredEnabled && !nextState.paused && currentActivePolicies()[req.suiteId]) {
+                const latest = readInstalledSuiteSlot(sDir);
+                const latestApp = latest?.apps?.find(a => a.id === req.appId && a.kind === 'service');
+                if (latest && latestApp) spawnServicePeer(req.suiteId, sDir, latest, latestApp, nextState);
+              }
+            },
+          });
+          response = { ok: true, service: key, pid: nextState.pid, retiringPid: nextState.retiringPid, generation: nextState.activeGen };
         } else if (req.cmd === 'stop-service') {
           const key = `${req.suiteId}/${req.appId}`;
           const st = managedServices.get(key);
           if (st) {
             st.paused = true;
-            if (st.backoffTimer) { clearTimeout(st.backoffTimer); st.backoffTimer = null; }
-            if (st.pid && isProcessAlive(st.pid)) { try { process.kill(st.pid); } catch {} }
-            saveSupervisorState();
+            retireServicePeer(st);
           }
           response = { ok: true, service: key, stopped: true };
         } else if (req.cmd === 'gc') {
@@ -2421,11 +3456,11 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
 
   applyConfig(activeCfg, false);
 
-  // Watch config.json and current-manager.json via OS fs.watch
+  // Watch config.json, current-manager.json, and local-overrides.json via OS fs.watch
   let cfgWatcher = null;
   try {
     cfgWatcher = fsWatch(root, { persistent: true }, (_ev, name) => {
-      if (name && name !== 'config.json' && name !== 'current-manager.json') return;
+      if (name && name !== 'config.json' && name !== 'current-manager.json' && name !== 'local-overrides.json') return;
       if (cfgDebounce) clearTimeout(cfgDebounce);
       cfgDebounce = setTimeout(() => { cfgDebounce = null; checkConfigAndManager(false); }, 150);
     });
