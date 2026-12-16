@@ -11,13 +11,13 @@ import {
   readCommittedFile, resolveLocalCheckoutRef, validateBranch, validateRepoUrl,
 } from './git.mjs';
 import {
-  CATALOG_LIMIT, DEFAULT_CONFIG_POLL_MS, FILE_LIMIT, MANIFEST_LIMIT, STAGE_BUDGETS,
+  CATALOG_LIMIT, DEFAULT_CONFIG_POLL_MS, FILE_LIMIT, MANAGER_FEATURES, MANIFEST_LIMIT, STAGE_BUDGETS,
   assertSafeRelPath, buildMinimalEnv, checkCatalogNames, currentPlatform, decodeCatalog,
   decodeFootprint, decodeSuiteManifest, defaultRoot, defaultSuiteInstallRoot, digest,
   ensureDir, installImmutableSlot, isProcessAlive, normalizeLocalPath,
   readInstalledSuiteSlot, readJson, readRegular, replaceFile, resolveCachePaths,
   resolveContainedPath, resolveSuiteDir, setBelowNormalPriority, supervisorPipePath,
-  verifyManagerSlot, withSingleFlightLock, writeJson,
+  verifyManagerSlot, withSingleFlightLock, withSingleFlightLockSync, writeJson,
 } from './store.mjs';
 import {
   findHostExecutable, linkSlotEnvironments, provisionSuiteEnvironments, resolveAppLaunch, runGarbageCollection,
@@ -27,6 +27,188 @@ export const RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'manager.mjs', 'store.mjs', 
 const SUITE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const TASK_NAME_RE = /^[A-Za-z0-9._-]{1,80}$/u;
 const OID_RE = /^[0-9a-f]{40}$/u;
+const DEDUPE_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
+
+// --- Explicit Sequenced Gates Ledger (<root>/gates.json) ---
+// Routine updates apply automatically. Suites may declare sequenced gates for elevated (UAC),
+// loadout-altering, or work-disrupting changes; staged slots accumulate behind unmet gates
+// until explicitly released in order by an operator or authorized agent.
+
+function gatesLedgerPath(root) {
+  return join(root, 'gates.json');
+}
+
+function emptyGateLedger() {
+  return { format: 1, completed: {}, pending: {}, dedupe: {} };
+}
+
+function readGateLedger(root) {
+  const path = gatesLedgerPath(root);
+  if (!existsSync(path)) return emptyGateLedger();
+  const parsed = readJson(path, FILE_LIMIT);
+  if (!parsed || typeof parsed !== 'object' || parsed.format !== 1) {
+    throw new Error(`Invalid gates.json ledger at ${path}`);
+  }
+  return {
+    format: 1,
+    completed: parsed.completed && typeof parsed.completed === 'object' ? { ...parsed.completed } : {},
+    pending: parsed.pending && typeof parsed.pending === 'object' ? { ...parsed.pending } : {},
+    dedupe: parsed.dedupe && typeof parsed.dedupe === 'object' ? { ...parsed.dedupe } : {},
+  };
+}
+
+function writeGateLedger(root, ledger) {
+  // Bound retained dedupe keys and validate serialized size <= FILE_LIMIT before replacing ledger!
+  const keys = Object.keys(ledger.dedupe || {});
+  if (keys.length > 200) {
+    const trimmed = {};
+    for (const k of keys.slice(keys.length - 200)) trimmed[k] = ledger.dedupe[k];
+    ledger.dedupe = trimmed;
+  }
+  const serializedBytes = Buffer.byteLength(`${JSON.stringify(ledger, null, 2)}\n`, 'utf8');
+  if (serializedBytes > FILE_LIMIT) {
+    throw new Error(`Refusing to write oversized gates.json ledger (${serializedBytes} bytes > ${FILE_LIMIT} byte limit)`);
+  }
+  writeJson(gatesLedgerPath(root), ledger);
+}
+
+function gateCompletionKey(suiteId, gateId) {
+  return `${suiteId}:${String(gateId).toLowerCase()}`;
+}
+
+function unmetGatesForSuite(ledger, suiteId, declaredGates = []) {
+  if (!Array.isArray(declaredGates) || !declaredGates.length) return [];
+  return declaredGates.filter(g => !ledger.completed[gateCompletionKey(suiteId, g.id)]);
+}
+
+function clearPendingGateForSuite(root, suiteId) {
+  if (!existsSync(gatesLedgerPath(root))) return false;
+  const ledger = readGateLedger(root);
+  if (!ledger.pending[suiteId]) return false;
+  delete ledger.pending[suiteId];
+  writeGateLedger(root, ledger);
+  return true;
+}
+
+function verifyStagedSlotIntegrity(suiteDir, pendingRec) {
+  const slotDir = join(suiteDir, 'v', pendingRec.slotId);
+  if (!existsSync(slotDir)) {
+    throw new Error(`Staged slot missing for ${pendingRec.suiteId}: ${slotDir}`);
+  }
+  const suiteBytes = readRegular(join(slotDir, 'suite.json'), FILE_LIMIT);
+  const decoded = decodeSuiteManifest(suiteBytes, (rel, optional) => {
+    const full = resolveContainedPath(slotDir, rel);
+    if (!existsSync(full)) {
+      if (optional) return null;
+      throw new Error(`Missing staged manifest file: ${rel}`);
+    }
+    return readRegular(full, MANIFEST_LIMIT);
+  });
+  if (decoded.suiteId !== pendingRec.suiteId) {
+    throw new Error(`Staged slot suiteId mismatch: expected ${pendingRec.suiteId}, got ${decoded.suiteId}`);
+  }
+  if (decoded.revision !== pendingRec.revision) {
+    throw new Error(`Staged slot revision mismatch for ${pendingRec.suiteId}: expected ${pendingRec.revision}, got ${decoded.revision}`);
+  }
+  for (const [rel, expectedSha] of Object.entries(decoded.slotFiles)) {
+    const actual = digest(readFileSync(resolveContainedPath(slotDir, rel)));
+    if (actual !== expectedSha) {
+      throw new Error(`Staged slot tampered (${rel}): expected ${expectedSha}, got ${actual}`);
+    }
+  }
+  // Verify declared entrypoints exist and referenced shared environments still match their sealed envHash!
+  for (const app of decoded.apps) {
+    const ep = resolveContainedPath(slotDir, app.entrypoint);
+    if (!existsSync(ep)) throw new Error(`Missing entrypoint "${app.entrypoint}" in staged slot ${pendingRec.slotId}`);
+  }
+  const meta = existsSync(join(slotDir, 'metadata.json')) ? readJson(join(slotDir, 'metadata.json'), 32768) : {};
+  const envDirs = meta.envDirs ?? pendingRec.envDirs ?? {};
+  for (const [envName, envSpec] of Object.entries(decoded.environments)) {
+    const envDir = envDirs[envName];
+    if (!envDir || !existsSync(join(envDir, '.ready.json'))) {
+      throw new Error(`Missing prepared shared environment "${envName}" for staged slot ${pendingRec.slotId}`);
+    }
+    const ready = readJson(join(envDir, '.ready.json'), 32768);
+    if (ready.envHash !== envSpec.envHash) {
+      throw new Error(`Shared environment "${envName}" envHash mismatch for staged slot ${pendingRec.slotId}`);
+    }
+  }
+  return { slotDir, decoded, envDirs };
+}
+
+function buildActivatedSlotsHistory(beforePtr, newSlotId) {
+  const prev = Array.isArray(beforePtr?.activatedSlots)
+    ? beforePtr.activatedSlots.filter(s => typeof s === 'string' && s)
+    : [];
+  const seeded = new Set(prev);
+  if (beforePtr?.slotId) seeded.add(beforePtr.slotId);
+  if (beforePtr?.previousSlotId) seeded.add(beforePtr.previousSlotId);
+  if (beforePtr?.lastKnownGood) seeded.add(beforePtr.lastKnownGood);
+  seeded.add(newSlotId);
+  const arr = [...seeded];
+  return arr.length > 32 ? arr.slice(arr.length - 32) : arr;
+}
+
+// Crash-recovery helper: if a prior `gate release` crashed after flipping current.json but
+// before finalizing gates.json (or vice versa), complete the transition idempotently without
+// bumping generation a second time.
+function recoverPendingReleases(root, cfg) {
+  if (!existsSync(gatesLedgerPath(root))) return;
+  const ledger = readGateLedger(root);
+  let dirty = false;
+  for (const [suiteId, rec] of Object.entries({ ...ledger.pending })) {
+    const policy = cfg.suites?.[suiteId];
+    if (!policy) {
+      delete ledger.pending[suiteId];
+      dirty = true;
+      continue;
+    }
+    if (!rec?.releasing) continue;
+    const suiteDir = resolveSuiteDir(root, suiteId, policy);
+    const curPtr = existsSync(join(suiteDir, 'current.json')) ? readJson(join(suiteDir, 'current.json'), 16384) : null;
+    if (curPtr && curPtr.revision === rec.releasing.revision) {
+      const releasedIds = [];
+      for (const g of (rec.releasing.gates || [])) {
+        releasedIds.push(g.id);
+        ledger.completed[gateCompletionKey(suiteId, g.id)] = {
+          gateId: g.id,
+          kind: g.kind,
+          title: g.title,
+          revision: rec.releasing.revision,
+          releasedAt: rec.releasing.startedAt,
+          releasedBy: rec.releasing.releasedBy || 'recovered',
+          ...(rec.releasing.dedupeKey ? { dedupeKey: rec.releasing.dedupeKey } : {}),
+        };
+      }
+      if (rec.releasing.dedupeKey && rec.releasing.requestSig) {
+        ledger.dedupe[rec.releasing.dedupeKey] = {
+          requestSig: rec.releasing.requestSig,
+          recordedAt: rec.releasing.startedAt,
+          result: {
+            event: 'released',
+            dedupeKey: rec.releasing.dedupeKey,
+            releasedSuites: {
+              [suiteId]: {
+                event: 'released-and-activated',
+                releasedGates: releasedIds,
+                generation: curPtr.generation,
+                slotId: rec.releasing.slotId,
+                revision: rec.releasing.revision,
+                commit: curPtr.commit ?? null,
+              },
+            },
+          },
+        };
+      }
+      delete ledger.pending[suiteId];
+      dirty = true;
+    } else {
+      delete rec.releasing;
+      dirty = true;
+    }
+  }
+  if (dirty) writeGateLedger(root, ledger);
+}
 
 // Bootstrap-only environment variable parameter resolution.
 // Persistent Switchframe and suite configuration never reads environment variables.
@@ -258,7 +440,7 @@ export function selfCheck(root) {
   } finally {
     rmSync(probePath, { force: true });
   }
-  return { event: 'self-check-ok', suites: Object.keys(cfg.suites), cadenceMinutes: cfg.cadenceMinutes };
+  return { event: 'self-check-ok', suites: Object.keys(cfg.suites), cadenceMinutes: cfg.cadenceMinutes, features: [...MANAGER_FEATURES] };
 }
 
 function buildWindowsTaskScript(root, taskName, cadenceMinutes, nodeExe, taskMode) {
@@ -557,7 +739,47 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
       }, null, 2)}\n`, { flag: 'wx' });
     });
 
-    // Ensure stable outer command stubs exist for every declared public command (created once, never edited in place).
+    const prepareMs = Math.round(performance.now() - tPrepareStart);
+
+    // Check explicit sequenced gates: routine updates (zero unmet gates) activate immediately.
+    // Releases with unmet gates remain staged in the verified immutable slot until released!
+    const ledger = readGateLedger(root);
+    const unmetGates = unmetGatesForSuite(ledger, suiteId, fp.gates || []);
+    if (unmetGates.length > 0) {
+      ledger.pending[suiteId] = {
+        suiteId,
+        slotId: fp.shortSlotId,
+        revision: fp.revision,
+        commit: candidate.commit ?? null,
+        pinCommit: candidate.pinCommit ?? null,
+        policy: policy.mode,
+        source: policy.repo || policy.folder || null,
+        envDirs: prov.envDirs,
+        blobShas: prov.blobShas,
+        fileCount: Object.keys(fp.slotFiles).length + fp.manifestBlobs.size + 1,
+        depStats: prov.stats,
+        managerVersion,
+        queuedAt: new Date().toISOString(),
+        gates: unmetGates,
+      };
+      writeGateLedger(root, ledger);
+      return {
+        gated: true,
+        slotDir,
+        pointer: null,
+        pendingGates: unmetGates,
+        revision: fp.revision,
+        slotId: fp.shortSlotId,
+        commit: candidate.commit ?? null,
+        pinCommit: candidate.pinCommit ?? null,
+        prepareMs,
+        activateMs: 0,
+        fileCount: Object.keys(fp.slotFiles).length + fp.manifestBlobs.size + 1,
+        depStats: prov.stats,
+      };
+    }
+
+    // Ensure stable outer command stubs exist for every declared public command (created right before activation).
     for (const app of fp.apps) {
       if (app.kind === 'command') {
         for (const cmdName of app.commands) {
@@ -566,8 +788,8 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
       }
     }
 
-    const prepareMs = Math.round(performance.now() - tPrepareStart);
     const tActivateStart = performance.now();
+    const beforePtr = existsSync(join(suiteDir, 'current.json')) ? readJson(join(suiteDir, 'current.json'), 16384) : null;
     const pointer = {
       format: 'suite-v1',
       slotLayout: 'v',
@@ -577,6 +799,7 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
       revision: fp.revision,
       previousSlotId: before?.shortSlotId ?? (before?.revision ? before.revision.slice(0, 16) : null),
       previousRevision: before?.revision ?? null,
+      activatedSlots: buildActivatedSlotsHistory(beforePtr, fp.shortSlotId),
       commit: candidate.commit ?? null,
       pinCommit: candidate.pinCommit ?? null,
       policy: policy.mode,
@@ -587,8 +810,11 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
     writeJson(join(suiteDir, 'current.json'), pointer);
     const verified = readInstalledSuiteSlot(suiteDir);
     if (!verified || verified.revision !== fp.revision) throw new Error(`Suite verification failed for ${suiteId}`);
+    // Clear any obsolete pending gated release now that an ungated/satisfied release activated cleanly.
+    clearPendingGateForSuite(root, suiteId);
     const activateMs = Math.round(performance.now() - tActivateStart);
     return {
+      gated: false,
       slotDir,
       pointer,
       prepareMs,
@@ -634,8 +860,9 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
   writeJson(join(suiteDir, 'current.json'), pointer);
   const verified = readInstalledSuiteSlot(suiteDir);
   if (!verified || verified.revision !== fp.revision) throw new Error(`Suite verification failed for ${suiteId}`);
+  clearPendingGateForSuite(root, suiteId);
   const activateMs = Math.round(performance.now() - tActivateStart);
-  return { slotDir, pointer, prepareMs, activateMs, fileCount: 2 + (fp.objects?.size ?? 0), depStats: null };
+  return { gated: false, slotDir, pointer, prepareMs, activateMs, fileCount: 2 + (fp.objects?.size ?? 0), depStats: null };
 }
 
 export async function bootstrap(configPath, rootInput, { registerSchedule = true, allowUac = true, versionLabel = null, attended = true, remediate } = {}) {
@@ -703,12 +930,13 @@ export async function bootstrap(configPath, rootInput, { registerSchedule = true
   };
 }
 
-export async function reconcile(rootInput, context, { attended = false, skipSelfUpdate = false, localOnly = false, onlySuite = null, remediate } = {}) {
+export async function reconcile(rootInput, context, { attended = false, skipSelfUpdate = false, localOnly = false, onlySuite = null, inheritLock = false, remediate } = {}) {
   const root = normalizeLocalPath(rootInput);
   return withSingleFlightLock(join(root, '.reconcile.lock'), async () => {
     setBelowNormalPriority();
     const totalStart = performance.now();
     const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    recoverPendingReleases(root, cfg);
     const currentManager = readJson(join(root, 'current-manager.json'), 8192);
     const activeVersion = context?.managerVersion ?? currentManager.version;
     const now = new Date().toISOString();
@@ -733,6 +961,15 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
           });
           if (check.error || check.status !== 0) {
             throw new Error(`Incoming manager ${prod.version} self-check failed: ${(check.stderr || check.error?.message || '').trim()}`);
+          }
+          // Never downgrade to a pre-gate manager while gated releases are pending!
+          const curLedger = readGateLedger(root);
+          if (Object.keys(curLedger.pending).length > 0) {
+            let checkInfo = null;
+            try { checkInfo = JSON.parse((check.stdout || '').trim()); } catch {}
+            if (!Array.isArray(checkInfo?.features) || !checkInfo.features.includes('sequenced-gates')) {
+              throw new Error(`Refusing manager transition to ${prod.version}: incoming manager lacks sequenced-gates support while gates are pending`);
+            }
           }
           writeJson(join(root, 'current-manager.json'), {
             version: prod.version,
@@ -807,6 +1044,8 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
           continue;
         }
         if (candidate.unchanged) {
+          // If desired source matches the active revision (e.g. a pin reverted), clear any stale pending gate!
+          clearPendingGateForSuite(root, id);
           suiteResults[id] = {
             event: 'unchanged',
             policy: policy.mode,
@@ -822,6 +1061,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
         }
         const same = before && before.revision === candidate.footprint.revision && (before.commit ?? null) === (candidate.commit ?? null);
         if (same) {
+          clearPendingGateForSuite(root, id);
           suiteResults[id] = {
             event: 'unchanged',
             policy: policy.mode,
@@ -846,23 +1086,43 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
             prepare: timingsMs.prepare <= STAGE_BUDGETS.prepareMaxMs,
             activate: timingsMs.activate <= STAGE_BUDGETS.activateMaxMs,
           };
-          suiteResults[id] = {
-            event: 'updated',
-            policy: policy.mode,
-            format: installed.pointer.format,
-            installRoot: suiteDir,
-            generation: installed.pointer.generation,
-            previousRevision: before?.revision ?? null,
-            revision: installed.pointer.revision,
-            commit: installed.pointer.commit,
-            pinCommit: installed.pointer.pinCommit,
-            installedByManager: activeVersion,
-            fileCount: installed.fileCount,
-            depStats: installed.depStats,
-            timingsMs,
-            withinBudgets,
-            checkedAt: now,
-          };
+          if (installed.gated) {
+            suiteResults[id] = {
+              event: 'gated',
+              policy: policy.mode,
+              format: 'suite-v1',
+              installRoot: suiteDir,
+              installedRevision: before?.revision ?? null,
+              stagedSlotId: installed.slotId,
+              stagedRevision: installed.revision,
+              commit: installed.commit,
+              pinCommit: installed.pinCommit,
+              pendingGates: installed.pendingGates,
+              fileCount: installed.fileCount,
+              depStats: installed.depStats,
+              timingsMs,
+              withinBudgets,
+              checkedAt: now,
+            };
+          } else {
+            suiteResults[id] = {
+              event: 'updated',
+              policy: policy.mode,
+              format: installed.pointer.format,
+              installRoot: suiteDir,
+              generation: installed.pointer.generation,
+              previousRevision: before?.revision ?? null,
+              revision: installed.pointer.revision,
+              commit: installed.pointer.commit,
+              pinCommit: installed.pointer.pinCommit,
+              installedByManager: activeVersion,
+              fileCount: installed.fileCount,
+              depStats: installed.depStats,
+              timingsMs,
+              withinBudgets,
+              checkedAt: now,
+            };
+          }
         }
       } catch (err) {
         if (attended && err.remediation) throw err;
@@ -895,110 +1155,386 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
     };
     writeJson(join(root, 'state.json'), summary);
     return summary;
-  }, { timeoutMs: context?.unlocked ? 0 : 15_000 });
+  }, { timeoutMs: 15_000, inheritLock: Boolean(inheritLock || context?.unlocked) });
 }
 
 export async function reconcileUnlocked(rootInput, context, opts) {
-  // Used strictly by inner manager self-update handoff while outer process already holds .reconcile.lock.
-  const root = normalizeLocalPath(rootInput);
-  const lockPath = join(root, '.reconcile.lock');
-  const tempRemoved = existsSync(lockPath) ? readFileSync(lockPath) : null;
-  if (tempRemoved) rmSync(lockPath, { force: true });
-  try {
-    return await reconcile(root, context, opts);
-  } finally {
-    if (tempRemoved) writeFileSync(lockPath, tempRemoved);
+  // Used strictly by inner manager self-update handoff while direct parent holds .reconcile.lock.
+  // Requires skipSelfUpdate so arbitrary callers cannot chain or bypass single-flight locking.
+  if (!opts?.skipSelfUpdate) {
+    throw new Error('reconcileUnlocked requires --skip-self-update and an active parent lock');
   }
+  return await reconcile(rootInput, { ...context, unlocked: true }, { ...opts, inheritLock: true });
 }
 
 export function gc(rootInput) {
   const root = normalizeLocalPath(rootInput);
-  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
-  return runGarbageCollection(root, cfg);
+  return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    recoverPendingReleases(root, cfg);
+    return runGarbageCollection(root, cfg);
+  });
+}
+
+export async function gcAsync(rootInput, { timeoutMs = 2000 } = {}) {
+  const root = normalizeLocalPath(rootInput);
+  return await withSingleFlightLock(join(root, '.reconcile.lock'), () => {
+    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    recoverPendingReleases(root, cfg);
+    return runGarbageCollection(root, cfg);
+  }, { timeoutMs });
+}
+
+// Read-only view of pending and completed sequenced gates.
+export function listGates(rootInput, { suiteId = null } = {}) {
+  const root = normalizeLocalPath(rootInput);
+  const ledger = readGateLedger(root);
+  const pending = suiteId
+    ? (ledger.pending[suiteId] ? { [suiteId]: ledger.pending[suiteId] } : {})
+    : ledger.pending;
+  const completed = suiteId
+    ? Object.fromEntries(Object.entries(ledger.completed).filter(([k]) => k.startsWith(`${suiteId}:`)))
+    : ledger.completed;
+  return {
+    root,
+    pendingCount: Object.keys(pending).length,
+    pending,
+    completed,
+  };
+}
+
+// Releases one sequenced gate (or all pending gates for an explicit suite / --all) and activates
+// the accumulated staged release once zero unmet gates remain.
+export function releaseGates(rootInput, {
+  suiteId = null,
+  gateId = null,
+  all = false,
+  expectedRevision = null,
+  dedupeKey = null,
+  releasedBy = 'operator',
+} = {}) {
+  if (!suiteId && !all) {
+    throw new Error('Explicit scope required: pass --suite <suite-id> or --all');
+  }
+  if (gateId && !suiteId) {
+    throw new Error('--gate <gate-id> requires --suite <suite-id>');
+  }
+  if (expectedRevision && !suiteId) {
+    throw new Error('--revision <sha> requires --suite <suite-id>');
+  }
+  if (dedupeKey !== null && (typeof dedupeKey !== 'string' || !DEDUPE_KEY_RE.test(dedupeKey))) {
+    throw new Error(`Invalid dedupeKey: "${dedupeKey}"`);
+  }
+
+  const root = normalizeLocalPath(rootInput);
+  return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    recoverPendingReleases(root, cfg);
+    const ledger = readGateLedger(root);
+
+    const requestSig = JSON.stringify({
+      suiteId: suiteId || null,
+      gateId: gateId ? String(gateId).toLowerCase() : null,
+      all: Boolean(all),
+      expectedRevision: expectedRevision || null,
+    });
+    if (dedupeKey && ledger.dedupe[dedupeKey]) {
+      const prior = ledger.dedupe[dedupeKey];
+      if (prior.requestSig !== requestSig) {
+        throw new Error(`dedupeKey "${dedupeKey}" was already used with different release arguments`);
+      }
+      return { ...prior.result, event: 'already-released', dedupeKey };
+    }
+
+    const targetSuiteIds = suiteId ? [suiteId] : Object.keys(ledger.pending).sort();
+    if (!targetSuiteIds.length) {
+      const res = { event: 'unchanged', releasedSuites: {} };
+      if (dedupeKey) {
+        ledger.dedupe[dedupeKey] = { requestSig, recordedAt: new Date().toISOString(), result: res };
+        writeGateLedger(root, ledger);
+      }
+      return res;
+    }
+
+    const now = new Date().toISOString();
+    const results = {};
+    let anyChanged = false;
+
+    for (const sid of targetSuiteIds) {
+      const policy = cfg.suites[sid];
+      if (!policy) throw new Error(`Suite "${sid}" is no longer enrolled in config.json`);
+      const rec = ledger.pending[sid];
+      if (!rec) {
+        results[sid] = { event: 'unchanged', reason: 'no-pending-gates' };
+        continue;
+      }
+      if (expectedRevision && rec.revision !== expectedRevision) {
+        throw new Error(`Pending revision for "${sid}" is ${rec.revision}, does not match expected ${expectedRevision}`);
+      }
+      const remaining = unmetGatesForSuite(ledger, sid, rec.gates || []);
+      if (!remaining.length) {
+        delete ledger.pending[sid];
+        writeGateLedger(root, ledger);
+        results[sid] = { event: 'unchanged', reason: 'already-satisfied' };
+        continue;
+      }
+
+      let toRelease;
+      if (gateId) {
+        // Strict sequential enforcement: only the next unmet gate in declared order may be released!
+        if (remaining[0].id.toLowerCase() !== String(gateId).toLowerCase()) {
+          throw new Error(`Gate "${gateId}" is out of sequence for "${sid}"; next required gate is "${remaining[0].id}"`);
+        }
+        toRelease = [remaining[0]];
+      } else {
+        toRelease = remaining;
+      }
+
+      const stillUnmet = remaining.slice(toRelease.length);
+      if (stillUnmet.length > 0) {
+        for (const g of toRelease) {
+          ledger.completed[gateCompletionKey(sid, g.id)] = {
+            gateId: g.id,
+            kind: g.kind,
+            title: g.title,
+            revision: rec.revision,
+            releasedAt: now,
+            releasedBy,
+            ...(dedupeKey ? { dedupeKey } : {}),
+          };
+        }
+        rec.gates = stillUnmet;
+        anyChanged = true;
+        results[sid] = {
+          event: 'gate-released',
+          releasedGates: toRelease.map(g => g.id),
+          remainingGates: stillUnmet,
+          stagedRevision: rec.revision,
+        };
+        if (dedupeKey && targetSuiteIds.length === 1) {
+          ledger.dedupe[dedupeKey] = {
+            requestSig,
+            recordedAt: now,
+            result: { event: 'released', releasedSuites: { ...results }, dedupeKey },
+          };
+        }
+        writeGateLedger(root, ledger);
+        continue;
+      }
+
+      // Final gate(s) for this suite are being released: verify staged slot & envs, emit stubs,
+      // journal releasing intent (including dedupeKey for crash recovery), flip current.json, and commit.
+      const suiteDir = resolveSuiteDir(root, sid, policy);
+      const { decoded, envDirs } = verifyStagedSlotIntegrity(suiteDir, rec);
+      const before = readInstalledSuiteSlot(suiteDir);
+      const beforePtr = existsSync(join(suiteDir, 'current.json')) ? readJson(join(suiteDir, 'current.json'), 16384) : null;
+      const nextGeneration = (before?.generation ?? 0) + 1;
+
+      // Emit outer command stubs only after full verification and right before selection flip!
+      for (const app of decoded.apps) {
+        if (app.kind === 'command') {
+          for (const cmdName of app.commands) {
+            writeSuiteCommandStub(root, suiteDir, sid, cmdName, process.execPath, 'run-app');
+          }
+        }
+      }
+
+      rec.releasing = {
+        slotId: rec.slotId,
+        revision: rec.revision,
+        targetGeneration: nextGeneration,
+        gates: toRelease,
+        startedAt: now,
+        releasedBy,
+        ...(dedupeKey && targetSuiteIds.length === 1 ? { dedupeKey, requestSig } : {}),
+      };
+      writeGateLedger(root, ledger);
+
+      const pointer = {
+        format: 'suite-v1',
+        slotLayout: 'v',
+        suiteId: sid,
+        generation: nextGeneration,
+        slotId: rec.slotId,
+        revision: rec.revision,
+        previousSlotId: before?.shortSlotId ?? (before?.revision ? before.revision.slice(0, 16) : null),
+        previousRevision: before?.revision ?? null,
+        activatedSlots: buildActivatedSlotsHistory(beforePtr, rec.slotId),
+        commit: rec.commit ?? null,
+        pinCommit: rec.pinCommit ?? null,
+        policy: policy.mode,
+        installedByManager: rec.managerVersion ?? null,
+        envDirs,
+        selectedAt: now,
+      };
+      writeJson(join(suiteDir, 'current.json'), pointer);
+      const verified = readInstalledSuiteSlot(suiteDir);
+      if (!verified || verified.revision !== rec.revision) {
+        throw new Error(`Post-release verification failed for ${sid}`);
+      }
+
+      for (const g of toRelease) {
+        ledger.completed[gateCompletionKey(sid, g.id)] = {
+          gateId: g.id,
+          kind: g.kind,
+          title: g.title,
+          revision: rec.revision,
+          releasedAt: now,
+          releasedBy,
+          ...(dedupeKey ? { dedupeKey } : {}),
+        };
+      }
+      delete ledger.pending[sid];
+      anyChanged = true;
+      results[sid] = {
+        event: 'released-and-activated',
+        releasedGates: toRelease.map(g => g.id),
+        generation: nextGeneration,
+        slotId: rec.slotId,
+        revision: rec.revision,
+        commit: rec.commit ?? null,
+      };
+      if (dedupeKey && targetSuiteIds.length === 1) {
+        ledger.dedupe[dedupeKey] = {
+          requestSig,
+          recordedAt: now,
+          result: { event: 'released', releasedSuites: { ...results }, dedupeKey },
+        };
+      }
+      writeGateLedger(root, ledger);
+    }
+
+    const summary = {
+      event: anyChanged ? 'released' : 'unchanged',
+      releasedSuites: results,
+      ...(dedupeKey ? { dedupeKey } : {}),
+    };
+    if (dedupeKey) {
+      ledger.dedupe[dedupeKey] = { requestSig, recordedAt: now, result: summary };
+      writeGateLedger(root, ledger);
+    }
+    return summary;
+  });
 }
 
 // Roll back a suite to a retained verified slot. Per vision, the rolled-back release
-// returns as a NEW peer with a higher generation number (never mutating user data).
+// returns as a NEW peer with a higher generation number (never mutating user data)
+// and NEVER selects an unapproved staged/gated slot.
 export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
   const root = normalizeLocalPath(rootInput);
-  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
-  const policy = cfg.suites[suiteId];
-  if (!policy) throw new Error(`Unknown suite: ${suiteId}`);
-  const suiteDir = resolveSuiteDir(root, suiteId, policy);
-  const pointerPath = join(suiteDir, 'current.json');
-  if (!existsSync(pointerPath)) throw new Error(`Suite ${suiteId} has no current selection to roll back`);
-  const current = readJson(pointerPath, 16384);
-  const isV1 = current.format === 'suite-v1' || current.slotLayout === 'v';
-  const container = isV1 ? 'v' : 'versions';
-  const vDir = join(suiteDir, container);
-  if (!existsSync(vDir)) throw new Error(`No retained slots directory found for ${suiteId}`);
+  return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    recoverPendingReleases(root, cfg);
+    const policy = cfg.suites[suiteId];
+    if (!policy) throw new Error(`Unknown suite: ${suiteId}`);
+    const suiteDir = resolveSuiteDir(root, suiteId, policy);
+    const pointerPath = join(suiteDir, 'current.json');
+    if (!existsSync(pointerPath)) throw new Error(`Suite ${suiteId} has no current selection to roll back`);
+    const current = readJson(pointerPath, 16384);
+    const isV1 = current.format === 'suite-v1' || current.slotLayout === 'v';
+    const container = isV1 ? 'v' : 'versions';
+    const vDir = join(suiteDir, container);
+    if (!existsSync(vDir)) throw new Error(`No retained slots directory found for ${suiteId}`);
 
-  const currentSlotId = current.slotId || (isV1 ? current.revision.slice(0, 16) : current.revision);
-  const candidates = readdirSync(vDir, { withFileTypes: true })
-    .filter(e => e.isDirectory() && !e.name.startsWith('.'))
-    .map(e => ({ name: e.name, full: join(vDir, e.name), mtimeMs: statSync(join(vDir, e.name)).mtimeMs }))
-    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const ledger = readGateLedger(root);
+    const pendingSlotId = ledger.pending[suiteId]?.slotId || null;
+    const approvedSet = Array.isArray(current.activatedSlots) && current.activatedSlots.length
+      ? new Set(current.activatedSlots)
+      : null;
 
-  let chosen = null;
-  if (targetSlot) {
-    chosen = candidates.find(c => c.name === targetSlot);
-    if (!chosen) throw new Error(`Requested rollback slot "${targetSlot}" not found in ${vDir}`);
-  } else if (current.previousSlotId && candidates.some(c => c.name === current.previousSlotId)) {
-    chosen = candidates.find(c => c.name === current.previousSlotId);
-  } else {
-    chosen = candidates.find(c => c.name !== currentSlotId);
-  }
-  if (!chosen) throw new Error(`No alternate retained slot available to roll back ${suiteId}`);
+    const currentSlotId = current.slotId || (isV1 ? current.revision.slice(0, 16) : current.revision);
+    const allDirs = readdirSync(vDir, { withFileTypes: true })
+      .filter(e => e.isDirectory() && !e.name.startsWith('.'))
+      .map(e => ({ name: e.name, full: join(vDir, e.name), mtimeMs: statSync(join(vDir, e.name)).mtimeMs }))
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-  const meta = existsSync(join(chosen.full, 'metadata.json')) ? readJson(join(chosen.full, 'metadata.json'), 32768) : {};
-  const nextGeneration = (Number.isSafeInteger(current.generation) ? current.generation : 1) + 1;
-
-  // Verify target slot integrity before flipping current.json!
-  let revision;
-  if (isV1) {
-    const suiteBytes = readRegular(join(chosen.full, 'suite.json'), FILE_LIMIT);
-    const decoded = decodeSuiteManifest(suiteBytes, (rel, optional) => {
-      const full = resolveContainedPath(chosen.full, rel);
-      if (!existsSync(full)) {
-        if (optional) return null;
-        throw new Error(`Missing manifest file in rollback slot: ${rel}`);
+    // Filter strictly to approved/previously-activated slots (even on upgraded legacy pointers without activatedSlots!).
+    const slotHasUnmetGates = slotDir => {
+      if (!isV1) return false;
+      try {
+        const sb = readRegular(join(slotDir, 'suite.json'), FILE_LIMIT);
+        const dec = decodeSuiteManifest(sb, (rel, opt) => {
+          const f = resolveContainedPath(slotDir, rel);
+          return existsSync(f) ? readRegular(f, MANIFEST_LIMIT) : (opt ? null : null);
+        });
+        return unmetGatesForSuite(ledger, suiteId, dec.gates || []).length > 0;
+      } catch {
+        return true;
       }
-      return readRegular(full, MANIFEST_LIMIT);
+    };
+    const candidates = allDirs.filter(c => {
+      if (pendingSlotId && c.name === pendingSlotId) return false;
+      if (approvedSet) return approvedSet.has(c.name) && !slotHasUnmetGates(c.full);
+      return !slotHasUnmetGates(c.full);
     });
-    for (const [rel, expectedSha] of Object.entries(decoded.slotFiles)) {
-      const actual = digest(readFileSync(resolveContainedPath(chosen.full, rel)));
-      if (actual !== expectedSha) throw new Error(`Rollback slot tampered (${rel})`);
-    }
-    revision = decoded.revision;
-  } else {
-    const catBytes = readRegular(join(chosen.full, 'catalog.json'), CATALOG_LIMIT);
-    revision = decodeFootprint(catBytes, chosen.full).revision;
-  }
 
-  const nextPointer = {
-    ...current,
-    generation: nextGeneration,
-    ...(isV1 ? { slotId: chosen.name, envDirs: meta.envDirs ?? current.envDirs ?? {} } : {}),
-    revision,
-    previousSlotId: currentSlotId,
-    previousRevision: current.revision,
-    commit: meta.commit ?? null,
-    pinCommit: meta.pinCommit ?? null,
-    rolledBackFrom: current.revision,
-    selectedAt: new Date().toISOString(),
-  };
-  writeJson(pointerPath, nextPointer);
-  const verified = readInstalledSuiteSlot(suiteDir);
-  if (!verified || verified.revision !== revision) throw new Error(`Rollback verification failed for ${suiteId}`);
-  return {
-    event: 'rolled-back',
-    suiteId,
-    generation: nextGeneration,
-    previousSlotId: currentSlotId,
-    slotId: chosen.name,
-    revision,
-    commit: nextPointer.commit,
-  };
+    let chosen = null;
+    if (targetSlot) {
+      chosen = candidates.find(c => c.name === targetSlot);
+      if (!chosen) {
+        const existsUnapproved = allDirs.some(c => c.name === targetSlot);
+        throw new Error(existsUnapproved
+          ? `Refusing rollback to unapproved staged slot "${targetSlot}" for ${suiteId}`
+          : `Requested rollback slot "${targetSlot}" not found in ${vDir}`);
+      }
+    } else if (current.previousSlotId && candidates.some(c => c.name === current.previousSlotId)) {
+      chosen = candidates.find(c => c.name === current.previousSlotId);
+    } else {
+      chosen = candidates.find(c => c.name !== currentSlotId);
+    }
+    if (!chosen) throw new Error(`No alternate previously-activated slot available to roll back ${suiteId}`);
+
+    const meta = existsSync(join(chosen.full, 'metadata.json')) ? readJson(join(chosen.full, 'metadata.json'), 32768) : {};
+    const nextGeneration = (Number.isSafeInteger(current.generation) ? current.generation : 1) + 1;
+
+    // Verify target slot integrity before flipping current.json!
+    let revision;
+    if (isV1) {
+      const suiteBytes = readRegular(join(chosen.full, 'suite.json'), FILE_LIMIT);
+      const decoded = decodeSuiteManifest(suiteBytes, (rel, optional) => {
+        const full = resolveContainedPath(chosen.full, rel);
+        if (!existsSync(full)) {
+          if (optional) return null;
+          throw new Error(`Missing manifest file in rollback slot: ${rel}`);
+        }
+        return readRegular(full, MANIFEST_LIMIT);
+      });
+      for (const [rel, expectedSha] of Object.entries(decoded.slotFiles)) {
+        const actual = digest(readFileSync(resolveContainedPath(chosen.full, rel)));
+        if (actual !== expectedSha) throw new Error(`Rollback slot tampered (${rel})`);
+      }
+      revision = decoded.revision;
+    } else {
+      const catBytes = readRegular(join(chosen.full, 'catalog.json'), CATALOG_LIMIT);
+      revision = decodeFootprint(catBytes, chosen.full).revision;
+    }
+
+    const nextPointer = {
+      ...current,
+      generation: nextGeneration,
+      ...(isV1 ? { slotId: chosen.name, envDirs: meta.envDirs ?? current.envDirs ?? {} } : {}),
+      revision,
+      previousSlotId: currentSlotId,
+      previousRevision: current.revision,
+      activatedSlots: buildActivatedSlotsHistory(current, chosen.name),
+      commit: meta.commit ?? null,
+      pinCommit: meta.pinCommit ?? null,
+      rolledBackFrom: current.revision,
+      selectedAt: new Date().toISOString(),
+    };
+    writeJson(pointerPath, nextPointer);
+    const verified = readInstalledSuiteSlot(suiteDir);
+    if (!verified || verified.revision !== revision) throw new Error(`Rollback verification failed for ${suiteId}`);
+    return {
+      event: 'rolled-back',
+      suiteId,
+      generation: nextGeneration,
+      previousSlotId: currentSlotId,
+      slotId: chosen.name,
+      revision,
+      commit: nextPointer.commit,
+    };
+  });
 }
 
 // Strictly read-only health & prerequisite audit for Switchframe.
@@ -1162,6 +1698,9 @@ export function status(rootInput) {
     };
   }
 
+  let gateLedger = null;
+  try { gateLedger = readGateLedger(root); } catch { /* Report null if unreadable. */ }
+
   return {
     observedAt: new Date().toISOString(),
     root,
@@ -1178,6 +1717,7 @@ export function status(rootInput) {
       selectedAt: currentManager.selectedAt,
       lastReconcile: lastState?.manager ?? null,
     },
+    pendingGates: gateLedger ? gateLedger.pending : null,
     lastGc: lastState?.gc ?? null,
     suites,
   };
@@ -1816,7 +2356,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   ipcServer = createNetServer(socket => {
     let buf = '';
     socket.setEncoding('utf8');
-    socket.on('data', chunk => {
+    socket.on('data', async chunk => {
       buf += chunk;
       const nl = buf.indexOf('\n');
       if (nl === -1) return;
@@ -1859,7 +2399,11 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
           }
           response = { ok: true, service: key, stopped: true };
         } else if (req.cmd === 'gc') {
-          response = { ok: true, gc: runGarbageCollection(root, activeCfg) };
+          try {
+            response = { ok: true, gc: await gcAsync(root, { timeoutMs: 2000 }) };
+          } catch (err) {
+            response = { ok: false, busy: /Timed out waiting for single-flight lock/u.test(err.message), error: err.message };
+          }
         } else if (req.cmd === 'shutdown') {
           socket.end(`${JSON.stringify({ ok: true, shuttingDown: true })}\n`, () => cleanupAndExit(0));
           return;

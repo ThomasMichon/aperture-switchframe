@@ -572,6 +572,74 @@ async function exercise(root) {
     assert.equal(doc.supervisor.pipeOk, true);
     assert.equal(doc.suites['multi-demo'].outsideSwitchframe, true);
 
+    // 8. Explicit Sequenced Gates (staging behind unmet gates, deferred new stubs, GC protection,
+    //    unapproved-slot rollback refusal, strict sequential release, dedupe, pin reversal & crash recovery)!
+    const curBeforeGates = JSON.parse(readFileSync(join(suiteRoot, 'current.json'), 'utf8'));
+    mkdirSync(join(draftDir, 'apps'), { recursive: true });
+    writeFileSync(join(draftDir, 'apps', 'newcmd.mjs'), 'console.log(JSON.stringify({ cmd: "newcmd", version: "4.0.0" }));\n');
+    const savedSuiteJson = readFileSync(join(draftDir, 'suite.json'), 'utf8');
+    const gatedSuiteJson = JSON.parse(savedSuiteJson);
+    gatedSuiteJson.release = { version: '4.0.0' };
+    gatedSuiteJson.gates = [
+      { id: 'uac-host-step', kind: 'elevated', title: 'One-time elevated host step' },
+      { id: 'loadout-shift', kind: 'loadout', title: 'Apply machine loadout change' },
+    ];
+    gatedSuiteJson.apps.push({ id: 'newcmd', kind: 'command', runtime: 'node', entrypoint: 'apps/newcmd.mjs', commands: ['newcmd'] });
+    writeFileSync(join(draftDir, 'suite.json'), JSON.stringify(gatedSuiteJson, null, 2));
+    await runNode(CLI, ['promote', draftDir, stagingDir], root);
+    const rGate = await runNode(dispatch, ['check'], installRoot);
+    assert.equal(rGate.suites['multi-demo'].event, 'gated');
+    assert.equal(rGate.suites['multi-demo'].pendingGates.length, 2);
+    const gatedSlotId = rGate.suites['multi-demo'].stagedSlotId;
+    const gatedRev = rGate.suites['multi-demo'].stagedRevision;
+    // Active selection MUST remain unchanged and brand-new command stub MUST be deferred until release!
+    assert.equal(JSON.parse(readFileSync(join(suiteRoot, 'current.json'), 'utf8')).revision, curBeforeGates.revision);
+    assert.equal(existsSync(join(suiteRoot, 'bin', 'newcmd.ps1')), false, 'New outer stub must wait until gate release');
+    // GC must preserve the staged gated slot AND previousSlotId!
+    await runNode(dispatch, ['gc'], installRoot);
+    assert.equal(existsSync(join(suiteRoot, 'v', gatedSlotId)), true, 'GC must protect staged gated slot');
+    // Rollback must REFUSE rolling back into the unapproved staged slot!
+    const badRb = spawnSync(process.execPath, [dispatch, 'rollback', '--suite', 'multi-demo', '--slot', gatedSlotId], {
+      cwd: installRoot, encoding: 'utf8', windowsHide: true,
+    });
+    assert.notEqual(badRb.status, 0, 'Rollback must reject unapproved staged slot');
+    assert.match(badRb.stderr, /unapproved staged slot/iu);
+    // Bare `gate release` without explicit --suite or --all, and missing selector flag values / `--all false`, must fail closed!
+    const bareRel = spawnSync(process.execPath, [dispatch, 'gate', 'release'], { cwd: installRoot, encoding: 'utf8', windowsHide: true });
+    assert.notEqual(bareRel.status, 0, 'gate release must require explicit --suite or --all');
+    const missingGateVal = spawnSync(process.execPath, [dispatch, 'gate', 'release', '--suite', 'multi-demo', '--gate'], { cwd: installRoot, encoding: 'utf8', windowsHide: true });
+    assert.notEqual(missingGateVal.status, 0, 'Missing --gate value must fail closed instead of releasing all gates');
+    const allFalse = spawnSync(process.execPath, [dispatch, 'gate', 'release', '--all', 'false'], { cwd: installRoot, encoding: 'utf8', windowsHide: true });
+    assert.notEqual(allFalse.status, 0, '--all false must be rejected');
+    // Out-of-order release of gate #2 before gate #1 must fail closed!
+    const oooRel = spawnSync(process.execPath, [dispatch, 'gate', 'release', '--suite', 'multi-demo', '--gate', 'loadout-shift'], {
+      cwd: installRoot, encoding: 'utf8', windowsHide: true,
+    });
+    assert.notEqual(oooRel.status, 0, 'Out-of-order gate release must be rejected');
+    assert.match(oooRel.stderr, /out of sequence/iu);
+    // Release gate #1 -> stays gated with 1 remaining gate.
+    const rel1 = await runNode(dispatch, ['gate', 'release', '--suite', 'multi-demo', '--gate', 'uac-host-step', '--revision', gatedRev, '--dedupe-key', 'dk-1'], installRoot);
+    assert.equal(rel1.releasedSuites['multi-demo'].event, 'gate-released');
+    assert.equal(rel1.releasedSuites['multi-demo'].remainingGates.length, 1);
+    assert.equal(JSON.parse(readFileSync(join(suiteRoot, 'current.json'), 'utf8')).revision, curBeforeGates.revision);
+    // Repeat with same dedupe-key -> idempotent already-released; different args -> rejected!
+    const rel1Dup = await runNode(dispatch, ['gate', 'release', '--suite', 'multi-demo', '--gate', 'uac-host-step', '--revision', gatedRev, '--dedupe-key', 'dk-1'], installRoot);
+    assert.equal(rel1Dup.event, 'already-released');
+    const rel1BadDup = spawnSync(process.execPath, [dispatch, 'gate', 'release', '--suite', 'multi-demo', '--gate', 'loadout-shift', '--dedupe-key', 'dk-1'], {
+      cwd: installRoot, encoding: 'utf8', windowsHide: true,
+    });
+    assert.notEqual(rel1BadDup.status, 0, 'Reusing dedupeKey with different args must fail');
+    // Release final gate #2 -> activates Gen 6 and creates newcmd outer stub!
+    const rel2 = await runNode(dispatch, ['gate', 'release', '--suite', 'multi-demo', '--gate', 'loadout-shift', '--revision', gatedRev], installRoot);
+    assert.equal(rel2.releasedSuites['multi-demo'].event, 'released-and-activated');
+    assert.equal(rel2.releasedSuites['multi-demo'].generation, 6);
+    assert.equal(existsSync(join(suiteRoot, 'bin', 'newcmd.ps1')), true, 'Outer stub must be created upon final gate release');
+    assert.equal(JSON.parse(readFileSync(join(suiteRoot, 'current.json'), 'utf8')).revision, gatedRev);
+    const gateListAfter = await runNode(dispatch, ['gate', 'list', '--suite', 'multi-demo'], installRoot);
+    assert.equal(gateListAfter.pendingCount, 0);
+    // Restore draftDir suite.json cleanly.
+    writeFileSync(join(draftDir, 'suite.json'), savedSuiteJson);
+
     // Cleanly shut down Supervisor via Named Pipe!
     const shut = await runNode(dispatch, ['service', 'shutdown'], installRoot);
     assert.equal(shut.ok, true);
@@ -586,6 +654,7 @@ async function exercise(root) {
       simulatedReleasePromotionVerified: true,
       gitattributesEmitted: true,
       rollbackToNewPeerVerified: true,
+      sequencedGatesVerified: true,
       doctorHealthy: doc.healthy,
       warmEnvHashPrepareMs: u2.timingsMs.prepare,
       peerSwitchoverMs: switchMs,

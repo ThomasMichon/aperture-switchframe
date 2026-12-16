@@ -2,9 +2,9 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  bootstrap, doctor, gc, promote, reconcile, reconcileUnlocked, resolveBootstrapParams,
-  rollbackSuite, runSupervisor, selfCheck, sendSupervisorCommand, startResidentApp,
-  startSupervisor, status, uninstall, validateConfig,
+  bootstrap, doctor, gc, listGates, promote, reconcile, reconcileUnlocked, releaseGates,
+  resolveBootstrapParams, rollbackSuite, runSupervisor, selfCheck, sendSupervisorCommand,
+  startResidentApp, startSupervisor, status, uninstall, validateConfig,
 } from './manager.mjs';
 import { FILE_LIMIT, defaultRoot, normalizeLocalPath, readJson, resolveSuiteDir } from './store.mjs';
 import { runSuiteAppCommand, runSuiteCommand, serveSuiteApp } from './suite-app.mjs';
@@ -92,6 +92,38 @@ export async function main(argv, context = {}) {
       targetSlot: typeof flags.slot === 'string' ? flags.slot : null,
     })));
     return;
+  }
+
+  if (command === 'gate') {
+    const [sub] = rest;
+    const requireStringFlag = name => {
+      if (flags[name] === undefined) return null;
+      if (typeof flags[name] !== 'string' || !flags[name].trim()) {
+        throw new Error(`Flag --${name} requires a non-empty value`);
+      }
+      return flags[name].trim();
+    };
+    if (!sub || sub === 'list' || sub === 'status') {
+      console.log(JSON.stringify(listGates(root, {
+        suiteId: requireStringFlag('suite'),
+      })));
+      return;
+    }
+    if (sub === 'release') {
+      if (flags.all !== undefined && flags.all !== true) {
+        throw new Error('Flag --all does not accept a value (pass bare --all)');
+      }
+      console.log(JSON.stringify(releaseGates(root, {
+        suiteId: requireStringFlag('suite'),
+        gateId: requireStringFlag('gate'),
+        all: flags.all === true,
+        expectedRevision: requireStringFlag('revision'),
+        dedupeKey: requireStringFlag('dedupe-key'),
+        releasedBy: requireStringFlag('by') || 'operator',
+      })));
+      return;
+    }
+    throw new Error('Usage: gate <list|release> [--suite <id> | --all] [--gate <id>] [--revision <sha>] [--dedupe-key <key>]');
   }
 
   if (command === 'status') {
@@ -196,7 +228,7 @@ export async function main(argv, context = {}) {
     return;
   }
 
-  throw new Error('Commands: bootstrap | check | reconcile | gc | supervisor | start-supervisor | service | status | self-check | promote | suite-cmd | run-app | serve-app | start-app | uninstall');
+  throw new Error('Commands: bootstrap | check | reconcile | gc | gate | rollback | doctor | supervisor | start-supervisor | service | status | self-check | promote | suite-cmd | run-app | serve-app | start-app | uninstall');
 }
 
 const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(normalizeLocalPath(process.argv[1])).href;

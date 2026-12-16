@@ -561,6 +561,16 @@ export function runGarbageCollection(root, cfg) {
     }
   }
 
+  // Read pending sequenced-gate ledger (fail closed on corrupt ledger so staged slots are never swept!).
+  const gatesPath = join(root, 'gates.json');
+  let gateLedger = null;
+  if (existsSync(gatesPath)) {
+    gateLedger = readJson(gatesPath, FILE_LIMIT);
+    if (!gateLedger || typeof gateLedger !== 'object' || gateLedger.format !== 1) {
+      throw new Error(`Refusing GC: invalid gates.json ledger at ${gatesPath}`);
+    }
+  }
+
   // 2. Per-suite slot retention & live peer attestation scan.
   for (const [id, policy] of Object.entries(cfg.suites || {})) {
     const suiteDir = resolveSuiteDir(root, id, policy);
@@ -571,12 +581,31 @@ export function runGarbageCollection(root, cfg) {
       try {
         const ptr = readJson(ptrPath, 16384);
         if (ptr.slotId) keepSlotNames.add(ptr.slotId);
+        if (ptr.previousSlotId) keepSlotNames.add(ptr.previousSlotId);
+        if (ptr.previousRevision) {
+          keepSlotNames.add(ptr.previousRevision);
+          keepSlotNames.add(ptr.previousRevision.slice(0, 16));
+        }
         if (ptr.revision) {
           keepSlotNames.add(ptr.revision);
           keepSlotNames.add(ptr.revision.slice(0, 16));
         }
         if (ptr.lastKnownGood) keepSlotNames.add(ptr.lastKnownGood);
       } catch { /* Keep scanning. */ }
+    }
+    // Pin any staged release awaiting a sequenced gate (and any in-flight release target).
+    const pendingGate = gateLedger?.pending?.[id];
+    if (pendingGate && typeof pendingGate === 'object') {
+      if (pendingGate.slotId) keepSlotNames.add(pendingGate.slotId);
+      if (pendingGate.revision) {
+        keepSlotNames.add(pendingGate.revision);
+        keepSlotNames.add(pendingGate.revision.slice(0, 16));
+      }
+      if (pendingGate.releasing?.slotId) keepSlotNames.add(pendingGate.releasing.slotId);
+      if (pendingGate.releasing?.revision) {
+        keepSlotNames.add(pendingGate.releasing.revision);
+        keepSlotNames.add(pendingGate.releasing.revision.slice(0, 16));
+      }
     }
     // Protect any slot attested by a live peer heartbeat, and prune obsolete dead retired peer files.
     const peersDir = join(suiteDir, 'runtime', 'peers');
