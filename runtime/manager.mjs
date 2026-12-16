@@ -1808,6 +1808,75 @@ export function releaseGates(rootInput, {
         verifiedAdditions.push({ addId, addPol, addDir, stagedRec, decoded, envDirs });
       }
 
+      // Prepare next applied state & pre-validate the merged snapshot size BEFORE activating additions
+      // or journaling release intent (so an oversized merged snapshot fails cleanly without mutating state!).
+      const nextBindings = {};
+      const nextAppliedPolicies = {};
+      for (const sid of pend.candidateSuites) {
+        const pol = appliedState.appliedPolicies?.[sid] || cfg.loadout.allowedSuites[sid];
+        nextAppliedPolicies[sid] = pol;
+        nextBindings[sid] = suiteBindingDigest(pol);
+      }
+      const nextRetiredSuites = { ...(appliedState.retiredSuites || {}) };
+      for (const addId of pend.add || []) {
+        const oldRetired = nextRetiredSuites[addId];
+        const newAddRoot = resolveSuiteDir(root, addId, nextAppliedPolicies[addId]);
+        if (oldRetired && oldRetired.installRoot.toLowerCase() === newAddRoot.toLowerCase()) {
+          delete nextRetiredSuites[addId];
+        } else if (oldRetired) {
+          // Preserve a distinct physical retired root under its own key so GC still protects its live peers!
+          nextRetiredSuites[`${addId}@${digest(Buffer.from(oldRetired.installRoot.toLowerCase())).slice(0, 8)}`] = oldRetired;
+          delete nextRetiredSuites[addId];
+        }
+      }
+      for (const remId of pend.remove || []) {
+        const remPol = appliedState.appliedPolicies?.[remId] || cfg.loadout.allowedSuites?.[remId] || null;
+        const remRoot = resolveSuiteDir(root, remId, remPol);
+        nextRetiredSuites[remId] = { installRoot: remRoot, retiredAt: now };
+      }
+      const nextAppliedState = {
+        ...appliedState,
+        machineId: cfg.loadout.machineId,
+        epoch: appliedState.epoch + 1,
+        appliedTrackedSuites: [...pend.candidateSuites].sort(),
+        appliedPolicies: nextAppliedPolicies,
+        retiredSuites: nextRetiredSuites,
+        bindings: nextBindings,
+        trackedNormalizedSha: pend.candidateTrackedSha,
+        trackedSourceMeta: pend.sourceMeta,
+      };
+      const prospectiveSnapshots = {};
+      for (const { addId, addDir, stagedRec, decoded, envDirs } of verifiedAdditions) {
+        prospectiveSnapshots[addId] = {
+          suiteId: addId,
+          generation: 1,
+          revision: stagedRec.revision,
+          shortSlotId: stagedRec.slotId,
+          slotDir: join(addDir, 'v', stagedRec.slotId),
+          format: 'suite-v1',
+          apps: decoded.apps,
+          configDefaults: decoded.configDefaults,
+          configOverlays: decoded.configOverlays,
+          envDirs,
+        };
+      }
+      const localResPre = readEffectiveLocalOverrides(root, nextAppliedState);
+      const prospectiveLoadout = resolveEffectiveLoadout({
+        root,
+        cfg,
+        epoch: nextAppliedState.epoch,
+        appliedTrackedSuites: nextAppliedState.appliedTrackedSuites,
+        appliedPolicies: nextAppliedState.appliedPolicies,
+        trackedDoc,
+        trackedSourceMeta: nextAppliedState.trackedSourceMeta,
+        localOverrides: localResPre.overrides,
+        suiteSnapshots: prospectiveSnapshots,
+      });
+      const prospectiveBytes = Buffer.byteLength(`${JSON.stringify(prospectiveLoadout, null, 2)}\n`, 'utf8');
+      if (prospectiveBytes > FILE_LIMIT) {
+        throw new Error(`Refusing loadout release: merged effective-loadout.json exceeds ${FILE_LIMIT} byte limit (${prospectiveBytes} bytes)`);
+      }
+
       // Activate every verified added suite (emit outer stubs + flip suite current.json).
       const activatedSuites = {};
       const currentManager = existsSync(join(root, 'current-manager.json'))
@@ -1845,33 +1914,6 @@ export function releaseGates(rootInput, {
         delete ledger.pending[addId];
         activatedSuites[addId] = { generation: nextGeneration, slotId: stagedRec.slotId, revision: stagedRec.revision };
       }
-
-      // Prepare next applied state (persisting approved policies & retired suite roots for crash/GC/Supervisor safety).
-      const nextBindings = {};
-      const nextAppliedPolicies = {};
-      for (const sid of pend.candidateSuites) {
-        const pol = appliedState.appliedPolicies?.[sid] || cfg.loadout.allowedSuites[sid];
-        nextAppliedPolicies[sid] = pol;
-        nextBindings[sid] = suiteBindingDigest(pol);
-      }
-      const nextRetiredSuites = { ...(appliedState.retiredSuites || {}) };
-      for (const addId of pend.add || []) delete nextRetiredSuites[addId];
-      for (const remId of pend.remove || []) {
-        const remPol = appliedState.appliedPolicies?.[remId] || cfg.loadout.allowedSuites?.[remId] || null;
-        const remRoot = resolveSuiteDir(root, remId, remPol);
-        nextRetiredSuites[remId] = { installRoot: remRoot, retiredAt: now };
-      }
-      const nextAppliedState = {
-        ...appliedState,
-        machineId: cfg.loadout.machineId,
-        epoch: appliedState.epoch + 1,
-        appliedTrackedSuites: [...pend.candidateSuites].sort(),
-        appliedPolicies: nextAppliedPolicies,
-        retiredSuites: nextRetiredSuites,
-        bindings: nextBindings,
-        trackedNormalizedSha: pend.candidateTrackedSha,
-        trackedSourceMeta: pend.sourceMeta,
-      };
 
       // Journal release intent BEFORE mutating applied.json / current.json so crashes recover idempotently!
       ledger.pendingLoadout.releasing = {
@@ -2758,8 +2800,11 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     if (entry && typeof entry.enabled === 'boolean' && (!snap || !loSuite || loSuite.revision === snap.revision)) {
       return entry.enabled;
     }
-    // If a brand-new slot arrived before loadout/current.json finished updating, honor its configDefaults.enabled
-    // so a default-dormant service never launches prematurely during the reconcile window!
+    // On revision mismatch (new suite slot flipped before loadout/current.json finishes publishing),
+    // NEVER override a previously committed disabled state with a new enabled:true default!
+    if (entry && entry.enabled === false) {
+      return false;
+    }
     if (snap?.configDefaults?.[appId] && typeof snap.configDefaults[appId].enabled === 'boolean') {
       return snap.configDefaults[appId].enabled;
     }
@@ -2831,6 +2876,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
 
   function retireServicePeer(state, { onRetired = null } = {}) {
     if (state.backoffTimer) { clearTimeout(state.backoffTimer); state.backoffTimer = null; }
+    if (state.adoptPollTimer) { clearInterval(state.adoptPollTimer); state.adoptPollTimer = null; }
     if (state.retirePollTimer) { clearInterval(state.retirePollTimer); state.retirePollTimer = null; }
     const pidToStop = state.pid || state.retiringPid;
     state.pid = null;
@@ -3005,13 +3051,50 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
           continue;
         }
 
-        // On Supervisor restart/handoff, adopt an already-running live peer for the exact active gen!
+        // On Supervisor restart/handoff, adopt an already-running live peer for the exact active gen
+        // and monitor its liveness so crashes still follow restartPolicy/backoff!
         if (!state.pid && state.activeGen === null) {
           const adopted = findLiveAdoptedPeerPid(suiteDir, app.id, gen);
           if (adopted) {
+            const myLaunchId = ++nextLaunchSeq;
+            state.launchId = myLaunchId;
             state.pid = adopted;
             state.activeGen = gen;
             state.activeRevision = snap.revision;
+            if (state.adoptPollTimer) clearInterval(state.adoptPollTimer);
+            const adoptPoll = setInterval(() => {
+              if (shuttingDown || state.launchId !== myLaunchId || state.pid !== adopted) {
+                clearInterval(adoptPoll);
+                if (state.adoptPollTimer === adoptPoll) state.adoptPollTimer = null;
+                return;
+              }
+              if (!isProcessAlive(adopted)) {
+                clearInterval(adoptPoll);
+                if (state.adoptPollTimer === adoptPoll) state.adoptPollTimer = null;
+                state.pid = null;
+                if (!state.desiredEnabled || state.paused || state.activeGen !== gen || state.activeRevision !== snap.revision) {
+                  saveSupervisorState();
+                  return;
+                }
+                state.crashes++;
+                const thr = app.service?.crashLoopThreshold ?? 5;
+                if (state.crashes > thr) { saveSupervisorState(); return; }
+                const minSec = app.service?.minBackoffSec ?? 2;
+                const maxSec = app.service?.maxBackoffSec ?? 300;
+                const delayMs = Math.min(maxSec, minSec * (2 ** (state.crashes - 1))) * 1000;
+                if (state.backoffTimer) clearTimeout(state.backoffTimer);
+                state.backoffTimer = setTimeout(() => {
+                  state.backoffTimer = null;
+                  if (shuttingDown || state.launchId !== myLaunchId || state.paused || !state.desiredEnabled) return;
+                  const pol = currentActivePolicies()[suiteId];
+                  if (pol && isServiceDesiredEnabled(suiteId, app.id)) reconcileSuiteRuntime(suiteId, pol);
+                }, delayMs);
+                state.backoffTimer.unref();
+                saveSupervisorState();
+              }
+            }, 2000);
+            adoptPoll.unref();
+            state.adoptPollTimer = adoptPoll;
             saveSupervisorState();
             continue;
           }
@@ -3041,7 +3124,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       } else if (app.kind === 'job') {
         const jKey = `${suiteId}/${app.id}`;
         activeAppKeys.add(jKey);
-        const enabled = isServiceDesiredEnabled(suiteId, app.id, lo);
+        const enabled = isServiceDesiredEnabled(suiteId, app.id, lo, snap);
         if (!enabled) {
           if (jobTimers.has(jKey)) { clearInterval(jobTimers.get(jKey)); jobTimers.delete(jKey); }
           continue;
@@ -3140,29 +3223,17 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         managedServices.delete(sKey);
       }
     }
-    // Also discover & retire any surviving detached peers of withdrawn suites across Supervisor restarts!
+    // Also discover & signal any surviving detached peers of withdrawn suites across Supervisor restarts!
+    // Read-only on applied.json: locked GC removes retiredSuites entries only after reclaiming their roots.
     try {
       const appState = readAppliedLoadoutState(root);
-      let retiredDirty = false;
-      for (const [remId, info] of Object.entries({ ...(appState.retiredSuites || {}) })) {
-        if (activeIds.has(remId)) {
-          delete appState.retiredSuites[remId];
-          retiredDirty = true;
-          continue;
-        }
-        if (info?.installRoot && existsSync(info.installRoot)) {
-          const stillAlive = retirePeersInSuiteDir(info.installRoot);
-          if (stillAlive === 0) {
-            delete appState.retiredSuites[remId];
-            retiredDirty = true;
-          }
-        } else {
-          delete appState.retiredSuites[remId];
-          retiredDirty = true;
+      const activeRoots = new Set(Object.entries(policies).map(([sid, p]) => resolveSuiteDir(root, sid, p).toLowerCase()));
+      for (const info of Object.values(appState.retiredSuites || {})) {
+        if (info?.installRoot && !activeRoots.has(info.installRoot.toLowerCase()) && existsSync(info.installRoot)) {
+          retirePeersInSuiteDir(info.installRoot);
         }
       }
-      if (retiredDirty) writeAppliedLoadoutState(root, appState);
-    } catch { /* Best-effort retired peer cleanup. */ }
+    } catch { /* Best-effort retired peer signaling. */ }
     for (const [jKey, t] of [...jobTimers.entries()]) {
       const sid = jKey.split('/')[0];
       if (!activeIds.has(sid)) {
@@ -3334,6 +3405,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     for (const t of jobTimers.values()) clearInterval(t);
     for (const s of managedServices.values()) {
       if (s.backoffTimer) clearTimeout(s.backoffTimer);
+      if (s.adoptPollTimer) clearInterval(s.adoptPollTimer);
       if (s.retirePollTimer) clearInterval(s.retirePollTimer);
     }
     closeWatchers();
@@ -3414,10 +3486,13 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
           nextState.desiredEnabled = true;
           nextState.paused = false;
           nextState.crashes = 0;
+          // Queue relaunch BEFORE retiring so both owned-child exit handler and poll path restart cleanly!
+          nextState.pendingRelaunch = { suiteId: req.suiteId, suiteDir: sDir, appId: req.appId };
           managedServices.set(key, nextState);
           retireServicePeer(nextState, {
             onRetired: () => {
-              if (nextState.desiredEnabled && !nextState.paused && currentActivePolicies()[req.suiteId]) {
+              if (nextState.pendingRelaunch && nextState.desiredEnabled && !nextState.paused && currentActivePolicies()[req.suiteId]) {
+                nextState.pendingRelaunch = null;
                 const latest = readInstalledSuiteSlot(sDir);
                 const latestApp = latest?.apps?.find(a => a.id === req.appId && a.kind === 'service');
                 if (latest && latestApp) spawnServicePeer(req.suiteId, sDir, latest, latestApp, nextState);
@@ -3566,8 +3641,22 @@ export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = f
   if (existsSync(join(root, 'config.json'))) {
     const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
     taskResult = unregisterWindowsTask(cfg.taskName);
-    for (const [id, policy] of Object.entries(cfg.suites)) {
-      const suiteDir = resolveSuiteDir(root, id, policy);
+    let applied = null;
+    try { applied = readAppliedLoadoutState(root); } catch {}
+    const enrolled = activeSuitePolicies(cfg, applied);
+    const seenRoots = new Set();
+    const suitesToStop = [];
+    for (const [id, policy] of Object.entries(enrolled)) {
+      const sDir = resolveSuiteDir(root, id, policy);
+      const rk = process.platform === 'win32' ? sDir.toLowerCase() : sDir;
+      if (!seenRoots.has(rk)) { seenRoots.add(rk); suitesToStop.push({ id, suiteDir: sDir }); }
+    }
+    for (const [id, info] of Object.entries(applied?.retiredSuites || {})) {
+      if (!info?.installRoot) continue;
+      const rk = process.platform === 'win32' ? info.installRoot.toLowerCase() : info.installRoot;
+      if (!seenRoots.has(rk)) { seenRoots.add(rk); suitesToStop.push({ id, suiteDir: info.installRoot }); }
+    }
+    for (const { id, suiteDir } of suitesToStop) {
       if (removeSuiteFiles) suiteDirsToClean.push(suiteDir);
       try {
         const appRes = unregisterWindowsTask(`${cfg.taskName}-App-${id}`);

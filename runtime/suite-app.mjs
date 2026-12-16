@@ -10,10 +10,11 @@ import { dirname, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { pruneGitStore } from './git.mjs';
 import {
-  FILE_LIMIT, activeSuitePolicies, assertSafeRelPath, buildMinimalEnv, currentPlatform, digest,
-  ensureDir, followSlot, isProcessAlive, loadoutDir, loadoutPointerPath, publishNewFolder,
-  readEffectiveLoadout, readInstalledSuiteSlot, readJson, readRegular, resolveCachePaths,
-  resolveContainedPath, resolveSuiteDir, setBelowNormalPriority, writeJson,
+  FILE_LIMIT, MANIFEST_LIMIT, activeSuitePolicies, assertSafeRelPath, buildMinimalEnv,
+  currentPlatform, decodeSuiteManifest, digest, ensureDir, followSlot, isProcessAlive,
+  loadoutDir, loadoutPointerPath, publishNewFolder, readEffectiveLoadout,
+  readInstalledSuiteSlot, readJson, readRegular, resolveCachePaths, resolveContainedPath,
+  resolveSuiteDir, setBelowNormalPriority, writeJson,
 } from './store.mjs';
 
 const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
@@ -580,29 +581,39 @@ export function runGarbageCollection(root, cfg) {
   const appliedLoadout = existsSync(appliedLoadoutFile) ? readJson(appliedLoadoutFile, FILE_LIMIT) : null;
   const activePolicies = activeSuitePolicies(cfg, effectiveLoadout?.snapshot || appliedLoadout);
 
-  // Include active suites, staged loadout additions, any withdrawn allowedSuites still on disk,
-  // AND any durably recorded retiredSuites (survives binding removal!) so draining peers keep
-  // their slots & shared environments protected until they exit!
-  const gcSuiteEntries = new Map(Object.entries(activePolicies).map(([k, v]) => [k, { policy: v, active: true }]));
+  // Include active suites, staged loadout additions, withdrawn allowedSuites, AND durably recorded
+  // retiredSuites — deduplicated by physical installRoot (not suite ID!) so re-enrolling a suite at
+  // a different root never hides a retired root's live draining peers from GC!
+  const rootKey = p => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+  const gcSuiteEntries = [];
+  const seenGcRoots = new Set();
+  const addGcEntry = (id, policy, meta) => {
+    const suiteDir = resolveSuiteDir(root, id, policy);
+    const rk = rootKey(suiteDir);
+    if (seenGcRoots.has(rk)) return;
+    seenGcRoots.add(rk);
+    gcSuiteEntries.push({ id, policy, suiteDir, ...meta });
+  };
+  for (const [sid, pol] of Object.entries(activePolicies)) {
+    addGcEntry(sid, pol, { active: true, pendingAdd: false, retiredKey: null });
+  }
   for (const [sid, pol] of Object.entries(cfg.loadout?.allowedSuites || {})) {
-    if (!gcSuiteEntries.has(sid)) {
-      const isPendingAdd = Boolean(gateLedger?.pendingLoadout?.stagedAdditions?.[sid]);
-      const suiteDir = resolveSuiteDir(root, sid, pol);
-      if (isPendingAdd || existsSync(suiteDir)) {
-        gcSuiteEntries.set(sid, { policy: pol, active: false, pendingAdd: isPendingAdd });
-      }
+    const isPendingAdd = Boolean(gateLedger?.pendingLoadout?.stagedAdditions?.[sid]);
+    const suiteDir = resolveSuiteDir(root, sid, pol);
+    if (isPendingAdd || existsSync(suiteDir)) {
+      addGcEntry(sid, pol, { active: false, pendingAdd: isPendingAdd, retiredKey: null });
     }
   }
-  for (const [sid, info] of Object.entries(appliedLoadout?.retiredSuites || {})) {
-    if (!gcSuiteEntries.has(sid) && info?.installRoot && existsSync(info.installRoot)) {
-      gcSuiteEntries.set(sid, { policy: { installRoot: info.installRoot }, active: false, pendingAdd: false });
+  for (const [rKey, info] of Object.entries(appliedLoadout?.retiredSuites || {})) {
+    if (info?.installRoot) {
+      addGcEntry(rKey.split('@')[0], { installRoot: info.installRoot }, { active: false, pendingAdd: false, retiredKey: rKey });
     }
   }
 
   // 2. Per-suite slot retention & live peer attestation scan.
-  for (const [id, entryMeta] of gcSuiteEntries.entries()) {
-    const policy = entryMeta.policy;
-    const suiteDir = resolveSuiteDir(root, id, policy);
+  const retiredRootsWithLivePeers = new Set();
+  for (const entryMeta of gcSuiteEntries) {
+    const { id, suiteDir } = entryMeta;
     if (!existsSync(suiteDir)) continue;
     const keepSlotNames = new Set();
     const ptrPath = join(suiteDir, 'current.json');
@@ -654,6 +665,7 @@ export function runGarbageCollection(root, cfg) {
         try {
           const peer = readJson(fullPeer, 16384);
           if (peer && isProcessAlive(peer.pid)) {
+            if (entryMeta.retiredKey) retiredRootsWithLivePeers.add(entryMeta.retiredKey);
             if (peer.slotId) keepSlotNames.add(peer.slotId);
             if (peer.revision) {
               keepSlotNames.add(peer.revision);
@@ -785,9 +797,19 @@ export function runGarbageCollection(root, cfg) {
   // 5. Sweep orphaned Switchframe temp entries left behind by interrupted/crashed operations.
   const orphanTempRe = /^(?:\.pending-|\.tmp-|\.tmp-env-|\.gh-rel-|\.git-init-|\.git-fp-|\.selfcheck-|\.uac-reg-)|\.dl-\d+-\d+$|\.tmp\.\d+$/u;
   const tempCutoffMs = Date.now() - cachePaths.tempMaxAgeMs;
-  const tempScanDirs = new Set([root, join(root, 'versions'), join(root, 'sources'), cachePaths.blobsDir, cachePaths.envsDir]);
-  for (const [id, policy] of Object.entries(cfg.suites || {})) {
-    const suiteDir = resolveSuiteDir(root, id, policy);
+  const tempScanDirs = new Set([
+    root,
+    join(root, 'versions'),
+    join(root, 'sources'),
+    loadoutDir(root),
+    join(loadoutDir(root), 'v'),
+    join(loadoutDir(root), 'src'),
+    join(loadoutDir(root), 'pins'),
+    cachePaths.blobsDir,
+    cachePaths.envsDir,
+  ]);
+  for (const entryMeta of gcSuiteEntries) {
+    const suiteDir = entryMeta.suiteDir;
     tempScanDirs.add(suiteDir);
     tempScanDirs.add(join(suiteDir, 'v'));
     tempScanDirs.add(join(suiteDir, 'versions'));
@@ -817,9 +839,9 @@ export function runGarbageCollection(root, cfg) {
     if (cfg.product && cfg.product.mode !== 'local-folder') activeSources.add('product');
     if (cfg.product?.mode === 'git-pin') activeSources.add('pin-product');
     if (cfg.loadout?.source?.mode === 'git-main') activeSources.add('loadout');
-    for (const [id, entryMeta] of gcSuiteEntries.entries()) {
+    for (const entryMeta of gcSuiteEntries) {
       if (!entryMeta.active && !entryMeta.pendingAdd) continue;
-      const policy = entryMeta.policy;
+      const { id, policy } = entryMeta;
       if (['git-main', 'git-pin', 'local-pin'].includes(policy.mode)) activeSources.add(`suite-${id}`);
       if (policy.mode === 'git-pin') activeSources.add(`pin-${id}`);
     }
@@ -891,6 +913,34 @@ export function runGarbageCollection(root, cfg) {
     }
   }
 
+  // 7. Inside locked GC, prune retiredSuites entries only after zero live peers AND zero deferred removals remain!
+  if (appliedLoadout && appliedLoadout.retiredSuites && Object.keys(appliedLoadout.retiredSuites).length > 0) {
+    let retiredChanged = false;
+    const activeRootSet = new Set(gcSuiteEntries.filter(e => e.active).map(e => rootKey(e.suiteDir)));
+    for (const [rKey, info] of Object.entries({ ...appliedLoadout.retiredSuites })) {
+      if (retiredRootsWithLivePeers.has(rKey)) continue;
+      const rRoot = info?.installRoot;
+      if (!rRoot || !existsSync(rRoot) || activeRootSet.has(rootKey(rRoot))) {
+        delete appliedLoadout.retiredSuites[rKey];
+        retiredChanged = true;
+        continue;
+      }
+      const normRetired = rootKey(rRoot);
+      const hasDeferred = deferred.some(d => rootKey(d.path).startsWith(normRetired));
+      if (hasDeferred) continue;
+      // Only retire record once no retained v/ or versions/ slots remain at the withdrawn root.
+      const vDir = join(rRoot, 'v');
+      const remSlots = existsSync(vDir) ? readdirSync(vDir).filter(n => !n.startsWith('.')).length : 0;
+      if (remSlots === 0) {
+        delete appliedLoadout.retiredSuites[rKey];
+        retiredChanged = true;
+      }
+    }
+    if (retiredChanged) {
+      writeJson(appliedLoadoutFile, { ...appliedLoadout, updatedAt: new Date().toISOString() });
+    }
+  }
+
   return {
     event: 'gc-complete',
     ranAt: new Date().toISOString(),
@@ -925,7 +975,9 @@ export function resolveAppLaunch(suiteDir, snap, app, extraArgs = [], { root = n
   let effectiveLoadoutArg = null;
   if (loadoutSnapshotPath) {
     effectiveLoadoutArg = loadoutSnapshotPath;
-  } else if (root && existsSync(loadoutPointerPath(root))) {
+  } else if (root && (app.kind === 'service' || existsSync(loadoutPointerPath(root)))) {
+    // Always supply the stable loadout pointer path to resident services so already-running peers
+    // watching the parent directory receive the very first loadout commit without needing a restart!
     effectiveLoadoutArg = loadoutPointerPath(root);
   }
 
@@ -945,21 +997,67 @@ export function resolveAppLaunch(suiteDir, snap, app, extraArgs = [], { root = n
   return { exe, args: launchArgs, env, dataDir, runtimeDir, envDir };
 }
 
+function readSuiteSlotBySelection(suiteDir, selection) {
+  if (!selection || selection.format !== 'suite-v1' || !selection.slotId) return null;
+  const slotDir = join(suiteDir, 'v', selection.slotId);
+  if (!existsSync(join(slotDir, 'suite.json'))) return null;
+  const suiteBytes = readRegular(join(slotDir, 'suite.json'), FILE_LIMIT);
+  const decoded = decodeSuiteManifest(suiteBytes, (rel, optional) => {
+    const full = resolveContainedPath(slotDir, rel);
+    if (!existsSync(full)) {
+      if (optional) return null;
+      throw new Error(`Missing installed manifest file: ${rel}`);
+    }
+    return readRegular(full, MANIFEST_LIMIT);
+  });
+  if (decoded.revision !== selection.revision) {
+    throw new Error('Committed loadout suite slot bytes do not match selected revision');
+  }
+  const meta = existsSync(join(slotDir, 'metadata.json')) ? readJson(join(slotDir, 'metadata.json'), 32768) : {};
+  return Object.freeze({
+    suiteId: decoded.suiteId,
+    generation: Number.isSafeInteger(selection.generation) ? selection.generation : 1,
+    revision: decoded.revision,
+    shortSlotId: decoded.shortSlotId,
+    slotDir,
+    format: 'suite-v1',
+    release: decoded.release,
+    apps: decoded.apps,
+    configDefaults: decoded.configDefaults,
+    configOverlays: decoded.configOverlays,
+    runtimes: decoded.runtimes,
+    environments: decoded.environments,
+    envDirs: meta.envDirs ?? {},
+    items: decoded.items,
+    catalogs: null,
+  });
+}
+
 export function runSuiteAppCommand(suiteDir, appId, extraArgs = [], { cwd = process.cwd(), root = null } = {}) {
   let loadoutSnapshotPath = null;
+  let capturedLoadout = null;
   let pinPath = null;
   if (root && existsSync(loadoutPointerPath(root))) {
-    const lo = readEffectiveLoadout(root);
-    loadoutSnapshotPath = lo.snapshotPath;
+    capturedLoadout = readEffectiveLoadout(root);
+    loadoutSnapshotPath = capturedLoadout.snapshotPath;
     // Pin the snapshot for this CLI process's lifetime so concurrent GC never sweeps it mid-execution.
     try {
       const pinsDir = ensureDir(join(loadoutDir(root), 'pins'));
-      pinPath = join(pinsDir, `${process.pid}-${lo.pointer.snapshotHash}.json`);
-      writeJson(pinPath, { pid: process.pid, snapshotHash: lo.pointer.snapshotHash, createdAt: new Date().toISOString() });
+      pinPath = join(pinsDir, `${process.pid}-${capturedLoadout.pointer.snapshotHash}.json`);
+      writeJson(pinPath, { pid: process.pid, snapshotHash: capturedLoadout.pointer.snapshotHash, createdAt: new Date().toISOString() });
     } catch { pinPath = null; }
   }
   try {
-    const snap = readInstalledSuiteSlot(suiteDir);
+    // Resolve BOTH executable slot and settings from the same captured committed loadout snapshot when available!
+    let snap = null;
+    if (capturedLoadout?.snapshot?.suites) {
+      const normDir = process.platform === 'win32' ? resolve(suiteDir).toLowerCase() : resolve(suiteDir);
+      const matched = Object.values(capturedLoadout.snapshot.suites).find(s =>
+        s?.installRoot && (process.platform === 'win32' ? resolve(s.installRoot).toLowerCase() : resolve(s.installRoot)) === normDir,
+      );
+      if (matched) snap = readSuiteSlotBySelection(suiteDir, matched);
+    }
+    if (!snap) snap = readInstalledSuiteSlot(suiteDir);
     if (!snap) {
       return { status: 'awaiting-footprint', suiteDir, exitCode: 1 };
     }

@@ -465,9 +465,10 @@ function validateAppConfigEntry(raw, label) {
   }
   const out = {};
   for (const key of Object.keys(raw)) {
-    if (FORBIDDEN_KEYS.has(key) || !['enabled', 'settings'].includes(key)) {
-      throw new Error(`Unsupported field "${key}" in ${label} (allowed: enabled, settings)`);
+    if (FORBIDDEN_KEYS.has(key)) {
+      throw new Error(`Forbidden key "${key}" in ${label}`);
     }
+    // Unknown extension fields are ignored gracefully for forward schema compatibility.
   }
   if (raw.enabled !== undefined) {
     if (typeof raw.enabled !== 'boolean') {
@@ -974,8 +975,8 @@ export function decodeTrackedLoadout(bytes, machineId) {
     throw new Error('Invalid tracked loadout.json: expected object with format 1');
   }
   for (const key of Object.keys(parsed)) {
-    if (FORBIDDEN_KEYS.has(key) || !['format', 'defaults', 'machines'].includes(key)) {
-      throw new Error(`Unsupported top-level key "${key}" in tracked loadout.json`);
+    if (FORBIDDEN_KEYS.has(key)) {
+      throw new Error(`Forbidden top-level key "${key}" in tracked loadout.json`);
     }
   }
   const defaultApps = parsed.defaults !== undefined
@@ -984,8 +985,8 @@ export function decodeTrackedLoadout(bytes, machineId) {
           throw new Error('Tracked loadout.json "defaults" must be an object');
         }
         for (const k of Object.keys(parsed.defaults)) {
-          if (FORBIDDEN_KEYS.has(k) || k !== 'apps') {
-            throw new Error(`Unsupported key "${k}" in tracked loadout.json defaults`);
+          if (FORBIDDEN_KEYS.has(k)) {
+            throw new Error(`Forbidden key "${k}" in tracked loadout.json defaults`);
           }
         }
         return validateSuiteAppConfigMap(parsed.defaults.apps, 'loadout.defaults.apps');
@@ -1003,8 +1004,8 @@ export function decodeTrackedLoadout(bytes, machineId) {
     throw new Error(`Tracked loadout.json entry for machine "${machineId}" must be an object`);
   }
   for (const k of Object.keys(machineEntry)) {
-    if (FORBIDDEN_KEYS.has(k) || !['suites', 'apps'].includes(k)) {
-      throw new Error(`Unsupported key "${k}" in tracked loadout.json machines.${machineId}`);
+    if (FORBIDDEN_KEYS.has(k)) {
+      throw new Error(`Forbidden key "${k}" in tracked loadout.json machines.${machineId}`);
     }
   }
   if (!Array.isArray(machineEntry.suites)) {
@@ -1031,6 +1032,9 @@ export function decodeTrackedLoadout(bytes, machineId) {
     machineApps,
   };
   const canonicalBytes = Buffer.from(`${JSON.stringify(normalized, null, 2)}\n`, 'utf8');
+  if (canonicalBytes.length > FILE_LIMIT) {
+    throw new Error(`Normalized tracked loadout.json exceeds ${FILE_LIMIT} byte limit (${canonicalBytes.length} bytes)`);
+  }
   return {
     ...normalized,
     normalizedSha: digest(canonicalBytes),
@@ -1044,8 +1048,11 @@ export function decodeLocalOverrides(bytes) {
     throw new Error('Invalid local-overrides.json: expected object with format 1');
   }
   for (const key of Object.keys(parsed)) {
-    if (FORBIDDEN_KEYS.has(key) || !['format', 'apps'].includes(key)) {
-      throw new Error(`Unsupported key "${key}" in local-overrides.json (allowed: format, apps)`);
+    if (FORBIDDEN_KEYS.has(key)) {
+      throw new Error(`Forbidden key "${key}" in local-overrides.json`);
+    }
+    if (['suites', 'loadout', 'allowedSuites', 'product'].includes(key)) {
+      throw new Error(`Unsupported membership/policy key "${key}" in local-overrides.json`);
     }
   }
   const apps = validateSuiteAppConfigMap(parsed.apps, 'local-overrides.apps');
