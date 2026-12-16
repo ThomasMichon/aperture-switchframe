@@ -20,6 +20,7 @@ Aperture Switchframe is a reusable, per-user auto-installer and local Supervisor
 
 - All pull requests target **`dev`** (squash-merged). **`main`** is updated automatically by `.github/workflows/validate-and-promote.yml` after `dev` CI passes, so enrolled machines receive promoted updates automatically.
 - Sole Maintainer: `@ThomasMichon`. Changes under `.github/workflows/`, `.github/actions/`, and `.github/CODEOWNERS` are restricted to `@ThomasMichon`.
+- **Copilot Code Review & sole-maintainer merge rule (`dev`):** Wait for all required CI checks and Copilot Code Review, and fix every concrete issue Copilot flags. Because Copilot Code Review only reads static diffs and cannot observe live GitHub Actions runs or Windows-native runtime behavior (such as Task Scheduler, NTFS ACLs, or process trees), it may return `COMMENTED` (`Needs a closer look`) with **0 open issues**. Once **all required CI checks pass** and **0 concrete issues remain**, the sole maintainer (or an authorized agent using the maintainer's account) may squash-merge via the repository's configured `dev branch policy: maintainer review (sole maintainer bypass)` ruleset (`gh pr merge --squash --admin --delete-branch`). Never bypass failing CI or unresolved concrete review findings.
 - Validate locally before pushing:
   ```bash
   node tools/hygiene-lint.mjs

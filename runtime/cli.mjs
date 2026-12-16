@@ -6,7 +6,10 @@ import {
   resolveBootstrapParams, rollbackSuite, runSupervisor, selfCheck, sendSupervisorCommand,
   startResidentApp, startSupervisor, status, uninstall, validateConfig,
 } from './manager.mjs';
-import { FILE_LIMIT, defaultRoot, normalizeLocalPath, readJson, resolveSuiteDir } from './store.mjs';
+import {
+  FILE_LIMIT, activeSuitePolicies, defaultRoot, loadoutDir, loadoutPointerPath,
+  normalizeLocalPath, readEffectiveLoadout, readJson, resolveSuiteDir,
+} from './store.mjs';
 import { runSuiteAppCommand, runSuiteCommand, serveSuiteApp } from './suite-app.mjs';
 
 function parseArgs(argv) {
@@ -32,14 +35,32 @@ function parseArgs(argv) {
 }
 
 function getSuiteDirFromConfig(root, suiteId) {
-  const cfgPath = join(root, 'config.json');
-  if (existsSync(cfgPath)) {
-    try {
-      const cfg = validateConfig(readJson(cfgPath, FILE_LIMIT));
-      if (cfg.suites[suiteId]) return resolveSuiteDir(root, suiteId, cfg.suites[suiteId]);
-    } catch { /* Fall back to default resolution. */ }
+  if (typeof suiteId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(suiteId)) {
+    throw new Error(`Invalid suite ID: "${suiteId}"`);
   }
-  return resolveSuiteDir(root, suiteId, null);
+  const cfgPath = join(root, 'config.json');
+  if (!existsSync(cfgPath)) {
+    if (existsSync(join(root, 'current-manager.json'))) {
+      throw new Error(`Managed Switchframe root is missing config.json: ${cfgPath}`);
+    }
+    return resolveSuiteDir(root, suiteId, null);
+  }
+  const cfg = validateConfig(readJson(cfgPath, FILE_LIMIT));
+  let applied = null;
+  if (existsSync(loadoutPointerPath(root))) {
+    applied = readEffectiveLoadout(root).snapshot;
+  } else if (existsSync(join(loadoutDir(root), 'applied.json'))) {
+    applied = readJson(join(loadoutDir(root), 'applied.json'), FILE_LIMIT);
+  }
+  const enrolled = activeSuitePolicies(cfg, applied);
+  if (Object.prototype.hasOwnProperty.call(enrolled, suiteId)) {
+    return resolveSuiteDir(root, suiteId, enrolled[suiteId]);
+  }
+  // Fail closed for withdrawn or still-pending loadout suites so stale outer command stubs never bypass withdrawal!
+  if (cfg.loadout?.allowedSuites && Object.prototype.hasOwnProperty.call(cfg.loadout.allowedSuites, suiteId)) {
+    throw new Error(`Suite "${suiteId}" is not currently enrolled (withdrawn or awaiting loadout gate release)`);
+  }
+  throw new Error(`Suite "${suiteId}" is not enrolled in ${cfgPath}`);
 }
 
 export async function main(argv, context = {}) {
@@ -113,17 +134,21 @@ export async function main(argv, context = {}) {
       if (flags.all !== undefined && flags.all !== true) {
         throw new Error('Flag --all does not accept a value (pass bare --all)');
       }
+      if (flags.loadout !== undefined && flags.loadout !== true) {
+        throw new Error('Flag --loadout does not accept a value (pass bare --loadout)');
+      }
       console.log(JSON.stringify(releaseGates(root, {
         suiteId: requireStringFlag('suite'),
         gateId: requireStringFlag('gate'),
         all: flags.all === true,
+        loadout: flags.loadout === true,
         expectedRevision: requireStringFlag('revision'),
         dedupeKey: requireStringFlag('dedupe-key'),
         releasedBy: requireStringFlag('by') || 'operator',
       })));
       return;
     }
-    throw new Error('Usage: gate <list|release> [--suite <id> | --all] [--gate <id>] [--revision <sha>] [--dedupe-key <key>]');
+    throw new Error('Usage: gate <list|release> [--suite <id> | --all | --loadout --revision <digest>] [--gate <id>] [--revision <sha>] [--dedupe-key <key>]');
   }
 
   if (command === 'status') {
@@ -159,7 +184,7 @@ export async function main(argv, context = {}) {
     const suiteId = flags.suite || rest[0];
     const appId = flags.app || rest[1];
     if (!suiteId || !appId) throw new Error('Usage: run-app --suite <suite-id> --app <app-or-cmd> [-- args...]');
-    const res = runSuiteAppCommand(getSuiteDirFromConfig(root, suiteId), appId, passthrough);
+    const res = runSuiteAppCommand(getSuiteDirFromConfig(root, suiteId), appId, passthrough, { root });
     if (res.status === 'ready' && res.legacy) console.log(JSON.stringify(res.legacy));
     process.exitCode = res.exitCode ?? 0;
     return;

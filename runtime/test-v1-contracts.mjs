@@ -644,6 +644,185 @@ async function exercise(root) {
     // Restore draftDir suite.json cleanly.
     writeFileSync(join(draftDir, 'suite.json'), savedSuiteJson);
 
+    // 7. Dynamic config/loadout tracking, 4-layer merge, app self-election (enabled <-> dormant),
+    //    tracked suite add/withdraw gates, stale revision rejection, corrupt-candidate resilience,
+    //    and fail-closed withdrawn command stub!
+    const loadoutSrcDir = join(root, 'loadout-source');
+    const extraDraft = join(root, 'extra-draft');
+    const extraStaging = join(root, 'extra-staging');
+    mkdirSync(loadoutSrcDir, { recursive: true });
+    mkdirSync(join(extraDraft, 'apps'), { recursive: true });
+    mkdirSync(extraStaging, { recursive: true });
+    writeFileSync(join(extraDraft, 'apps', 'extra-cli.mjs'), `
+import { readFileSync } from 'node:fs';
+const args = {};
+for (let i = 2; i < process.argv.length; i += 2) {
+  if (process.argv[i].startsWith('--')) args[process.argv[i]] = process.argv[i + 1];
+}
+const lo = args['--loadout-file'] ? JSON.parse(readFileSync(args['--loadout-file'], 'utf8')) : null;
+console.log(JSON.stringify({ ok: true, loadoutHash: lo?.snapshotHash || null, settings: lo?.apps?.['extra-suite']?.['extra-cli']?.settings || null }));
+`.trimStart());
+    writeFileSync(join(extraDraft, 'suite.json'), JSON.stringify({
+      schemaVersion: 1,
+      suiteId: 'extra-suite',
+      release: { version: '1.0.0' },
+      gates: [{ id: 'extra-elevated', kind: 'elevated', title: 'Extra suite host prerequisite' }],
+      configDefaults: { 'extra-cli': { settings: { tier: 'base', keep: 'base-only' } } },
+      configOverlays: { 'multi-demo': { 'js-svc': { settings: { overlayFrom: 'extra-suite' } } } },
+      apps: [
+        { id: 'extra-cli', kind: 'command', runtime: 'node', entrypoint: 'apps/extra-cli.mjs', commands: ['extra-cli'] },
+      ],
+    }, null, 2));
+    await runNode(CLI, ['promote', extraDraft, extraStaging], root);
+
+    // Write initial tracked loadout proposing addition of extra-suite + app settings
+    const loadoutFile = join(loadoutSrcDir, 'loadout.json');
+    writeFileSync(loadoutFile, JSON.stringify({
+      format: 1,
+      defaults: {
+        apps: {
+          'extra-suite': { 'extra-cli': { settings: { tier: 'tracked-default' } } },
+        },
+      },
+      machines: {
+        'test-box-1': {
+          suites: ['extra-suite'],
+          apps: {
+            'extra-suite': { 'extra-cli': { settings: { tier: 'tracked-machine' } } },
+            'multi-demo': { 'js-svc': { enabled: false } },
+          },
+        },
+      },
+    }, null, 2));
+
+    // Attach loadout + allowedSuites + harnessOverlays in config.json (disjoint from baseline suites)
+    const cfgObj = JSON.parse(readFileSync(join(installRoot, 'config.json'), 'utf8'));
+    cfgObj.loadout = {
+      machineId: 'test-box-1',
+      source: { mode: 'local-folder', folder: loadoutSrcDir },
+      allowedSuites: {
+        'extra-suite': { mode: 'local-folder', folder: extraStaging },
+      },
+    };
+    cfgObj.harnessOverlays = { 'multi-demo': 'extra-suite' };
+    writeFileSync(join(installRoot, 'config.json'), JSON.stringify(cfgObj, null, 2));
+
+    const rLo1 = await runNode(dispatch, ['check'], installRoot);
+    assert.equal(rLo1.loadout.event, 'gated');
+    assert.deepEqual(rLo1.loadout.add, ['extra-suite']);
+    const firstLoadoutRev = rLo1.loadout.revision;
+    const extraSuiteDir = join(dirname(installRoot), 'extra-suite');
+    assert.equal(existsSync(join(extraSuiteDir, 'bin', 'extra-cli.ps1')), false, 'Added suite stub must wait for loadout gate');
+
+    // `gate release --all` MUST NOT release a loadout membership gate!
+    const allGateRes = await runNode(dispatch, ['gate', 'release', '--all'], installRoot);
+    assert.equal(allGateRes.releasedSuites['extra-suite'].event, 'suite-gates-satisfied-awaiting-loadout');
+    assert.equal(existsSync(join(extraSuiteDir, 'current.json')), false, 'Suite gate alone must not activate pending loadout addition');
+    const gatesStillPending = await runNode(dispatch, ['gate', 'list'], installRoot);
+    assert.ok(gatesStillPending.pendingLoadout && gatesStillPending.pendingLoadout.revision === firstLoadoutRev);
+
+    // Superseding loadout.json invalidates the previous loadout revision digest!
+    writeFileSync(loadoutFile, JSON.stringify({
+      format: 1,
+      defaults: { apps: { 'extra-suite': { 'extra-cli': { settings: { tier: 'tracked-default' } } } } },
+      machines: {
+        'test-box-1': {
+          suites: ['extra-suite'],
+          apps: {
+            'extra-suite': { 'extra-cli': { settings: { tier: 'tracked-machine-v2' } } },
+            'multi-demo': { 'js-svc': { enabled: false } },
+          },
+        },
+      },
+    }, null, 2));
+    const rLo2 = await runNode(dispatch, ['check'], installRoot);
+    assert.equal(rLo2.loadout.event, 'gated');
+    assert.notEqual(rLo2.loadout.revision, firstLoadoutRev);
+    const staleRel = spawnSync(process.execPath, [dispatch, 'gate', 'release', '--loadout', '--revision', firstLoadoutRev], {
+      cwd: installRoot, encoding: 'utf8', windowsHide: true,
+    });
+    assert.notEqual(staleRel.status, 0, 'Stale loadout revision approval must fail closed');
+
+    // Release the exact current loadout revision -> activates extra-suite, emits stub, commits single selection!
+    const relLo = await runNode(dispatch, ['gate', 'release', '--loadout', '--revision', rLo2.loadout.revision], installRoot);
+    assert.equal(relLo.event, 'loadout-released');
+    assert.equal(relLo.epoch, 1);
+    assert.equal(existsSync(join(extraSuiteDir, 'bin', 'extra-cli.ps1')), true);
+
+    // Verify 4-layer merge + local-overrides.json + transient missing preservation!
+    const localOvPath = join(installRoot, 'local-overrides.json');
+    writeFileSync(localOvPath, JSON.stringify({
+      format: 1,
+      apps: { 'extra-suite': { 'extra-cli': { settings: { localFlag: 'yes' } } } },
+    }, null, 2));
+    await runNode(dispatch, ['check'], installRoot);
+    const extraOut = JSON.parse(execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', join(extraSuiteDir, 'bin', 'extra-cli.ps1')], {
+      env: poisonedEnv, windowsHide: true, encoding: 'utf8', timeout: 20_000,
+    }).trim());
+    assert.equal(extraOut.settings.keep, 'base-only');
+    assert.equal(extraOut.settings.tier, 'tracked-machine-v2');
+    assert.equal(extraOut.settings.localFlag, 'yes');
+    // Removing local-overrides.json transiently preserves last-applied overrides until explicit empty reset!
+    rmSync(localOvPath, { force: true });
+    await runNode(dispatch, ['check'], installRoot);
+    const extraRetained = JSON.parse(execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', join(extraSuiteDir, 'bin', 'extra-cli.ps1')], {
+      env: poisonedEnv, windowsHide: true, encoding: 'utf8', timeout: 20_000,
+    }).trim());
+    assert.equal(extraRetained.settings.localFlag, 'yes');
+
+    const waitFor = async (predicate, timeoutMs, label) => {
+      const end = Date.now() + timeoutMs;
+      while (Date.now() < end) {
+        if (await predicate()) return;
+        await sleep(100);
+      }
+      throw new Error(`Timed out waiting for ${label}`);
+    };
+
+    // Verify Supervisor retired `multi-demo/js-svc` cleanly to dormant (enabled: false, crashes: 0, not paused)!
+    await waitFor(async () => {
+      const st = await runNode(dispatch, ['service', 'status'], installRoot);
+      return st.services['multi-demo/js-svc']?.dormant === true && st.services['multi-demo/js-svc']?.alive === false;
+    }, 10_000, 'js-svc dormant transition');
+    const stDormant = await runNode(dispatch, ['service', 'status'], installRoot);
+    assert.equal(stDormant.services['multi-demo/js-svc'].crashes, 0, 'Intentional dormant stop must not count as a crash');
+    assert.equal(stDormant.services['multi-demo/js-svc'].paused, false, 'Dormant must remain distinct from manual paused');
+
+    // Re-enable js-svc via local-overrides.json -> Supervisor starts it cleanly!
+    writeFileSync(localOvPath, JSON.stringify({
+      format: 1,
+      apps: { 'multi-demo': { 'js-svc': { enabled: true } } },
+    }, null, 2));
+    await runNode(dispatch, ['check'], installRoot);
+    await waitFor(async () => {
+      const st = await runNode(dispatch, ['service', 'status'], installRoot);
+      return st.services['multi-demo/js-svc']?.dormant === false && st.services['multi-demo/js-svc']?.alive === true;
+    }, 10_000, 'js-svc re-enabled transition');
+
+    // Corrupt tracked loadout candidate -> rejected while keeping last-known-good applied loadout intact!
+    writeFileSync(loadoutFile, '{ bad json');
+    const rBadLo = await runNode(dispatch, ['check'], installRoot);
+    assert.equal(rBadLo.loadout.event, 'rejected');
+    assert.deepEqual(rBadLo.loadout.appliedTrackedSuites, ['extra-suite']);
+
+    // Withdraw extra-suite cleanly (empty suites: []) -> gated -> released -> stale command stub fails closed!
+    writeFileSync(loadoutFile, JSON.stringify({
+      format: 1,
+      machines: { 'test-box-1': { suites: [] } },
+    }, null, 2));
+    const rWithdraw = await runNode(dispatch, ['check'], installRoot);
+    assert.equal(rWithdraw.loadout.event, 'gated');
+    assert.deepEqual(rWithdraw.loadout.remove, ['extra-suite']);
+    const relW = await runNode(dispatch, ['gate', 'release', '--loadout', '--revision', rWithdraw.loadout.revision], installRoot);
+    assert.equal(relW.event, 'loadout-released');
+    assert.deepEqual(relW.removed, ['extra-suite']);
+    await runNode(dispatch, ['gc'], installRoot);
+    const staleStubRun = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', join(extraSuiteDir, 'bin', 'extra-cli.ps1')], {
+      env: poisonedEnv, windowsHide: true, encoding: 'utf8', timeout: 20_000,
+    });
+    assert.notEqual(staleStubRun.status, 0, 'Withdrawn suite outer stub must fail closed');
+    assert.match(staleStubRun.stderr, /not currently enrolled/iu);
+
     // Cleanly shut down Supervisor via Named Pipe!
     const shut = await runNode(dispatch, ['service', 'shutdown'], installRoot);
     assert.equal(shut.ok, true);

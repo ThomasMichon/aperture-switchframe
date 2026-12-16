@@ -85,6 +85,38 @@ export function setBelowNormalPriority(pid = process.pid) {
   }
 }
 
+function tryReclaimStaleLockSerialized(lockPath) {
+  const guardPath = `${lockPath}.reclaim-guard`;
+  let guardFd;
+  try {
+    guardFd = openSync(guardPath, 'wx');
+    try { writeFileSync(guardFd, `${process.pid}\n`); } finally { closeSync(guardFd); }
+  } catch (err) {
+    if (err.code === 'EEXIST') {
+      try {
+        const gst = lstatSync(guardPath, { throwIfNoEntry: false });
+        if (gst && Date.now() - gst.mtimeMs > 10_000) rmSync(guardPath, { force: true });
+      } catch {}
+    }
+    return;
+  }
+  try {
+    try {
+      const holder = readJson(lockPath, 2048);
+      if (holder && Number.isSafeInteger(holder.pid) && !isProcessAlive(holder.pid)) {
+        rmSync(lockPath, { force: true });
+      }
+    } catch {
+      try {
+        const st = lstatSync(lockPath, { throwIfNoEntry: false });
+        if (st && Date.now() - st.mtimeMs > 10_000) rmSync(lockPath, { force: true });
+      } catch {}
+    }
+  } finally {
+    try { rmSync(guardPath, { force: true }); } catch {}
+  }
+}
+
 function tryAcquireLockOnce(lockPath, token) {
   try {
     const fd = openSync(lockPath, 'wx');
@@ -96,17 +128,7 @@ function tryAcquireLockOnce(lockPath, token) {
     return true;
   } catch (err) {
     if (err.code !== 'EEXIST') throw err;
-    try {
-      const holder = readJson(lockPath, 2048);
-      if (holder && Number.isSafeInteger(holder.pid) && !isProcessAlive(holder.pid)) {
-        rmSync(lockPath, { force: true });
-      }
-    } catch {
-      try {
-        const st = lstatSync(lockPath, { throwIfNoEntry: false });
-        if (st && Date.now() - st.mtimeMs > 10_000) rmSync(lockPath, { force: true });
-      } catch { /* Retry. */ }
-    }
+    tryReclaimStaleLockSerialized(lockPath);
     return false;
   }
 }
@@ -403,9 +425,99 @@ export function decodeFootprint(bytes, baseFolder) {
   };
 }
 
-export const MANAGER_FEATURES = Object.freeze(['suite-v1', 'sequenced-gates', 'flat-roots', 'bounded-gc']);
+export const MANAGER_FEATURES = Object.freeze(['suite-v1', 'sequenced-gates', 'flat-roots', 'bounded-gc', 'dynamic-loadout-v1']);
 const GATE_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/iu;
 const VALID_GATE_KINDS = new Set(['elevated', 'loadout', 'disruptive']);
+const SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
+const SAFE_MACHINE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
+const SAFE_SETTING_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function sanitizeJsonValue(val, depth = 0) {
+  if (depth > 8) throw new Error('Config setting value exceeds max nesting depth (8)');
+  if (val === null || typeof val === 'boolean' || typeof val === 'string') return val;
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) throw new Error('Config setting number must be finite');
+    return val;
+  }
+  if (Array.isArray(val)) {
+    if (val.length > 256) throw new Error('Config setting array exceeds max length (256)');
+    return val.map(item => sanitizeJsonValue(item, depth + 1));
+  }
+  if (typeof val === 'object') {
+    const out = Object.create(null);
+    const entries = Object.entries(val);
+    if (entries.length > 128) throw new Error('Config setting object exceeds max keys (128)');
+    for (const [k, v] of entries) {
+      if (FORBIDDEN_KEYS.has(k) || !SAFE_SETTING_KEY_RE.test(k)) {
+        throw new Error(`Invalid config setting key: "${k}"`);
+      }
+      out[k] = sanitizeJsonValue(v, depth + 1);
+    }
+    return { ...out };
+  }
+  throw new Error(`Unsupported config setting value type: ${typeof val}`);
+}
+
+function validateAppConfigEntry(raw, label) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid app config entry at ${label}: expected object`);
+  }
+  const out = {};
+  for (const key of Object.keys(raw)) {
+    if (FORBIDDEN_KEYS.has(key)) {
+      throw new Error(`Forbidden key "${key}" in ${label}`);
+    }
+    // Unknown extension fields are ignored gracefully for forward schema compatibility.
+  }
+  if (raw.enabled !== undefined) {
+    if (typeof raw.enabled !== 'boolean') {
+      throw new Error(`Field "enabled" in ${label} must be strictly boolean`);
+    }
+    out.enabled = raw.enabled;
+  }
+  if (raw.settings !== undefined) {
+    if (!raw.settings || typeof raw.settings !== 'object' || Array.isArray(raw.settings)) {
+      throw new Error(`Field "settings" in ${label} must be a JSON object`);
+    }
+    const clean = {};
+    const entries = Object.entries(raw.settings);
+    if (entries.length > 64) throw new Error(`Too many setting keys in ${label} (max 64)`);
+    for (const [k, v] of entries) {
+      if (FORBIDDEN_KEYS.has(k) || !SAFE_SETTING_KEY_RE.test(k)) {
+        throw new Error(`Invalid setting key "${k}" in ${label}`);
+      }
+      clean[k] = sanitizeJsonValue(v, 0);
+    }
+    out.settings = clean;
+  }
+  return out;
+}
+
+function validateSuiteAppConfigMap(raw, label) {
+  if (raw === undefined) return {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid ${label}: expected object keyed by suiteId`);
+  }
+  const out = {};
+  for (const [suiteId, appMap] of Object.entries(raw)) {
+    if (FORBIDDEN_KEYS.has(suiteId) || !SAFE_ID_RE.test(suiteId)) {
+      throw new Error(`Invalid suiteId "${suiteId}" in ${label}`);
+    }
+    if (!appMap || typeof appMap !== 'object' || Array.isArray(appMap)) {
+      throw new Error(`Invalid app map for suite "${suiteId}" in ${label}`);
+    }
+    const cleanApps = {};
+    for (const [appId, entry] of Object.entries(appMap)) {
+      if (FORBIDDEN_KEYS.has(appId) || !SAFE_ID_RE.test(appId)) {
+        throw new Error(`Invalid appId "${appId}" in ${label}.${suiteId}`);
+      }
+      cleanApps[appId] = validateAppConfigEntry(entry, `${label}.${suiteId}.${appId}`);
+    }
+    out[suiteId] = cleanApps;
+  }
+  return out;
+}
 
 export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentPlatform()) {
   const suite = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(suiteBytes));
@@ -600,6 +712,20 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
   }
   const revision = digest(Buffer.from(revisionParts.join('\n')));
 
+  const configDefaults = {};
+  if (suite.configDefaults !== undefined) {
+    if (!suite.configDefaults || typeof suite.configDefaults !== 'object' || Array.isArray(suite.configDefaults)) {
+      throw new Error('suite.json "configDefaults" must be an object keyed by appId');
+    }
+    for (const [appId, entry] of Object.entries(suite.configDefaults)) {
+      if (FORBIDDEN_KEYS.has(appId) || !SAFE_ID_RE.test(appId)) {
+        throw new Error(`Invalid appId "${appId}" in suite.json configDefaults`);
+      }
+      configDefaults[appId] = validateAppConfigEntry(entry, `configDefaults.${appId}`);
+    }
+  }
+  const configOverlays = validateSuiteAppConfigMap(suite.configOverlays, 'suite.json configOverlays');
+
   return {
     format: 'suite-v1',
     suiteId: suite.suiteId,
@@ -615,6 +741,8 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
     slotFiles,
     apps,
     gates,
+    configDefaults,
+    configOverlays,
     items: Object.freeze(apps.map(a => `${a.kind}:${a.id}`)),
   };
 }
@@ -656,6 +784,8 @@ export function readInstalledSuiteSlot(suiteDir) {
       format: 'suite-v1',
       release: decoded.release,
       apps: decoded.apps,
+      configDefaults: decoded.configDefaults,
+      configOverlays: decoded.configOverlays,
       runtimes: decoded.runtimes,
       environments: decoded.environments,
       envDirs: meta.envDirs ?? pointer.envDirs ?? {},
@@ -815,3 +945,293 @@ export function isProcessAlive(pid) {
 export function safeReadText(path) {
   return readFileSync(path, 'utf8');
 }
+
+// --- Dynamic Config / Loadout Single-Selection Storage & 4-Layer Resolver ---
+// Precedence (lowest to highest):
+//   1. Base suite defaults (`suite.json` configDefaults of the verified selected slot)
+//   2. Consuming harness overlay (`suite.json` configOverlays of a locally bound active harness)
+//   3. Tracked operator loadout (`loadout.json` defaults.apps, then machines[machineId].apps)
+//   4. Machine-local overrides (`<root>/local-overrides.json` apps)
+// Later layers replace a whole value at a setting key (no deep recursive merge).
+
+export function loadoutDir(root) {
+  return join(normalizeLocalPath(root), 'loadout');
+}
+
+export function loadoutPointerPath(root) {
+  return join(loadoutDir(root), 'current.json');
+}
+
+export function localOverridesPath(root) {
+  return join(normalizeLocalPath(root), 'local-overrides.json');
+}
+
+export function decodeTrackedLoadout(bytes, machineId) {
+  if (typeof machineId !== 'string' || !SAFE_MACHINE_ID_RE.test(machineId)) {
+    throw new Error(`Invalid loadout machineId: "${machineId}"`);
+  }
+  const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.format !== 1) {
+    throw new Error('Invalid tracked loadout.json: expected object with format 1');
+  }
+  for (const key of Object.keys(parsed)) {
+    if (FORBIDDEN_KEYS.has(key)) {
+      throw new Error(`Forbidden top-level key "${key}" in tracked loadout.json`);
+    }
+  }
+  const defaultApps = parsed.defaults !== undefined
+    ? (() => {
+        if (!parsed.defaults || typeof parsed.defaults !== 'object' || Array.isArray(parsed.defaults)) {
+          throw new Error('Tracked loadout.json "defaults" must be an object');
+        }
+        for (const k of Object.keys(parsed.defaults)) {
+          if (FORBIDDEN_KEYS.has(k)) {
+            throw new Error(`Forbidden key "${k}" in tracked loadout.json defaults`);
+          }
+        }
+        return validateSuiteAppConfigMap(parsed.defaults.apps, 'loadout.defaults.apps');
+      })()
+    : {};
+
+  if (!parsed.machines || typeof parsed.machines !== 'object' || Array.isArray(parsed.machines)) {
+    throw new Error('Tracked loadout.json must declare a "machines" object');
+  }
+  if (!Object.prototype.hasOwnProperty.call(parsed.machines, machineId)) {
+    throw new Error(`Tracked loadout.json is missing required entry for machine "${machineId}"`);
+  }
+  const machineEntry = parsed.machines[machineId];
+  if (!machineEntry || typeof machineEntry !== 'object' || Array.isArray(machineEntry)) {
+    throw new Error(`Tracked loadout.json entry for machine "${machineId}" must be an object`);
+  }
+  for (const k of Object.keys(machineEntry)) {
+    if (FORBIDDEN_KEYS.has(k)) {
+      throw new Error(`Forbidden key "${k}" in tracked loadout.json machines.${machineId}`);
+    }
+  }
+  if (!Array.isArray(machineEntry.suites)) {
+    throw new Error(`Tracked loadout.json machines.${machineId} must declare an explicit "suites" array`);
+  }
+  const seenSuites = new Set();
+  const suites = [];
+  for (const sid of machineEntry.suites) {
+    if (typeof sid !== 'string' || !SAFE_ID_RE.test(sid)) {
+      throw new Error(`Invalid suiteId "${sid}" in tracked loadout.json machines.${machineId}.suites`);
+    }
+    if (!seenSuites.has(sid)) {
+      seenSuites.add(sid);
+      suites.push(sid);
+    }
+  }
+  suites.sort();
+  const machineApps = validateSuiteAppConfigMap(machineEntry.apps, `loadout.machines.${machineId}.apps`);
+  const normalized = {
+    format: 1,
+    machineId,
+    suites,
+    defaults: { apps: defaultApps },
+    machineApps,
+  };
+  const canonicalBytes = Buffer.from(`${JSON.stringify(normalized, null, 2)}\n`, 'utf8');
+  if (canonicalBytes.length > FILE_LIMIT) {
+    throw new Error(`Normalized tracked loadout.json exceeds ${FILE_LIMIT} byte limit (${canonicalBytes.length} bytes)`);
+  }
+  return {
+    ...normalized,
+    normalizedSha: digest(canonicalBytes),
+    canonicalBytes,
+  };
+}
+
+export function decodeLocalOverrides(bytes) {
+  const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.format !== 1) {
+    throw new Error('Invalid local-overrides.json: expected object with format 1');
+  }
+  for (const key of Object.keys(parsed)) {
+    if (FORBIDDEN_KEYS.has(key)) {
+      throw new Error(`Forbidden key "${key}" in local-overrides.json`);
+    }
+    if (['suites', 'loadout', 'allowedSuites', 'product'].includes(key)) {
+      throw new Error(`Unsupported membership/policy key "${key}" in local-overrides.json`);
+    }
+  }
+  const apps = validateSuiteAppConfigMap(parsed.apps, 'local-overrides.apps');
+  const normalized = { format: 1, apps };
+  return {
+    ...normalized,
+    hash: digest(Buffer.from(JSON.stringify(normalized), 'utf8')),
+  };
+}
+
+export function activeSuitePolicies(cfg, effectiveLoadout = null) {
+  const policies = Object.create(null);
+  for (const [id, pol] of Object.entries(cfg?.suites || {})) {
+    if (!FORBIDDEN_KEYS.has(id)) policies[id] = pol;
+  }
+  const allowed = cfg?.loadout?.allowedSuites || {};
+  const appliedPolicies = effectiveLoadout?.appliedPolicies && typeof effectiveLoadout.appliedPolicies === 'object'
+    ? effectiveLoadout.appliedPolicies
+    : null;
+  const applied = Array.isArray(effectiveLoadout?.appliedTrackedSuites)
+    ? effectiveLoadout.appliedTrackedSuites
+    : [];
+  for (const sid of applied) {
+    if (FORBIDDEN_KEYS.has(sid) || Object.prototype.hasOwnProperty.call(policies, sid)) continue;
+    // Always prefer the durable approved policy snapshot recorded at enrollment so a local
+    // edit to allowedSuites never silently retargets an active suite without withdrawal!
+    if (appliedPolicies && Object.prototype.hasOwnProperty.call(appliedPolicies, sid)) {
+      policies[sid] = appliedPolicies[sid];
+    } else if (Object.prototype.hasOwnProperty.call(allowed, sid)) {
+      policies[sid] = allowed[sid];
+    }
+  }
+  return policies;
+}
+
+function mergeAppConfigLayers(layers, defaultEnabled) {
+  let enabled = defaultEnabled;
+  const settings = {};
+  for (const layer of layers) {
+    if (!layer) continue;
+    if (typeof layer.enabled === 'boolean') enabled = layer.enabled;
+    if (layer.settings && typeof layer.settings === 'object') {
+      for (const [k, v] of Object.entries(layer.settings)) {
+        settings[k] = v;
+      }
+    }
+  }
+  return { enabled, settings };
+}
+
+export function resolveEffectiveLoadout({
+  root,
+  cfg,
+  epoch = 0,
+  appliedTrackedSuites = [],
+  appliedPolicies = null,
+  trackedDoc = null,
+  trackedSourceMeta = null,
+  localOverrides = null,
+  suiteSnapshots = {},
+}) {
+  const machineId = cfg.loadout?.machineId || null;
+  const applied = [...new Set(appliedTrackedSuites)].sort();
+  const policies = activeSuitePolicies(cfg, { appliedTrackedSuites: applied, appliedPolicies });
+  const suites = {};
+  const apps = {};
+
+  for (const sid of Object.keys(policies).sort()) {
+    const policy = policies[sid];
+    const suiteDir = resolveSuiteDir(root, sid, policy);
+    const snap = suiteSnapshots[sid] !== undefined ? suiteSnapshots[sid] : readInstalledSuiteSlot(suiteDir);
+    if (!snap) continue;
+    suites[sid] = {
+      installRoot: suiteDir,
+      format: snap.format,
+      generation: snap.generation ?? 1,
+      revision: snap.revision,
+      slotId: snap.shortSlotId ?? snap.revision.slice(0, 16),
+      slotDir: snap.slotDir,
+    };
+    if (snap.format !== 'suite-v1') continue;
+
+    // Layer 2: bound consuming harness overlay (only if that harness is actively enrolled and installed).
+    const boundHarnessId = cfg.harnessOverlays?.[sid] || null;
+    const harnessSnap = boundHarnessId && policies[boundHarnessId]
+      ? (suiteSnapshots[boundHarnessId] !== undefined
+          ? suiteSnapshots[boundHarnessId]
+          : readInstalledSuiteSlot(resolveSuiteDir(root, boundHarnessId, policies[boundHarnessId])))
+      : null;
+    const harnessOverlayForSuite = harnessSnap?.configOverlays?.[sid] || {};
+
+    const suiteApps = {};
+    for (const app of snap.apps) {
+      const layer1 = snap.configDefaults?.[app.id] || null;
+      const layer2 = harnessOverlayForSuite[app.id] || null;
+      const layer3a = trackedDoc?.defaults?.apps?.[sid]?.[app.id] || null;
+      const layer3b = trackedDoc?.machineApps?.[sid]?.[app.id] || null;
+      const layer4 = localOverrides?.apps?.[sid]?.[app.id] || null;
+      suiteApps[app.id] = mergeAppConfigLayers([layer1, layer2, layer3a, layer3b, layer4], true);
+    }
+    apps[sid] = suiteApps;
+  }
+
+  const body = {
+    format: 1,
+    machineId,
+    epoch,
+    appliedTrackedSuites: applied,
+    ...(appliedPolicies ? { appliedPolicies } : {}),
+    trackedSource: trackedDoc
+      ? {
+          normalizedSha: trackedDoc.normalizedSha,
+          ...(trackedSourceMeta || {}),
+        }
+      : null,
+    localOverridesHash: localOverrides?.hash || null,
+    suites,
+    apps,
+  };
+  const snapshotHash = digest(Buffer.from(JSON.stringify(body), 'utf8')).slice(0, 24);
+  return { ...body, snapshotHash };
+}
+
+export function publishEffectiveLoadout(root, snapshot) {
+  const serializedSnap = Buffer.from(`${JSON.stringify(snapshot, null, 2)}\n`, 'utf8');
+  if (serializedSnap.length > FILE_LIMIT) {
+    throw new Error(`Refusing to publish oversized effective-loadout.json (${serializedSnap.length} bytes > ${FILE_LIMIT} byte limit)`);
+  }
+  const dir = ensureDir(loadoutDir(root));
+  const versionsDir = ensureDir(join(dir, 'v'));
+  const targetDir = join(versionsDir, snapshot.snapshotHash);
+  const snapshotPath = join(targetDir, 'effective-loadout.json');
+  const ptrPath = loadoutPointerPath(root);
+  const existingPtr = existsSync(ptrPath) ? (() => { try { return readJson(ptrPath, 16384); } catch { return null; } })() : null;
+  const pointer = {
+    format: 1,
+    snapshotHash: snapshot.snapshotHash,
+    previousSnapshotHash: existingPtr?.snapshotHash || null,
+    path: snapshotPath,
+    machineId: snapshot.machineId,
+    epoch: snapshot.epoch,
+    appliedTrackedSuites: snapshot.appliedTrackedSuites,
+    trackedNormalizedSha: snapshot.trackedSource?.normalizedSha || null,
+    localOverridesHash: snapshot.localOverridesHash || null,
+    publishedAt: new Date().toISOString(),
+  };
+  const serializedPtr = Buffer.from(`${JSON.stringify(pointer, null, 2)}\n`, 'utf8');
+  if (serializedPtr.length > 16384) {
+    throw new Error(`Refusing to publish oversized loadout current.json (${serializedPtr.length} bytes > 16384 byte limit)`);
+  }
+  if (!existsSync(snapshotPath)) {
+    installImmutableSlot(versionsDir, snapshot.snapshotHash, pending => {
+      writeFileSync(join(pending, 'effective-loadout.json'), serializedSnap, { flag: 'wx' });
+    });
+  }
+  if (existingPtr?.snapshotHash === snapshot.snapshotHash && existsSync(snapshotPath)) {
+    return { pointerPath: ptrPath, snapshotPath, snapshotHash: snapshot.snapshotHash, changed: false };
+  }
+  replaceFile(ptrPath, serializedPtr);
+  return { pointerPath: ptrPath, snapshotPath, snapshotHash: snapshot.snapshotHash, changed: true };
+}
+
+export function readEffectiveLoadout(root) {
+  const ptrPath = loadoutPointerPath(root);
+  if (!existsSync(ptrPath)) return null;
+  const ptr = readJson(ptrPath, 16384);
+  if (!ptr || ptr.format !== 1 || typeof ptr.snapshotHash !== 'string' || !/^[a-f0-9]{16,64}$/u.test(ptr.snapshotHash)) {
+    throw new Error(`Invalid loadout current.json at ${ptrPath}`);
+  }
+  const snapshotPath = join(loadoutDir(root), 'v', ptr.snapshotHash, 'effective-loadout.json');
+  const snap = readJson(snapshotPath, FILE_LIMIT);
+  if (!snap || typeof snap !== 'object' || snap.format !== 1 || snap.snapshotHash !== ptr.snapshotHash) {
+    throw new Error(`Loadout snapshot hash mismatch at ${snapshotPath}`);
+  }
+  const { snapshotHash: _storedHash, ...body } = snap;
+  const recomputed = digest(Buffer.from(JSON.stringify(body), 'utf8')).slice(0, 24);
+  if (recomputed !== ptr.snapshotHash) {
+    throw new Error(`Loadout snapshot content integrity mismatch at ${snapshotPath}: expected ${ptr.snapshotHash}, got ${recomputed}`);
+  }
+  return { pointer: ptr, snapshot: snap, pointerPath: ptrPath, snapshotPath };
+}
+
