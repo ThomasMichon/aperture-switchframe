@@ -206,6 +206,7 @@ console.log(JSON.stringify({
   greeting: '${jsGreeting}',
   pkg: describePkg(),
   leakedEnv: leaked,
+  programData: process.env.ProgramData || null,
   argv: process.argv.slice(2),
 }));
 `.trimStart());
@@ -385,6 +386,9 @@ async function exercise(root) {
     assert.equal(jsOut.pkg, 'npm-tgz-1.0.0');
     assert.equal(jsOut.greeting, 'hello-js-1');
     assert.deepEqual(jsOut.leakedEnv, [], `Node CLI leaked env: ${JSON.stringify(jsOut.leakedEnv)}`);
+    if (process.platform === 'win32' && process.env.ProgramData) {
+      assert.equal(jsOut.programData, process.env.ProgramData, 'Minimal env must preserve Windows ProgramData (required by OpenSSH)');
+    }
 
     // 3. Start Switchframe Supervisor (with fast 300ms backup config poll for test verification)
     const dispatch = join(installRoot, 'bin', 'dispatch.mjs');

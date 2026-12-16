@@ -23,7 +23,7 @@ const OS_ENV_ALLOWLIST = [
   'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE',
   'HOMEDRIVE', 'HOMEPATH', 'HOME', 'TEMP', 'TMP', 'USERNAME', 'USERDOMAIN',
   'COMPUTERNAME', 'OS', 'PROCESSOR_ARCHITECTURE', 'ProgramFiles', 'ProgramFiles(x86)',
-  'ProgramW6432', 'CommonProgramFiles', 'SystemDrive', 'PATHEXT', 'NUMBER_OF_PROCESSORS',
+  'ProgramW6432', 'ProgramData', 'CommonProgramFiles', 'SystemDrive', 'PATHEXT', 'NUMBER_OF_PROCESSORS',
   'LANG', 'LC_ALL', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_RUNTIME_DIR',
 ];
 
