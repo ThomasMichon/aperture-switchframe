@@ -14,7 +14,7 @@ import {
   currentPlatform, decodeSuiteManifest, digest, ensureDir, followSlot, isProcessAlive,
   loadoutDir, loadoutPointerPath, publishNewFolder, readEffectiveLoadout,
   readInstalledSuiteSlot, readJson, readRegular, resolveCachePaths, resolveContainedPath,
-  resolveSuiteDir, setBelowNormalPriority, withSingleFlightLockSync, writeJson,
+  resolveSuiteDir, setBelowNormalPriority, writeJson,
 } from './store.mjs';
 
 const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
@@ -1135,11 +1135,19 @@ export function runSuiteAppCommand(suiteDir, appId, extraArgs = [], { cwd = proc
   };
 
   try {
-    // Synchronize snapshot capture + pin registration with GC under .reconcile.lock, then release before launch!
-    if (root && existsSync(join(root, 'config.json'))) {
-      withSingleFlightLockSync(join(root, '.reconcile.lock'), captureAndPin, { timeoutMs: 15_000 });
-    } else {
+    // Non-blocking capture -> pin -> re-verify (retries up to 3x if concurrent GC swept the
+    // captured slot before pin publication) so CLI invocations never stall behind long reconciles!
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (pinPath) { try { rmSync(pinPath, { force: true }); } catch {} pinPath = null; }
+      loadoutSnapshotPath = null;
+      snap = null;
       captureAndPin();
+      const snapStillExists = !loadoutSnapshotPath || existsSync(loadoutSnapshotPath);
+      const slotStillExists = !snap || existsSync(snap.slotDir);
+      if (snapStillExists && slotStillExists) break;
+      if (attempt === 2) {
+        throw new Error(`Captured suite selection for "${suiteDir}" was reclaimed concurrently before launch`);
+      }
     }
     if (!snap) {
       return { status: 'awaiting-footprint', suiteDir, exitCode: 1 };

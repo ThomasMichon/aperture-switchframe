@@ -2799,7 +2799,8 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   const runningJobs = new Set();
 
   function readCommittedLoadoutSafe() {
-    try { return readEffectiveLoadout(root); } catch { return null; }
+    if (!existsSync(loadoutPointerPath(root))) return null;
+    try { return readEffectiveLoadout(root); } catch (err) { return { corrupt: true, error: err.message }; }
   }
 
   function currentActivePolicies(cfg = activeCfg) {
@@ -3016,6 +3017,9 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     if (!snap || snap.format !== 'suite-v1') return;
 
     const lo = committedLoadout ?? readCommittedLoadoutSafe();
+    // Fail closed if loadout/current.json exists but failed integrity verification: never launch
+    // new services from suite defaults when the committed loadout cannot be verified!
+    if (lo?.corrupt) return;
     // When loadout mode is active, defer launching uncommitted suite selections (where suite
     // current.json has flipped ahead of loadout/current.json, or a newly added baseline suite
     // has not yet been published into the committed loadout) WITHOUT retiring running services!
@@ -3167,7 +3171,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
           continue;
         }
         if (!jobTimers.has(jKey)) {
-          const runJobOnce = () => {
+          const runJobOnce = async () => {
             if (shuttingDown) return;
             if (!currentActivePolicies()[suiteId] || !isServiceDesiredEnabled(suiteId, app.id)) return;
             if (runningJobs.has(jKey) && app.job.overlap === 'skip') return;
@@ -3181,8 +3185,10 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
               let latest = null;
               let latestApp = null;
               let jobLoadoutSnapPath = null;
-              withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+              let jobSnapshotHash = null;
+              await withSingleFlightLock(join(root, '.reconcile.lock'), () => {
                 const jobLo = readCommittedLoadoutSafe();
+                if (jobLo?.corrupt) return;
                 if (!activeSuitePolicies(activeCfg, jobLo?.snapshot || readAppliedLoadoutState(root))[suiteId]) return;
                 latest = readInstalledSuiteSlot(suiteDir);
                 if (!latest) return;
@@ -3190,6 +3196,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
                   const committedS = jobLo.snapshot.suites?.[suiteId];
                   if (!committedS || committedS.revision !== latest.revision) { latest = null; return; }
                   jobLoadoutSnapPath = jobLo.snapshotPath;
+                  jobSnapshotHash = jobLo.pointer.snapshotHash;
                 }
                 latestApp = latest.apps?.find(a => a.id === app.id) || null;
                 if (!latestApp || !isServiceDesiredEnabled(suiteId, app.id, jobLo, latest)) { latestApp = null; return; }
@@ -3198,7 +3205,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
                 jobPinPath = join(pinsDir, `job-${process.pid}-${pinSeq}.json`);
                 writeJson(jobPinPath, {
                   pid: process.pid,
-                  snapshotHash: jobLo?.pointer?.snapshotHash ?? null,
+                  snapshotHash: jobSnapshotHash,
                   suiteDir,
                   slotId: latest.shortSlotId ?? null,
                   revision: latest.revision ?? null,
@@ -3210,6 +3217,19 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
                 const jChild = spawn(launch.exe, launch.args, {
                   cwd: launch.dataDir, env: launch.env, windowsHide: true, shell: false, stdio: 'ignore',
                 });
+                if (jobPinPath && Number.isSafeInteger(jChild.pid)) {
+                  // Tie pin liveness to the actual job child PID so GC protects its files even across Supervisor handoff!
+                  try {
+                    writeJson(jobPinPath, {
+                      pid: jChild.pid,
+                      snapshotHash: jobSnapshotHash,
+                      suiteDir,
+                      slotId: latest.shortSlotId ?? null,
+                      revision: latest.revision ?? null,
+                      createdAt: new Date().toISOString(),
+                    });
+                  } catch { /* Keep Supervisor-PID pin if update fails. */ }
+                }
                 const killT = setTimeout(() => { try { jChild.kill(); } catch {} }, (latestApp.job?.timeoutSec ?? 60) * 1000);
                 killT.unref();
                 jChild.once('exit', () => { clearTimeout(killT); releaseJob(); });
@@ -3541,13 +3561,23 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         } else if (req.cmd === 'restart-service') {
           const key = `${req.suiteId}/${req.appId}`;
           const st = managedServices.get(key);
+          const restartLo = readCommittedLoadoutSafe();
+          if (restartLo?.corrupt) {
+            throw new Error(`Refusing restart for ${key}: committed loadout verification failed (${restartLo.error})`);
+          }
           const pol = currentActivePolicies()[req.suiteId];
           if (!pol) throw new Error(`Unknown or withdrawn suite: ${req.suiteId}`);
-          if (!isServiceDesiredEnabled(req.suiteId, req.appId)) {
+          if (!isServiceDesiredEnabled(req.suiteId, req.appId, restartLo)) {
             throw new Error(`Service ${key} is currently dormant by effective loadout configuration`);
           }
           const sDir = resolveSuiteDir(root, req.suiteId, pol);
           const snap = readInstalledSuiteSlot(sDir);
+          if (restartLo?.snapshot) {
+            const committedS = restartLo.snapshot.suites?.[req.suiteId];
+            if (!committedS || committedS.revision !== snap?.revision) {
+              throw new Error(`Refusing restart for ${key}: suite selection is not yet committed in effective loadout`);
+            }
+          }
           const app = snap?.apps?.find(a => a.id === req.appId && a.kind === 'service');
           if (!app) throw new Error(`Unknown service ${key}`);
           const nextState = st || {
