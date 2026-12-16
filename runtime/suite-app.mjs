@@ -581,10 +581,46 @@ export function runGarbageCollection(root, cfg) {
   const appliedLoadout = existsSync(appliedLoadoutFile) ? readJson(appliedLoadoutFile, FILE_LIMIT) : null;
   const activePolicies = activeSuitePolicies(cfg, effectiveLoadout?.snapshot || appliedLoadout);
 
+  // Scan live CLI snapshot pins BEFORE collecting suite slots so long-running CLIs protect BOTH
+  // their pinned effective-loadout.json AND the suite slots & shared environments it references!
+  const rootKey = p => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+  const pinnedSnapshots = new Set();
+  const pinnedSlotsByRoot = new Map();
+  const loPinsDir = join(loadoutDir(root), 'pins');
+  if (existsSync(loPinsDir)) {
+    for (const entry of readdirSync(loPinsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const full = join(loPinsDir, entry.name);
+      try {
+        const pin = readJson(full, 4096);
+        if (pin && Number.isSafeInteger(pin.pid) && isProcessAlive(pin.pid) && typeof pin.snapshotHash === 'string') {
+          pinnedSnapshots.add(pin.snapshotHash);
+          const snapPath = join(loadoutDir(root), 'v', pin.snapshotHash, 'effective-loadout.json');
+          if (existsSync(snapPath)) {
+            const pSnap = readJson(snapPath, FILE_LIMIT);
+            for (const sInfo of Object.values(pSnap?.suites || {})) {
+              if (!sInfo?.installRoot) continue;
+              const rk = rootKey(sInfo.installRoot);
+              if (!pinnedSlotsByRoot.has(rk)) pinnedSlotsByRoot.set(rk, new Set());
+              if (sInfo.slotId) pinnedSlotsByRoot.get(rk).add(sInfo.slotId);
+              if (sInfo.revision) {
+                pinnedSlotsByRoot.get(rk).add(sInfo.revision);
+                pinnedSlotsByRoot.get(rk).add(sInfo.revision.slice(0, 16));
+              }
+            }
+          }
+        } else {
+          safeRemovePath(full, deferred);
+        }
+      } catch {
+        safeRemovePath(full, deferred);
+      }
+    }
+  }
+
   // Include active suites, staged loadout additions, withdrawn allowedSuites, AND durably recorded
   // retiredSuites — deduplicated by physical installRoot (not suite ID!) so re-enrolling a suite at
   // a different root never hides a retired root's live draining peers from GC!
-  const rootKey = p => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
   const gcSuiteEntries = [];
   const seenGcRoots = new Set();
   const addGcEntry = (id, policy, meta) => {
@@ -655,6 +691,10 @@ export function runGarbageCollection(root, cfg) {
         keepSlotNames.add(stagedAdd.revision.slice(0, 16));
       }
     }
+    const cliPinned = pinnedSlotsByRoot.get(rootKey(suiteDir));
+    if (cliPinned) {
+      for (const name of cliPinned) keepSlotNames.add(name);
+    }
     // Protect any slot attested by a live peer heartbeat, and prune obsolete dead retired peer files.
     const peersDir = join(suiteDir, 'runtime', 'peers');
     if (existsSync(peersDir)) {
@@ -707,7 +747,11 @@ export function runGarbageCollection(root, cfg) {
         .filter(e => e.isDirectory() && !e.name.startsWith('.'))
         .map(e => ({ name: e.name, full: join(vDir, e.name), mtimeMs: statSync(join(vDir, e.name)).mtimeMs }))
         .sort((a, b) => b.mtimeMs - a.mtimeMs);
-      for (const s of slots.slice(0, Math.max(1, cachePaths.keepSlots))) keepSlotNames.add(s.name);
+      // Only apply recent-slot retention to active or staged-addition roots; withdrawn/retired roots
+      // keep only live peer/CLI-pinned/pending-release slots so they reclaim cleanly once drained!
+      if (entryMeta.active || entryMeta.pendingAdd) {
+        for (const s of slots.slice(0, Math.max(1, cachePaths.keepSlots))) keepSlotNames.add(s.name);
+      }
       for (const s of slots) {
         if (keepSlotNames.has(s.name)) {
           // Record referenced shared environments and blobs from this protected slot.
@@ -866,24 +910,6 @@ export function runGarbageCollection(root, cfg) {
   }
 
   // 6. Prune obsolete immutable loadout snapshots & staged tracked loadout sources (respecting live CLI pins!).
-  const pinnedSnapshots = new Set();
-  const loPinsDir = join(loadoutDir(root), 'pins');
-  if (existsSync(loPinsDir)) {
-    for (const entry of readdirSync(loPinsDir, { withFileTypes: true })) {
-      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-      const full = join(loPinsDir, entry.name);
-      try {
-        const pin = readJson(full, 4096);
-        if (pin && Number.isSafeInteger(pin.pid) && isProcessAlive(pin.pid) && typeof pin.snapshotHash === 'string') {
-          pinnedSnapshots.add(pin.snapshotHash);
-        } else {
-          safeRemovePath(full, deferred);
-        }
-      } catch {
-        safeRemovePath(full, deferred);
-      }
-    }
-  }
   const loVDir = join(loadoutDir(root), 'v');
   if (existsSync(loVDir)) {
     const keepSnapshots = new Set([
@@ -1048,16 +1074,28 @@ export function runSuiteAppCommand(suiteDir, appId, extraArgs = [], { cwd = proc
     } catch { pinPath = null; }
   }
   try {
-    // Resolve BOTH executable slot and settings from the same captured committed loadout snapshot when available!
+    // Resolve BOTH executable slot and settings from the same captured committed loadout snapshot when present!
+    // Fail closed if the suite is absent from the captured loadout (withdrawn between checks) or its slot is missing.
     let snap = null;
     if (capturedLoadout?.snapshot?.suites) {
       const normDir = process.platform === 'win32' ? resolve(suiteDir).toLowerCase() : resolve(suiteDir);
       const matched = Object.values(capturedLoadout.snapshot.suites).find(s =>
         s?.installRoot && (process.platform === 'win32' ? resolve(s.installRoot).toLowerCase() : resolve(s.installRoot)) === normDir,
       );
-      if (matched) snap = readSuiteSlotBySelection(suiteDir, matched);
+      if (!matched) {
+        throw new Error(`Suite at "${suiteDir}" is not enrolled in committed loadout snapshot ${capturedLoadout.pointer.snapshotHash}`);
+      }
+      if (matched.format === 'suite-v1') {
+        snap = readSuiteSlotBySelection(suiteDir, matched);
+        if (!snap) {
+          throw new Error(`Committed loadout slot "${matched.slotId}" is missing for suite at "${suiteDir}"`);
+        }
+      } else {
+        snap = readInstalledSuiteSlot(suiteDir);
+      }
+    } else {
+      snap = readInstalledSuiteSlot(suiteDir);
     }
-    if (!snap) snap = readInstalledSuiteSlot(suiteDir);
     if (!snap) {
       return { status: 'awaiting-footprint', suiteDir, exitCode: 1 };
     }

@@ -1355,6 +1355,22 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
 
             if (add.length === 0 && remove.length === 0) {
               const changed = appliedState.trackedNormalizedSha !== decoded.normalizedSha;
+              // Pre-validate prospective merged snapshot size BEFORE advancing durable applied.json!
+              const localResCheck = readEffectiveLocalOverrides(root, appliedState);
+              const prospectiveSnap = resolveEffectiveLoadout({
+                root,
+                cfg,
+                epoch: appliedState.epoch,
+                appliedTrackedSuites: appliedState.appliedTrackedSuites,
+                appliedPolicies: appliedState.appliedPolicies,
+                trackedDoc: decoded,
+                trackedSourceMeta: sourceMeta,
+                localOverrides: localResCheck.overrides,
+              });
+              const prospectiveSize = Buffer.byteLength(`${JSON.stringify(prospectiveSnap, null, 2)}\n`, 'utf8');
+              if (prospectiveSize > FILE_LIMIT) {
+                throw new Error(`Merged effective-loadout.json would exceed ${FILE_LIMIT} byte limit (${prospectiveSize} bytes)`);
+              }
               appliedState.machineId = cfg.loadout.machineId;
               appliedState.trackedNormalizedSha = decoded.normalizedSha;
               appliedState.trackedSourceMeta = sourceMeta;
@@ -2800,11 +2816,15 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     if (entry && typeof entry.enabled === 'boolean' && (!snap || !loSuite || loSuite.revision === snap.revision)) {
       return entry.enabled;
     }
-    // On revision mismatch (new suite slot flipped before loadout/current.json finishes publishing),
-    // NEVER override a previously committed disabled state with a new enabled:true default!
-    if (entry && entry.enabled === false) {
-      return false;
+    // In loadout-managed mode, if a suite slot flipped ahead of loadout/current.json, defer launching
+    // newly introduced or previously disabled services until the matching committed loadout publishes!
+    if (lo?.snapshot && snap && loSuite && loSuite.revision !== snap.revision) {
+      if (!entry || entry.enabled === false) return false;
+      // Known existing service that was already enabled: still honor a newly declared default-dormant flag.
+      if (snap.configDefaults?.[appId]?.enabled === false) return false;
+      return true;
     }
+    if (entry && entry.enabled === false) return false;
     if (snap?.configDefaults?.[appId] && typeof snap.configDefaults[appId].enabled === 'boolean') {
       return snap.configDefaults[appId].enabled;
     }
@@ -2899,7 +2919,15 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         if (state.retirePollTimer === poll) state.retirePollTimer = null;
         if (state.retiringPid === pidToStop) state.retiringPid = null;
         saveSupervisorState();
-        if (onRetired) onRetired();
+        if (onRetired) {
+          onRetired();
+        } else if (state.pendingRelaunch && state.desiredEnabled && !state.paused) {
+          // Process queued relaunch for adopted peers (which have no owned child `exit` listener)!
+          const pending = state.pendingRelaunch;
+          state.pendingRelaunch = null;
+          const pol = currentActivePolicies()[pending.suiteId];
+          if (pol) reconcileSuiteRuntime(pending.suiteId, pol);
+        }
       }
     }, 60);
     poll.unref();
@@ -3364,8 +3392,12 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       const nextHash = digest(rawBytes);
       if (nextHash !== lastConfigHash) {
         const nextCfg = validateConfig(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBytes)));
+        const overlaysOrLoadoutChanged =
+          JSON.stringify(nextCfg.harnessOverlays || {}) !== JSON.stringify(activeCfg.harnessOverlays || {})
+          || JSON.stringify(nextCfg.loadout || null) !== JSON.stringify(activeCfg.loadout || null);
         lastConfigHash = nextHash;
         applyConfig(nextCfg, true);
+        if (overlaysOrLoadoutChanged) onLocalChange();
       } else if (fromPoll) {
         reconcileAllEnrolledRuntimes();
       }
