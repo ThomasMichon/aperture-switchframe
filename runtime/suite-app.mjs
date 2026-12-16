@@ -669,9 +669,11 @@ export function runGarbageCollection(root, cfg) {
     if (!existsSync(suiteDir)) continue;
     const keepSlotNames = new Set();
     const ptrPath = join(suiteDir, 'current.json');
+    let activePtrGen = null;
     if (entryMeta.active && existsSync(ptrPath)) {
       try {
         const ptr = readJson(ptrPath, 16384);
+        if (Number.isSafeInteger(ptr.generation)) activePtrGen = ptr.generation;
         if (ptr.slotId) keepSlotNames.add(ptr.slotId);
         if (ptr.previousSlotId) keepSlotNames.add(ptr.previousSlotId);
         if (ptr.previousRevision) {
@@ -730,7 +732,11 @@ export function runGarbageCollection(root, cfg) {
               keepSlotNames.add(peer.revision.slice(0, 16));
               identified = true;
             }
-            if (!identified) hasUnidentifiedLivePeer = true;
+            // On an active suite, a live peer matching the active pointer's generation is already
+            // protected via ptr.slotId; only unidentified retired or non-current draining peers retain all slots!
+            if (!identified && (!entryMeta.active || !Number.isSafeInteger(peer.generation) || peer.generation !== activePtrGen)) {
+              hasUnidentifiedLivePeer = true;
+            }
           } else if (peer) {
             const appKey = peer.appId || 'unknown';
             if (!deadPeersByApp.has(appKey)) deadPeersByApp.set(appKey, []);
