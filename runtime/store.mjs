@@ -1224,8 +1224,13 @@ export function readEffectiveLoadout(root) {
   }
   const snapshotPath = join(loadoutDir(root), 'v', ptr.snapshotHash, 'effective-loadout.json');
   const snap = readJson(snapshotPath, FILE_LIMIT);
-  if (!snap || snap.format !== 1 || snap.snapshotHash !== ptr.snapshotHash) {
+  if (!snap || typeof snap !== 'object' || snap.format !== 1 || snap.snapshotHash !== ptr.snapshotHash) {
     throw new Error(`Loadout snapshot hash mismatch at ${snapshotPath}`);
+  }
+  const { snapshotHash: _storedHash, ...body } = snap;
+  const recomputed = digest(Buffer.from(JSON.stringify(body), 'utf8')).slice(0, 24);
+  if (recomputed !== ptr.snapshotHash) {
+    throw new Error(`Loadout snapshot content integrity mismatch at ${snapshotPath}: expected ${ptr.snapshotHash}, got ${recomputed}`);
   }
   return { pointer: ptr, snapshot: snap, pointerPath: ptrPath, snapshotPath };
 }

@@ -3016,6 +3016,15 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     if (!snap || snap.format !== 'suite-v1') return;
 
     const lo = committedLoadout ?? readCommittedLoadoutSafe();
+    // When loadout mode is active, defer launching uncommitted suite selections (where suite
+    // current.json has flipped ahead of loadout/current.json, or a newly added baseline suite
+    // has not yet been published into the committed loadout) WITHOUT retiring running services!
+    if (lo?.snapshot) {
+      const committedSuite = lo.snapshot.suites?.[suiteId];
+      if (!committedSuite || committedSuite.revision !== snap.revision) {
+        return;
+      }
+    }
     const activeAppKeys = new Set();
     for (const app of snap.apps) {
       if (app.kind === 'service') {
@@ -3163,21 +3172,52 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
             if (!currentActivePolicies()[suiteId] || !isServiceDesiredEnabled(suiteId, app.id)) return;
             if (runningJobs.has(jKey) && app.job.overlap === 'skip') return;
             runningJobs.add(jKey);
+            let jobPinPath = null;
+            const releaseJob = () => {
+              if (jobPinPath) { try { rmSync(jobPinPath, { force: true }); } catch {} jobPinPath = null; }
+              runningJobs.delete(jKey);
+            };
             try {
-              const latest = readInstalledSuiteSlot(suiteDir);
-              const latestApp = latest?.apps?.find(a => a.id === app.id);
+              let latest = null;
+              let latestApp = null;
+              let jobLoadoutSnapPath = null;
+              withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+                const jobLo = readCommittedLoadoutSafe();
+                if (!activeSuitePolicies(activeCfg, jobLo?.snapshot || readAppliedLoadoutState(root))[suiteId]) return;
+                latest = readInstalledSuiteSlot(suiteDir);
+                if (!latest) return;
+                if (jobLo?.snapshot) {
+                  const committedS = jobLo.snapshot.suites?.[suiteId];
+                  if (!committedS || committedS.revision !== latest.revision) { latest = null; return; }
+                  jobLoadoutSnapPath = jobLo.snapshotPath;
+                }
+                latestApp = latest.apps?.find(a => a.id === app.id) || null;
+                if (!latestApp || !isServiceDesiredEnabled(suiteId, app.id, jobLo, latest)) { latestApp = null; return; }
+                const pinsDir = ensureDir(join(loadoutDir(root), 'pins'));
+                const pinSeq = ++nextLaunchSeq;
+                jobPinPath = join(pinsDir, `job-${process.pid}-${pinSeq}.json`);
+                writeJson(jobPinPath, {
+                  pid: process.pid,
+                  snapshotHash: jobLo?.pointer?.snapshotHash ?? null,
+                  suiteDir,
+                  slotId: latest.shortSlotId ?? null,
+                  revision: latest.revision ?? null,
+                  createdAt: new Date().toISOString(),
+                });
+              }, { timeoutMs: 5_000 });
               if (latest && latestApp) {
-                const launch = resolveAppLaunch(suiteDir, latest, latestApp, [], { root });
+                const launch = resolveAppLaunch(suiteDir, latest, latestApp, [], { root, loadoutSnapshotPath: jobLoadoutSnapPath });
                 const jChild = spawn(launch.exe, launch.args, {
                   cwd: launch.dataDir, env: launch.env, windowsHide: true, shell: false, stdio: 'ignore',
                 });
                 const killT = setTimeout(() => { try { jChild.kill(); } catch {} }, (latestApp.job?.timeoutSec ?? 60) * 1000);
                 killT.unref();
-                jChild.once('exit', () => { clearTimeout(killT); runningJobs.delete(jKey); });
+                jChild.once('exit', () => { clearTimeout(killT); releaseJob(); });
+                jChild.once('error', () => { clearTimeout(killT); releaseJob(); });
               } else {
-                runningJobs.delete(jKey);
+                releaseJob();
               }
-            } catch { runningJobs.delete(jKey); }
+            } catch { releaseJob(); }
           };
           const t = setInterval(runJobOnce, app.job.intervalSec * 1000);
           t.unref();

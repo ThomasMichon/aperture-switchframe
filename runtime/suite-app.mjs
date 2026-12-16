@@ -14,7 +14,7 @@ import {
   currentPlatform, decodeSuiteManifest, digest, ensureDir, followSlot, isProcessAlive,
   loadoutDir, loadoutPointerPath, publishNewFolder, readEffectiveLoadout,
   readInstalledSuiteSlot, readJson, readRegular, resolveCachePaths, resolveContainedPath,
-  resolveSuiteDir, setBelowNormalPriority, writeJson,
+  resolveSuiteDir, setBelowNormalPriority, withSingleFlightLockSync, writeJson,
 } from './store.mjs';
 
 const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
@@ -581,11 +581,26 @@ export function runGarbageCollection(root, cfg) {
   const appliedLoadout = existsSync(appliedLoadoutFile) ? readJson(appliedLoadoutFile, FILE_LIMIT) : null;
   const activePolicies = activeSuitePolicies(cfg, effectiveLoadout?.snapshot || appliedLoadout);
 
-  // Scan live CLI snapshot pins BEFORE collecting suite slots so long-running CLIs protect BOTH
-  // their pinned effective-loadout.json AND the suite slots & shared environments it references!
+  // Seed slot protection from BOTH the committed effectiveLoadout snapshot AND live CLI/job pins
+  // BEFORE collecting suite slots so committed selections and running commands/jobs never lose code or envs!
   const rootKey = p => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
   const pinnedSnapshots = new Set();
   const pinnedSlotsByRoot = new Map();
+  const recordProtectedSuiteSelections = snapObj => {
+    for (const sInfo of Object.values(snapObj?.suites || {})) {
+      if (!sInfo?.installRoot) continue;
+      const rk = rootKey(sInfo.installRoot);
+      if (!pinnedSlotsByRoot.has(rk)) pinnedSlotsByRoot.set(rk, new Set());
+      if (sInfo.slotId) pinnedSlotsByRoot.get(rk).add(sInfo.slotId);
+      if (sInfo.revision) {
+        pinnedSlotsByRoot.get(rk).add(sInfo.revision);
+        pinnedSlotsByRoot.get(rk).add(sInfo.revision.slice(0, 16));
+      }
+    }
+  };
+  if (effectiveLoadout?.snapshot) {
+    recordProtectedSuiteSelections(effectiveLoadout.snapshot);
+  }
   const loPinsDir = join(loadoutDir(root), 'pins');
   if (existsSync(loPinsDir)) {
     for (const entry of readdirSync(loPinsDir, { withFileTypes: true })) {
@@ -593,20 +608,21 @@ export function runGarbageCollection(root, cfg) {
       const full = join(loPinsDir, entry.name);
       try {
         const pin = readJson(full, 4096);
-        if (pin && Number.isSafeInteger(pin.pid) && isProcessAlive(pin.pid) && typeof pin.snapshotHash === 'string') {
-          pinnedSnapshots.add(pin.snapshotHash);
-          const snapPath = join(loadoutDir(root), 'v', pin.snapshotHash, 'effective-loadout.json');
-          if (existsSync(snapPath)) {
-            const pSnap = readJson(snapPath, FILE_LIMIT);
-            for (const sInfo of Object.values(pSnap?.suites || {})) {
-              if (!sInfo?.installRoot) continue;
-              const rk = rootKey(sInfo.installRoot);
-              if (!pinnedSlotsByRoot.has(rk)) pinnedSlotsByRoot.set(rk, new Set());
-              if (sInfo.slotId) pinnedSlotsByRoot.get(rk).add(sInfo.slotId);
-              if (sInfo.revision) {
-                pinnedSlotsByRoot.get(rk).add(sInfo.revision);
-                pinnedSlotsByRoot.get(rk).add(sInfo.revision.slice(0, 16));
-              }
+        if (pin && Number.isSafeInteger(pin.pid) && isProcessAlive(pin.pid)) {
+          if (typeof pin.snapshotHash === 'string' && pin.snapshotHash) {
+            pinnedSnapshots.add(pin.snapshotHash);
+            const snapPath = join(loadoutDir(root), 'v', pin.snapshotHash, 'effective-loadout.json');
+            if (existsSync(snapPath)) {
+              recordProtectedSuiteSelections(readJson(snapPath, FILE_LIMIT));
+            }
+          }
+          if (pin.suiteDir && (pin.slotId || pin.revision)) {
+            const rk = rootKey(pin.suiteDir);
+            if (!pinnedSlotsByRoot.has(rk)) pinnedSlotsByRoot.set(rk, new Set());
+            if (pin.slotId) pinnedSlotsByRoot.get(rk).add(pin.slotId);
+            if (pin.revision) {
+              pinnedSlotsByRoot.get(rk).add(pin.revision);
+              pinnedSlotsByRoot.get(rk).add(pin.revision.slice(0, 16));
             }
           }
         } else {
@@ -696,6 +712,7 @@ export function runGarbageCollection(root, cfg) {
       for (const name of cliPinned) keepSlotNames.add(name);
     }
     // Protect any slot attested by a live peer heartbeat, and prune obsolete dead retired peer files.
+    let hasUnidentifiedLivePeer = false;
     const peersDir = join(suiteDir, 'runtime', 'peers');
     if (existsSync(peersDir)) {
       const deadPeersByApp = new Map();
@@ -706,11 +723,14 @@ export function runGarbageCollection(root, cfg) {
           const peer = readJson(fullPeer, 16384);
           if (peer && isProcessAlive(peer.pid)) {
             if (entryMeta.retiredKey) retiredRootsWithLivePeers.add(entryMeta.retiredKey);
-            if (peer.slotId) keepSlotNames.add(peer.slotId);
+            let identified = false;
+            if (peer.slotId) { keepSlotNames.add(peer.slotId); identified = true; }
             if (peer.revision) {
               keepSlotNames.add(peer.revision);
               keepSlotNames.add(peer.revision.slice(0, 16));
+              identified = true;
             }
+            if (!identified) hasUnidentifiedLivePeer = true;
           } else if (peer) {
             const appKey = peer.appId || 'unknown';
             if (!deadPeersByApp.has(appKey)) deadPeersByApp.set(appKey, []);
@@ -751,6 +771,10 @@ export function runGarbageCollection(root, cfg) {
       // keep only live peer/CLI-pinned/pending-release slots so they reclaim cleanly once drained!
       if (entryMeta.active || entryMeta.pendingAdd) {
         for (const s of slots.slice(0, Math.max(1, cachePaths.keepSlots))) keepSlotNames.add(s.name);
+      }
+      if (hasUnidentifiedLivePeer) {
+        // A live peer whose heartbeat only records PID/generation protects all retained footprints until exit.
+        for (const s of slots) keepSlotNames.add(s.name);
       }
       for (const s of slots) {
         if (keepSlotNames.has(s.name)) {
@@ -1060,23 +1084,16 @@ function readSuiteSlotBySelection(suiteDir, selection) {
 }
 
 export function runSuiteAppCommand(suiteDir, appId, extraArgs = [], { cwd = process.cwd(), root = null } = {}) {
-  let loadoutSnapshotPath = null;
-  let capturedLoadout = null;
   let pinPath = null;
-  if (root && existsSync(loadoutPointerPath(root))) {
-    capturedLoadout = readEffectiveLoadout(root);
-    loadoutSnapshotPath = capturedLoadout.snapshotPath;
-    // Pin the snapshot for this CLI process's lifetime so concurrent GC never sweeps it mid-execution.
-    try {
-      const pinsDir = ensureDir(join(loadoutDir(root), 'pins'));
-      pinPath = join(pinsDir, `${process.pid}-${capturedLoadout.pointer.snapshotHash}.json`);
-      writeJson(pinPath, { pid: process.pid, snapshotHash: capturedLoadout.pointer.snapshotHash, createdAt: new Date().toISOString() });
-    } catch { pinPath = null; }
-  }
-  try {
-    // Resolve BOTH executable slot and settings from the same captured committed loadout snapshot when present!
-    // Fail closed if the suite is absent from the captured loadout (withdrawn between checks) or its slot is missing.
-    let snap = null;
+  let loadoutSnapshotPath = null;
+  let snap = null;
+
+  const captureAndPin = () => {
+    let capturedLoadout = null;
+    if (root && existsSync(loadoutPointerPath(root))) {
+      capturedLoadout = readEffectiveLoadout(root);
+      loadoutSnapshotPath = capturedLoadout.snapshotPath;
+    }
     if (capturedLoadout?.snapshot?.suites) {
       const normDir = process.platform === 'win32' ? resolve(suiteDir).toLowerCase() : resolve(suiteDir);
       const matched = Object.values(capturedLoadout.snapshot.suites).find(s =>
@@ -1095,6 +1112,28 @@ export function runSuiteAppCommand(suiteDir, appId, extraArgs = [], { cwd = proc
       }
     } else {
       snap = readInstalledSuiteSlot(suiteDir);
+    }
+    if (root && (capturedLoadout || snap)) {
+      const pinsDir = ensureDir(join(loadoutDir(root), 'pins'));
+      const pinId = capturedLoadout ? capturedLoadout.pointer.snapshotHash : (snap.shortSlotId || snap.revision.slice(0, 16));
+      pinPath = join(pinsDir, `cli-${process.pid}-${pinId}.json`);
+      writeJson(pinPath, {
+        pid: process.pid,
+        snapshotHash: capturedLoadout?.pointer?.snapshotHash ?? null,
+        suiteDir,
+        slotId: snap?.shortSlotId ?? null,
+        revision: snap?.revision ?? null,
+        createdAt: new Date().toISOString(),
+      });
+    }
+  };
+
+  try {
+    // Synchronize snapshot capture + pin registration with GC under .reconcile.lock, then release before launch!
+    if (root && existsSync(join(root, 'config.json'))) {
+      withSingleFlightLockSync(join(root, '.reconcile.lock'), captureAndPin, { timeoutMs: 15_000 });
+    } else {
+      captureAndPin();
     }
     if (!snap) {
       return { status: 'awaiting-footprint', suiteDir, exitCode: 1 };
