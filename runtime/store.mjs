@@ -10,6 +10,7 @@ export const FILE_LIMIT = 256 * 1024;
 export const CATALOG_LIMIT = 65536;
 export const MANIFEST_LIMIT = 1024 * 1024;
 export const DEFAULT_CONFIG_POLL_MS = 30 * 60 * 1000;
+export const SUPPORTED_STATE_SCHEMA_VERSION = 1;
 export const STAGE_BUDGETS = Object.freeze({
   checkMaxMs: 10_000,
   downloadMaxMs: 5 * 60 * 1000,
@@ -343,6 +344,55 @@ export function writeJson(path, value) {
   replaceFile(path, Buffer.from(`${JSON.stringify(value, null, 2)}\n`, 'utf8'));
 }
 
+export function readVersionedState(path, { supportedVersion = SUPPORTED_STATE_SCHEMA_VERSION, limit = FILE_LIMIT, label = null } = {}) {
+  const doc = readJson(path, limit);
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    throw new Error(`Invalid JSON object in ${label || path}`);
+  }
+  const rawVer = doc.schemaVersion;
+  if (rawVer === undefined || rawVer === null) {
+    // Legacy unversioned (N-1) records are read as schemaVersion 1 and stamped on next write.
+    return { ...doc, schemaVersion: 1 };
+  }
+  if (!Number.isInteger(rawVer) || rawVer < 1) {
+    throw new Error(`Invalid schemaVersion (${String(rawVer)}) in ${label || path}`);
+  }
+  if (rawVer > supportedVersion) {
+    throw new Error(
+      `Unsupported schemaVersion ${rawVer} in ${label || path} (this Switchframe supports <= ${supportedVersion}); upgrade Switchframe or restore a pre-migration backup before continuing`,
+    );
+  }
+  return doc;
+}
+
+export function mergeVersionedState(existing, patch, { supportedVersion = SUPPORTED_STATE_SCHEMA_VERSION, label = 'state' } = {}) {
+  const base = existing && typeof existing === 'object' && !Array.isArray(existing) ? existing : {};
+  const existingVer = base.schemaVersion ?? 1;
+  if (!Number.isInteger(existingVer) || existingVer < 1 || existingVer > supportedVersion) {
+    throw new Error(
+      `Refusing write over incompatible schemaVersion ${String(existingVer)} in ${label} (this Switchframe supports <= ${supportedVersion})`,
+    );
+  }
+  // Preserve unknown fields from N+1 writers on read/modify/write while stamping supportedVersion.
+  return { ...base, ...patch, schemaVersion: supportedVersion };
+}
+
+export function assertRollbackStateCompatible(current, targetSlotMeta, { supportedVersion = SUPPORTED_STATE_SCHEMA_VERSION, suiteId = 'suite' } = {}) {
+  const curVer = current?.schemaVersion ?? 1;
+  if (!Number.isInteger(curVer) || curVer > supportedVersion) {
+    throw new Error(
+      `Refusing rollback for ${suiteId} before selection: current.json has unsupported schemaVersion ${String(curVer)} (supports <= ${supportedVersion}); restore pre-migration backup first`,
+    );
+  }
+  const curStateVer = current?.stateSchemaVersion ?? 1;
+  const targetMaxVer = targetSlotMeta?.maxStateSchemaVersion ?? targetSlotMeta?.stateSchemaVersion ?? curStateVer;
+  if (Number.isInteger(curStateVer) && Number.isInteger(targetMaxVer) && curStateVer > targetMaxVer) {
+    throw new Error(
+      `Refusing rollback for ${suiteId} before selection: active durable state uses stateSchemaVersion ${curStateVer}, but target slot supports <= ${targetMaxVer}; restore pre-migration backup first`,
+    );
+  }
+}
+
 export function publishNewFolder(from, to) {
   const end = performance.now() + 800;
   for (;;) {
@@ -659,8 +709,16 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
     }
     if (!envBytes) throw new Error(`Missing environment lock manifest for "${envName}" (${platform})`);
     const envSpec = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(envBytes));
-    if (!envSpec || typeof envSpec !== 'object' || !['python-wheels', 'node-packages', 'archive'].includes(envSpec.kind)) {
+    if (!envSpec || typeof envSpec !== 'object') {
       throw new Error(`Invalid environment manifest ${chosenRel}`);
+    }
+    if (envSpec.kind === 'python-wheels' || envSpec.kind === 'node-packages') {
+      throw new Error(
+        `Host-side "${envSpec.kind}" provisioning is retired in ${chosenRel}; keep host suites zero-dependency or run package toolchains in OCI containers (supported host env kind: "archive")`,
+      );
+    }
+    if (envSpec.kind !== 'archive') {
+      throw new Error(`Invalid environment manifest ${chosenRel}: unsupported kind "${envSpec.kind}" (expected "archive")`);
     }
     if (!Array.isArray(envSpec.packages)) throw new Error(`Environment ${chosenRel} must declare a packages array`);
     for (const pkg of envSpec.packages) {

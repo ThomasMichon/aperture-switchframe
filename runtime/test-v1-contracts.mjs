@@ -10,7 +10,6 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { currentPlatform, digest, isProcessAlive, readJson } from './store.mjs';
-import { findHostExecutable } from './suite-app.mjs';
 
 const RUNTIME_DIR = fileURLToPath(new URL('.', import.meta.url));
 const CLI = join(RUNTIME_DIR, 'cli.mjs');
@@ -41,13 +40,13 @@ function runNode(script, args, cwd, env = process.env) {
   });
 }
 
-// Minimal deterministic USTAR .tgz builder for test npm packages.
-function buildNpmTgz(files) {
+// Minimal deterministic USTAR .tgz builder for locked host archive footprints.
+function buildArchiveTgz(files) {
   const blocks = [];
   for (const [name, contentStr] of Object.entries(files)) {
     const content = Buffer.from(contentStr, 'utf8');
     const header = Buffer.alloc(512, 0);
-    header.write(`package/${name}`, 0, 100, 'utf8');
+    header.write(name, 0, 100, 'utf8');
     header.write('0000644\0', 100, 8, 'ascii');
     header.write('0000000\0', 108, 8, 'ascii');
     header.write('0000000\0', 116, 8, 'ascii');
@@ -69,41 +68,20 @@ function buildNpmTgz(files) {
   return gzipSync(Buffer.concat(blocks));
 }
 
-// Build a genuine PEP-427 Python wheel (.whl) using host Python's stdlib zipfile.
-function buildPythonWheel(outPath, pkgName, version, moduleCode) {
-  const pyExe = findHostExecutable('python');
-  assert.ok(pyExe, 'Python executable required for Python wheel test');
-  const script = `
-import sys, zipfile
-out, pkg, ver, code = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-dist = f"{pkg}-{ver}.dist-info"
-with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-    z.writestr(f"{pkg}/__init__.py", code)
-    z.writestr(f"{dist}/METADATA", f"Metadata-Version: 2.1\\nName: {pkg}\\nVersion: {ver}\\n")
-    z.writestr(f"{dist}/WHEEL", "Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n")
-    z.writestr(f"{dist}/RECORD", f"{pkg}/__init__.py,,\\n{dist}/METADATA,,\\n{dist}/WHEEL,,\\n{dist}/RECORD,,\\n")
-`;
-  const r = spawnSync(pyExe, ['-c', script, outPath, pkgName, version, moduleCode], {
-    windowsHide: true, shell: false, encoding: 'utf8', timeout: 15_000,
-  });
-  assert.equal(r.status, 0, `Wheel build failed: ${r.stderr}`);
-  return readFileSync(outPath);
-}
-
 function makeSuiteDraft(draftDir, {
   version,
   platform,
-  wheelPkg,
-  npmPkg,
-  pyGreeting,
+  auxPkg,
+  jsPkg,
+  auxGreeting,
   jsGreeting,
 }) {
   rmSync(draftDir, { recursive: true, force: true });
   mkdirSync(join(draftDir, 'manifest', 'envs'), { recursive: true });
-  mkdirSync(join(draftDir, 'apps', 'py-app'), { recursive: true });
+  mkdirSync(join(draftDir, 'apps', 'aux-app'), { recursive: true });
   mkdirSync(join(draftDir, 'apps', 'js-app'), { recursive: true });
 
-  // Compact top-level suite.json (< 5 KB!) with bulky locklists split under manifest/
+  // Compact top-level suite.json (< 5 KB!) with locked archive assets split under manifest/
   writeFileSync(join(draftDir, 'suite.json'), JSON.stringify({
     schemaVersion: 1,
     suiteId: 'multi-demo',
@@ -111,129 +89,78 @@ function makeSuiteDraft(draftDir, {
     release: { version },
     budgets: { maxFileCount: 500 },
     apps: [
-      { id: 'py-cli', kind: 'command', runtime: 'python', environment: 'py-env', entrypoint: 'apps/py-app/cli.py', commands: ['py-demo'] },
+      { id: 'aux-cli', kind: 'command', runtime: 'node', environment: 'aux-env', entrypoint: 'apps/aux-app/cli.mjs', commands: ['aux-demo'] },
       { id: 'js-cli', kind: 'command', runtime: 'node', environment: 'js-env', entrypoint: 'apps/js-app/cli.mjs', commands: ['js-demo'] },
       { id: 'js-svc', kind: 'service', runtime: 'node', environment: 'js-env', entrypoint: 'apps/js-app/service.mjs', service: { switchoverMode: 'peer-restart', drainGraceSec: 5 } },
-      { id: 'py-svc', kind: 'service', runtime: 'python', environment: 'py-env', entrypoint: 'apps/py-app/service.py', service: { switchoverMode: 'peer-restart', drainGraceSec: 5 } },
+      { id: 'aux-svc', kind: 'service', runtime: 'node', environment: 'aux-env', entrypoint: 'apps/aux-app/service.mjs', service: { switchoverMode: 'peer-restart', drainGraceSec: 5 } },
     ],
   }, null, 2));
 
   writeFileSync(join(draftDir, 'manifest', 'runtimes.json'), JSON.stringify({
     node: { kind: 'node', version: process.versions.node },
-    python: { kind: 'python', version: '3.11' },
   }, null, 2));
 
-  writeFileSync(join(draftDir, 'manifest', 'envs', `py-env.${platform}.json`), JSON.stringify({
-    kind: 'python-wheels',
+  writeFileSync(join(draftDir, 'manifest', 'envs', `aux-env.${platform}.json`), JSON.stringify({
+    kind: 'archive',
     platform,
-    runtime: 'python',
-    packages: [wheelPkg],
+    runtime: 'node',
+    packages: [auxPkg],
   }, null, 2));
 
   writeFileSync(join(draftDir, 'manifest', 'envs', `js-env.${platform}.json`), JSON.stringify({
-    kind: 'node-packages',
+    kind: 'archive',
     platform,
     runtime: 'node',
-    packages: [npmPkg],
+    packages: [jsPkg],
   }, null, 2));
 
-  // Python CLI app: imports wheel natively (zero PYTHONPATH!) and reports env leakage check.
-  writeFileSync(join(draftDir, 'apps', 'py-app', 'cli.py'), `
-import json, os, sys
-import aperture_demo_py
-leaked = [k for k in os.environ if k.startswith(('SSH_', 'COPILOT_', 'SWITCHFRAME_')) or k in ('VIRTUAL_ENV', 'PYTHONPATH', 'NODE_OPTIONS')]
-print(json.dumps({
-    "app": "py-cli",
-    "version": "${version}",
-    "greeting": "${pyGreeting}",
-    "wheel": aperture_demo_py.describe(),
-    "leakedEnv": leaked,
-    "argv": sys.argv[1:],
-}))
-`.trimStart());
-
-  // Python resident peer service: writes peer heartbeat and self-drains when current.json moves to a newer generation!
-  writeFileSync(join(draftDir, 'apps', 'py-app', 'service.py'), `
-import json, os, sys, time
-import aperture_demo_py
-
-args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
-gen = int(args['--generation'])
-rt_dir = args['--runtime-dir']
-sel_file = args['--selection-file']
-peers_dir = os.path.join(rt_dir, 'peers')
-os.makedirs(peers_dir, exist_ok=True)
-peer_path = os.path.join(peers_dir, f'py-svc-gen{gen}.json')
-leaked = [k for k in os.environ if k.startswith(('SSH_', 'COPILOT_', 'SWITCHFRAME_')) or k in ('VIRTUAL_ENV', 'PYTHONPATH', 'NODE_OPTIONS')]
-
-def write_peer(status):
-    tmp = f'{peer_path}.tmp.{os.getpid()}'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump({
-            "appId": "py-svc",
-            "generation": gen,
-            "version": "${version}",
-            "wheel": aperture_demo_py.describe(),
-            "pid": os.getpid(),
-            "status": status,
-            "leakedEnv": leaked,
-            "observedAt": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-        }, f)
-    os.replace(tmp, peer_path)
-
-write_peer("ready")
-deadline = time.time() + 60
-while time.time() < deadline:
-    time.sleep(0.1)
-    try:
-        with open(sel_file, 'r', encoding='utf-8') as f:
-            cur = json.load(f)
-        if int(cur.get('generation', 0)) != gen:
-            write_peer("retired")
-            sys.exit(0)
-    except Exception:
-        pass
-write_peer("retired")
-`.trimStart());
-
-  // Node CLI app: imports npm .tgz package natively via slot junction (zero NODE_PATH!) and checks env isolation.
-  writeFileSync(join(draftDir, 'apps', 'js-app', 'cli.mjs'), `
-import { describePkg } from 'aperture-demo-js';
+  const makeCliCode = (appId, greeting) => `
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2);
+let envDir = null;
+const extra = [];
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--env-dir' && args[i + 1]) { envDir = args[++i]; }
+  else if (args[i].startsWith('--') && ['--slot-dir','--data-dir','--runtime-dir','--selection-file','--generation','--loadout-file'].includes(args[i])) { i++; }
+  else extra.push(args[i]);
+}
+const meta = JSON.parse(readFileSync(join(envDir, 'archive', 'meta.json'), 'utf8'));
 const leaked = Object.keys(process.env).filter(k => /^(SSH_|COPILOT_|SWITCHFRAME_)/u.test(k) || ['VIRTUAL_ENV', 'PYTHONPATH', 'NODE_OPTIONS', 'NODE_PATH'].includes(k));
 console.log(JSON.stringify({
-  app: 'js-cli',
+  app: '${appId}',
   version: '${version}',
-  greeting: '${jsGreeting}',
-  pkg: describePkg(),
+  greeting: '${greeting}',
+  pkg: meta.label,
   leakedEnv: leaked,
   programData: process.env.ProgramData || null,
-  argv: process.argv.slice(2),
+  argv: extra,
 }));
-`.trimStart());
+`.trimStart();
 
-  // Node resident peer service: writes peer heartbeat and drains cleanly on generation change.
-  writeFileSync(join(draftDir, 'apps', 'js-app', 'service.mjs'), `
+  const makeSvcCode = appId => `
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describePkg } from 'aperture-demo-js';
 
 const map = {};
 for (let i = 2; i < process.argv.length; i += 2) map[process.argv[i]] = process.argv[i + 1];
 const gen = Number(map['--generation']);
 const rtDir = map['--runtime-dir'];
 const selFile = map['--selection-file'];
+const envDir = map['--env-dir'];
+const meta = JSON.parse(readFileSync(join(envDir, 'archive', 'meta.json'), 'utf8'));
 const peersDir = join(rtDir, 'peers');
 mkdirSync(peersDir, { recursive: true });
-const peerPath = join(peersDir, \`js-svc-gen\${gen}.json\`);
+const peerPath = join(peersDir, \`${appId}-gen\${gen}.json\`);
 const leaked = Object.keys(process.env).filter(k => /^(SSH_|COPILOT_|SWITCHFRAME_)/u.test(k) || ['VIRTUAL_ENV', 'PYTHONPATH', 'NODE_OPTIONS', 'NODE_PATH'].includes(k));
 
 function writePeer(status) {
   const tmp = \`\${peerPath}.tmp.\${process.pid}\`;
   writeFileSync(tmp, JSON.stringify({
-    appId: 'js-svc',
+    appId: '${appId}',
     generation: gen,
     version: '${version}',
-    pkg: describePkg(),
+    pkg: meta.label,
     pid: process.pid,
     status,
     leakedEnv: leaked,
@@ -254,7 +181,12 @@ const timer = setInterval(() => {
   } catch {}
 }, 80);
 setTimeout(() => { clearInterval(timer); writePeer('retired'); process.exit(0); }, 60_000).unref();
-`.trimStart());
+`.trimStart();
+
+  writeFileSync(join(draftDir, 'apps', 'aux-app', 'cli.mjs'), makeCliCode('aux-cli', auxGreeting));
+  writeFileSync(join(draftDir, 'apps', 'aux-app', 'service.mjs'), makeSvcCode('aux-svc'));
+  writeFileSync(join(draftDir, 'apps', 'js-app', 'cli.mjs'), makeCliCode('js-cli', jsGreeting));
+  writeFileSync(join(draftDir, 'apps', 'js-app', 'service.mjs'), makeSvcCode('js-svc'));
 }
 
 async function exercise(root) {
@@ -269,31 +201,27 @@ async function exercise(root) {
   mkdirSync(httpServeDir, { recursive: true });
   mkdirSync(stagingDir, { recursive: true });
 
-  // Build real Python wheels (v1 + v2) and real npm .tgz packages (v1 + simulated-release v2)!
-  const whlV1Name = 'aperture_demo_py-1.0.0-py3-none-any.whl';
-  const whlV1Bytes = buildPythonWheel(join(localCacheDir, whlV1Name), 'aperture_demo_py', '1.0.0', 'def describe(): return "py-wheel-1.0.0"\n');
-  const whlV1Sha = digest(whlV1Bytes);
+  // Build locked host archive footprints (local cache v1/v2 + HTTP v1 + simulated gh-release v2).
+  const auxV1Name = 'aperture-aux-1.0.0.tgz';
+  const auxV1Bytes = buildArchiveTgz({ 'meta.json': JSON.stringify({ label: 'aux-archive-1.0.0' }) });
+  writeFileSync(join(localCacheDir, auxV1Name), auxV1Bytes);
+  const auxV1Sha = digest(auxV1Bytes);
 
-  const whlV2Name = 'aperture_demo_py-2.0.0-py3-none-any.whl';
-  const whlV2Bytes = buildPythonWheel(join(localCacheDir, whlV2Name), 'aperture_demo_py', '2.0.0', 'def describe(): return "py-wheel-2.0.0"\n');
-  const whlV2Sha = digest(whlV2Bytes);
+  const auxV2Name = 'aperture-aux-2.0.0.tgz';
+  const auxV2Bytes = buildArchiveTgz({ 'meta.json': JSON.stringify({ label: 'aux-archive-2.0.0' }) });
+  writeFileSync(join(localCacheDir, auxV2Name), auxV2Bytes);
+  const auxV2Sha = digest(auxV2Bytes);
 
-  const npmV1Name = 'aperture-demo-js-1.0.0.tgz';
-  const npmV1Bytes = buildNpmTgz({
-    'package.json': JSON.stringify({ name: 'aperture-demo-js', version: '1.0.0', type: 'module', main: 'index.mjs' }),
-    'index.mjs': 'export function describePkg() { return "npm-tgz-1.0.0"; }\n',
-  });
-  const npmV1Sha = digest(npmV1Bytes);
-  writeFileSync(join(httpServeDir, npmV1Name), npmV1Bytes);
+  const jsV1Name = 'aperture-js-1.0.0.tgz';
+  const jsV1Bytes = buildArchiveTgz({ 'meta.json': JSON.stringify({ label: 'js-archive-1.0.0' }) });
+  const jsV1Sha = digest(jsV1Bytes);
+  writeFileSync(join(httpServeDir, jsV1Name), jsV1Bytes);
 
-  const npmV2SimName = 'aperture-demo-js-2.0.0.tgz';
-  const npmV2SimBytes = buildNpmTgz({
-    'package.json': JSON.stringify({ name: 'aperture-demo-js', version: '2.0.0', type: 'module', main: 'index.mjs' }),
-    'index.mjs': 'export function describePkg() { return "npm-tgz-2.0.0-sim-release"; }\n',
-  });
-  const npmV2SimSha = digest(npmV2SimBytes);
+  const jsV2SimName = 'aperture-js-2.0.0.tgz';
+  const jsV2SimBytes = buildArchiveTgz({ 'meta.json': JSON.stringify({ label: 'js-archive-2.0.0-sim-release' }) });
+  const jsV2SimSha = digest(jsV2SimBytes);
 
-  // Start local loopback HTTP artifact server for the npm tarball download test.
+  // Start local loopback HTTP artifact server for the locked archive download test.
   const artifactServer = createServer((req, res) => {
     const file = join(httpServeDir, req.url.replace(/^\/+/u, ''));
     if (!existsSync(file)) { res.writeHead(404); res.end(); return; }
@@ -306,6 +234,7 @@ async function exercise(root) {
   const installRoot = join(root, 'sf-root');
   const configPath = join(root, 'v1-config.json');
   writeFileSync(configPath, JSON.stringify({
+    schemaVersion: 1,
     suites: {
       'multi-demo': { mode: 'local-folder', folder: stagingDir },
     },
@@ -322,20 +251,20 @@ async function exercise(root) {
     taskName: `Aperture-SF-V1Test-${Date.now().toString(36)}`,
   }, null, 2));
 
-  const wheelPkgV1 = { name: 'aperture-demo-py', version: '1.0.0', filename: whlV1Name, sha256: whlV1Sha, sources: ['https://127.0.0.1:1/never-needed'] };
-  const wheelPkgV2 = { name: 'aperture-demo-py', version: '2.0.0', filename: whlV2Name, sha256: whlV2Sha, sources: ['https://127.0.0.1:1/never-needed'] };
-  const npmPkgV1 = { name: 'aperture-demo-js', version: '1.0.0', filename: npmV1Name, sha256: npmV1Sha, sources: [`http://127.0.0.1:${httpPort}/${npmV1Name}`] };
+  const auxPkgV1 = { name: 'aperture-aux', version: '1.0.0', filename: auxV1Name, sha256: auxV1Sha, sources: ['https://127.0.0.1:1/never-needed'] };
+  const auxPkgV2 = { name: 'aperture-aux', version: '2.0.0', filename: auxV2Name, sha256: auxV2Sha, sources: ['https://127.0.0.1:1/never-needed'] };
+  const jsPkgV1 = { name: 'aperture-js', version: '1.0.0', filename: jsV1Name, sha256: jsV1Sha, sources: [`http://127.0.0.1:${httpPort}/${jsV1Name}`] };
 
   let supChild = null;
   try {
     // 1. Promote v1 modular footprint (verify suite.json stays tiny < 5 KB!)
-    makeSuiteDraft(draftDir, { version: '1.0.0', platform, wheelPkg: wheelPkgV1, npmPkg: npmPkgV1, pyGreeting: 'hello-py-1', jsGreeting: 'hello-js-1' });
+    makeSuiteDraft(draftDir, { version: '1.0.0', platform, auxPkg: auxPkgV1, jsPkg: jsPkgV1, auxGreeting: 'hello-aux-1', jsGreeting: 'hello-js-1' });
     const promo1 = await runNode(CLI, ['promote', draftDir, stagingDir], root);
     assert.equal(promo1.format, 'suite-v1');
     assert.ok(statSync(join(stagingDir, 'suite.json')).size < 5 * 1024, 'suite.json must remain compact');
 
     // 2. Bootstrap using BOOTSTRAP-ONLY env vars + poisoned SSH/Copilot caller env!
-    // Also registers the single RunLevel=Limited, InteractiveToken Supervisor Scheduled Task!
+    // Also registers the single RunLevel=Limited, InteractiveToken Supervisor Scheduled Task via schtasks /XML!
     const poisonedEnv = {
       ...process.env,
       SWITCHFRAME_BOOTSTRAP_CONFIG: configPath,
@@ -355,35 +284,34 @@ async function exercise(root) {
     assert.equal(boot.schedule.runLevel, 'Limited');
     assert.equal(boot.schedule.logonType, 'Interactive');
     const suiteRoot = boot.suiteRoots['multi-demo'];
-    // Verify suite lives OUTSIDE switchframe folder!
     assert.equal(suiteRoot.startsWith(installRoot), false, `Suite must live outside switchframe root: ${suiteRoot}`);
     assert.equal(suiteRoot, join(dirname(installRoot), 'multi-demo'));
 
     const r1 = boot.reconcile.suites['multi-demo'];
     assert.equal(r1.event, 'updated');
     assert.equal(r1.generation, 1);
-    assert.equal(r1.depStats.envBuilds, 2, 'Expected both python-wheels and node-packages envs built');
+    assert.equal(r1.depStats.envBuilds, 2, 'Expected both locked archive envs built');
     assert.equal(r1.withinBudgets.download, true);
     assert.equal(r1.withinBudgets.prepare, true);
     assert.equal(r1.withinBudgets.activate, true);
 
-    // Verify outer CLI stubs for BOTH Python wheel app AND Node npm tarball app with poisoned caller env!
-    const pyStub = join(suiteRoot, 'bin', 'py-demo.ps1');
+    // Verify outer CLI stubs for BOTH zero-dep Node apps with poisoned caller env!
+    const auxStub = join(suiteRoot, 'bin', 'aux-demo.ps1');
     const jsStub = join(suiteRoot, 'bin', 'js-demo.ps1');
-    assert.ok(existsSync(pyStub), 'Missing py-demo outer stub');
+    assert.ok(existsSync(auxStub), 'Missing aux-demo outer stub');
     assert.ok(existsSync(jsStub), 'Missing js-demo outer stub');
 
-    const pyOut = JSON.parse(execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', pyStub, 'extra-arg'], {
-      env: poisonedEnv, windowsHide: true, encoding: 'utf8', timeout: 20_000,
+    const auxOut = JSON.parse(execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-File', auxStub, 'extra-arg'], {
+      env: poisonedEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 20_000,
     }).trim());
-    assert.equal(pyOut.wheel, 'py-wheel-1.0.0');
-    assert.equal(pyOut.greeting, 'hello-py-1');
-    assert.deepEqual(pyOut.leakedEnv, [], `Python CLI leaked env: ${JSON.stringify(pyOut.leakedEnv)}`);
+    assert.equal(auxOut.pkg, 'aux-archive-1.0.0');
+    assert.equal(auxOut.greeting, 'hello-aux-1');
+    assert.deepEqual(auxOut.leakedEnv, [], `Aux CLI leaked env: ${JSON.stringify(auxOut.leakedEnv)}`);
 
-    const jsOut = JSON.parse(execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', jsStub, 'extra-arg'], {
-      env: poisonedEnv, windowsHide: true, encoding: 'utf8', timeout: 20_000,
+    const jsOut = JSON.parse(execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-File', jsStub, 'extra-arg'], {
+      env: poisonedEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 20_000,
     }).trim());
-    assert.equal(jsOut.pkg, 'npm-tgz-1.0.0');
+    assert.equal(jsOut.pkg, 'js-archive-1.0.0');
     assert.equal(jsOut.greeting, 'hello-js-1');
     assert.deepEqual(jsOut.leakedEnv, [], `Node CLI leaked env: ${JSON.stringify(jsOut.leakedEnv)}`);
     if (process.platform === 'win32' && process.env.ProgramData) {
@@ -396,7 +324,6 @@ async function exercise(root) {
       cwd: installRoot, env: poisonedEnv, windowsHide: true, shell: false, stdio: 'ignore',
     });
 
-    // Wait for Supervisor IPC Named Pipe AND Gen 1 Python + Node peer services to report ready!
     const waitPeer = async (appId, gen, expectedStatus = 'ready', timeoutMs = 15_000) => {
       const p = join(suiteRoot, 'runtime', 'peers', `${appId}-gen${gen}.json`);
       const t0 = performance.now();
@@ -413,19 +340,19 @@ async function exercise(root) {
     };
 
     const jsGen1 = await waitPeer('js-svc', 1, 'ready');
-    const pyGen1 = await waitPeer('py-svc', 1, 'ready');
-    assert.equal(jsGen1.pkg, 'npm-tgz-1.0.0');
-    assert.equal(pyGen1.wheel, 'py-wheel-1.0.0');
+    const auxGen1 = await waitPeer('aux-svc', 1, 'ready');
+    assert.equal(jsGen1.pkg, 'js-archive-1.0.0');
+    assert.equal(auxGen1.pkg, 'aux-archive-1.0.0');
     assert.deepEqual(jsGen1.leakedEnv, [], `Node service leaked env: ${JSON.stringify(jsGen1.leakedEnv)}`);
-    assert.deepEqual(pyGen1.leakedEnv, [], `Python service leaked env: ${JSON.stringify(pyGen1.leakedEnv)}`);
+    assert.deepEqual(auxGen1.leakedEnv, [], `Aux service leaked env: ${JSON.stringify(auxGen1.leakedEnv)}`);
 
     // Verify local Named Pipe CLI control (zero TCP ports!)
     const ping = await runNode(dispatch, ['service', 'ping'], installRoot);
     assert.equal(ping.ok, true);
     assert.equal(ping.pid, supChild.pid);
 
-    // 4. Code-only update (1.0.0 -> 1.1.0, SAME deps): verify <1s envHash reuse + near-instant peer switchover!
-    makeSuiteDraft(draftDir, { version: '1.1.0', platform, wheelPkg: wheelPkgV1, npmPkg: npmPkgV1, pyGreeting: 'hello-py-2', jsGreeting: 'hello-js-2' });
+    // 4. Code-only update (1.0.0 -> 1.1.0, SAME locked archives): verify <1s envHash reuse + near-instant peer switchover!
+    makeSuiteDraft(draftDir, { version: '1.1.0', platform, auxPkg: auxPkgV1, jsPkg: jsPkgV1, auxGreeting: 'hello-aux-2', jsGreeting: 'hello-js-2' });
     await runNode(CLI, ['promote', draftDir, stagingDir], root);
     const tSwitch = performance.now();
     const r2 = await runNode(dispatch, ['check'], installRoot, poisonedEnv);
@@ -437,16 +364,15 @@ async function exercise(root) {
     assert.ok(u2.timingsMs.prepare < 5000, `Expected fast prepare on warm envHash, got ${u2.timingsMs.prepare}ms`);
 
     const jsGen2 = await waitPeer('js-svc', 2, 'ready');
-    const pyGen2 = await waitPeer('py-svc', 2, 'ready');
+    const auxGen2 = await waitPeer('aux-svc', 2, 'ready');
     const switchMs = Math.round(performance.now() - tSwitch);
     assert.ok(switchMs < 5000, `Switchover exceeded 5s budget: ${switchMs}ms`);
     assert.equal(jsGen2.version, '1.1.0');
-    assert.equal(pyGen2.version, '1.1.0');
-    // Verify Gen 1 peers detected current.json change and self-retired cleanly!
+    assert.equal(auxGen2.version, '1.1.0');
     const jsGen1Retired = await waitPeer('js-svc', 1, 'retired');
-    const pyGen1Retired = await waitPeer('py-svc', 1, 'retired');
+    const auxGen1Retired = await waitPeer('aux-svc', 1, 'retired');
     assert.equal(jsGen1Retired.status, 'retired');
-    assert.equal(pyGen1Retired.status, 'retired');
+    assert.equal(auxGen1Retired.status, 'retired');
 
     // Verify Named Pipe service restart replaces PID cleanly.
     const restarted = await runNode(dispatch, ['service', 'restart', 'multi-demo/js-svc'], installRoot);
@@ -469,10 +395,10 @@ async function exercise(root) {
     const oldTime = new Date(Date.now() - 30 * 86_400_000);
     utimesSync(staleBlobPath, oldTime, oldTime);
 
-    const npmPkgV2SimDraft = { name: 'aperture-demo-js', version: '2.0.0', filename: npmV2SimName, sha256: npmV2SimSha, sources: [] };
-    makeSuiteDraft(draftDir, { version: '2.0.0', platform, wheelPkg: wheelPkgV2, npmPkg: npmPkgV2SimDraft, pyGreeting: 'hello-py-3', jsGreeting: 'hello-js-3' });
+    const jsPkgV2SimDraft = { name: 'aperture-js', version: '2.0.0', filename: jsV2SimName, sha256: jsV2SimSha, sources: [] };
+    makeSuiteDraft(draftDir, { version: '2.0.0', platform, auxPkg: auxPkgV2, jsPkg: jsPkgV2SimDraft, auxGreeting: 'hello-aux-3', jsGreeting: 'hello-js-3' });
     mkdirSync(join(draftDir, 'release-assets'), { recursive: true });
-    writeFileSync(join(draftDir, 'release-assets', npmV2SimName), npmV2SimBytes);
+    writeFileSync(join(draftDir, 'release-assets', jsV2SimName), jsV2SimBytes);
     const simPromo = await runNode(CLI, [
       'promote', draftDir, stagingDir,
       '--simulate-release', simReleaseDir,
@@ -482,46 +408,44 @@ async function exercise(root) {
     assert.equal(simPromo.simulatedRelease.assetCount, 1);
     assert.ok(existsSync(join(stagingDir, '.gitattributes')), 'promote must emit .gitattributes (* -text)');
     assert.equal(readFileSync(join(stagingDir, '.gitattributes'), 'utf8').trim(), '* -text');
-    assert.ok(existsSync(join(simReleaseDir, 'acme', 'multi-demo', 'v2.0.0', npmV2SimName)), 'Simulated release asset missing');
+    assert.ok(existsSync(join(simReleaseDir, 'acme', 'multi-demo', 'v2.0.0', jsV2SimName)), 'Simulated release asset missing');
     assert.ok(existsSync(join(simReleaseDir, 'acme', 'multi-demo', 'v2.0.0', 'release-manifest.json')), 'Simulated release manifest missing');
     assert.equal(existsSync(join(stagingDir, 'release-assets')), false, 'release-assets/ should stay out of promoted slot');
     const promotedJsEnv = readJson(join(stagingDir, 'manifest', 'envs', `js-env.${platform}.json`));
-    assert.equal(promotedJsEnv.packages[0].sources[0], `gh-release:acme/multi-demo@v2.0.0/${npmV2SimName}`);
+    assert.equal(promotedJsEnv.packages[0].sources[0], `gh-release:acme/multi-demo@v2.0.0/${jsV2SimName}`);
 
     await runNode(dispatch, ['check'], installRoot);
-    await waitPeer('py-svc', 3, 'ready');
+    await waitPeer('aux-svc', 3, 'ready');
     const jsGen3 = await waitPeer('js-svc', 3, 'ready');
-    assert.equal(jsGen3.pkg, 'npm-tgz-2.0.0-sim-release', 'Simulated gh-release asset was not consumed');
-    await waitPeer('py-svc', 2, 'retired');
+    assert.equal(jsGen3.pkg, 'js-archive-2.0.0-sim-release', 'Simulated gh-release asset was not consumed');
+    await waitPeer('aux-svc', 2, 'retired');
 
-    const npmPkgV2Ref = { name: 'aperture-demo-js', version: '2.0.0', filename: npmV2SimName, sha256: npmV2SimSha, sources: [`gh-release:acme/multi-demo@v2.0.0/${npmV2SimName}`] };
-    makeSuiteDraft(draftDir, { version: '2.1.0', platform, wheelPkg: wheelPkgV2, npmPkg: npmPkgV2Ref, pyGreeting: 'hello-py-4', jsGreeting: 'hello-js-4' });
+    const jsPkgV2Ref = { name: 'aperture-js', version: '2.0.0', filename: jsV2SimName, sha256: jsV2SimSha, sources: [`gh-release:acme/multi-demo@v2.0.0/${jsV2SimName}`] };
+    makeSuiteDraft(draftDir, { version: '2.1.0', platform, auxPkg: auxPkgV2, jsPkg: jsPkgV2Ref, auxGreeting: 'hello-aux-4', jsGreeting: 'hello-js-4' });
     await runNode(CLI, ['promote', draftDir, stagingDir], root);
     const r4 = await runNode(dispatch, ['check'], installRoot);
-    await waitPeer('py-svc', 4, 'ready');
-    await waitPeer('py-svc', 3, 'retired');
+    await waitPeer('aux-svc', 4, 'ready');
+    await waitPeer('aux-svc', 3, 'retired');
 
     // Trigger explicit GC once old peers finished draining; verify obsolete slots (Gen 1 & 2),
-    // old Python wheel v1 & npm v1 envHashes, and expired stale blob are purged while active + keepSlots=2 remain!
+    // old v1 envHashes, and expired stale blob are purged while active + keepSlots=2 remain!
     const gcRes = await runNode(dispatch, ['gc'], installRoot);
     const remainingSlots = readdirSync(join(suiteRoot, 'v')).filter(n => !n.startsWith('.'));
     assert.equal(remainingSlots.length, 2, `Expected keepSlots=2 retained slots, got ${remainingSlots.length}: ${remainingSlots}`);
     assert.equal(existsSync(staleBlobPath), false, 'Expired unreferenced blob was not purged by GC');
     const remainingEnvs = readdirSync(join(dirname(installRoot), '.aperture', 'e')).filter(n => !n.startsWith('.'));
-    assert.equal(remainingEnvs.length, 2, `Expected only active js-env-v2 + py-env-v2 retained, got ${remainingEnvs.length}`);
+    assert.equal(remainingEnvs.length, 2, `Expected only active js-env-v2 + aux-env-v2 retained, got ${remainingEnvs.length}`);
 
-    // Verify Gen 4 Python CLI uses new wheel v2 and JS CLI uses simulated release npm v2!
-    const pyOut4 = JSON.parse(execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', pyStub], {
-      env: poisonedEnv, windowsHide: true, encoding: 'utf8', timeout: 20_000,
+    const auxOut4 = JSON.parse(execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-File', auxStub], {
+      env: poisonedEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 20_000,
     }).trim());
-    assert.equal(pyOut4.wheel, 'py-wheel-2.0.0');
-    const jsOut4 = JSON.parse(execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', jsStub], {
-      env: poisonedEnv, windowsHide: true, encoding: 'utf8', timeout: 20_000,
+    assert.equal(auxOut4.pkg, 'aux-archive-2.0.0');
+    const jsOut4 = JSON.parse(execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-File', jsStub], {
+      env: poisonedEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, encoding: 'utf8', timeout: 20_000,
     }).trim());
-    assert.equal(jsOut4.pkg, 'npm-tgz-2.0.0-sim-release');
+    assert.equal(jsOut4.pkg, 'js-archive-2.0.0-sim-release');
 
     // 7. Verify bounded-disk guarantees:
-    // 7a. Repeat promote prunes obsolete files from previous promotions (and caps --simulate-release tags)!
     const pruneStage = join(root, 'promote-prune-stage');
     const pruneSim = join(root, 'promote-prune-sim');
     mkdirSync(join(pruneStage, 'apps', 'old-sub'), { recursive: true });
@@ -537,8 +461,6 @@ async function exercise(root) {
     const keptSimTags = readdirSync(join(pruneSim, 'acme', 'sim')).filter(n => !n.startsWith('.'));
     assert.equal(keptSimTags.length, 2, `Expected --keep-releases 2 to retain 2 tags, got ${keptSimTags}`);
 
-    // 7b. Orphan crash temp files/dirs (> tempMaxAgeMs) and removed-suite Git source stores are reaped by GC,
-    // while fresh active temp files are untouched!
     const orphanPending = join(suiteRoot, 'v', '.pending-crashed-123');
     mkdirSync(orphanPending, { recursive: true });
     writeFileSync(join(orphanPending, 'partial.bin'), 'partial');
@@ -560,19 +482,16 @@ async function exercise(root) {
     assert.equal(existsSync(orphanSource), false, 'GC must remove orphaned source store for de-enrolled suite');
     rmSync(freshTmp, { force: true });
 
-    // 7c. GC pruned older dead retired peer files (Gen 1 gone; <= 2 dead records kept per app),
-    // rollback spawns previous slot as Gen 5 peer, and doctor reports healthy!
-    assert.equal(existsSync(join(suiteRoot, 'runtime', 'peers', 'py-svc-gen1.json')), false, 'Expected GC to prune Gen 1 dead peer file');
+    assert.equal(existsSync(join(suiteRoot, 'runtime', 'peers', 'aux-svc-gen1.json')), false, 'Expected GC to prune Gen 1 dead peer file');
     const rb = await runNode(dispatch, ['rollback', '--suite', 'multi-demo'], installRoot);
     assert.equal(rb.event, 'rolled-back');
     assert.equal(rb.generation, 5);
-    const pyGen5 = await waitPeer('py-svc', 5, 'ready');
-    assert.equal(pyGen5.version, '2.0.0', 'Rollback peer must serve retained v2.0.0 slot');
-    await waitPeer('py-svc', 4, 'retired');
+    const auxGen5 = await waitPeer('aux-svc', 5, 'ready');
+    assert.equal(auxGen5.version, '2.0.0', 'Rollback peer must serve retained v2.0.0 slot');
+    await waitPeer('aux-svc', 4, 'retired');
 
     const doc = await runNode(dispatch, ['doctor'], installRoot);
     assert.equal(doc.healthy, true);
-    assert.equal(doc.tools.uv.ok, true);
     assert.equal(doc.supervisor.pipeOk, true);
     assert.equal(doc.suites['multi-demo'].outsideSwitchframe, true);
 
@@ -833,7 +752,7 @@ console.log(JSON.stringify({ ok: true, loadoutHash: lo?.snapshotHash || null, se
       flatSuiteRootOutsideSwitchframe: true,
       bootstrapOnlyEnvVarsVerified: true,
       cleanMinimalEnvVerified: true,
-      pythonWheelAndNpmTgzVerified: true,
+      zeroDepHostArchiveVerified: true,
       simulatedReleasePromotionVerified: true,
       gitattributesEmitted: true,
       rollbackToNewPeerVerified: true,

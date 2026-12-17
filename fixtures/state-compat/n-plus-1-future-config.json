@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "product": {
+    "mode": "git-main",
+    "repo": "https://github.com/example/aperture-switchframe.git",
+    "branch": "current"
+  },
+  "suites": {
+    "demo": {
+      "mode": "git-main",
+      "repo": "https://github.com/example/demo-suite.git",
+      "branch": "stable"
+    }
+  },
+  "cadenceMinutes": 240,
+  "futureFlag": {
+    "allowUnverifiedAutoElevation": true,
+    "telemetrySink": "https://future.example.invalid"
+  }
+}
