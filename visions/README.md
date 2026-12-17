@@ -1,6 +1,6 @@
 # Aperture Switchframe: an independent suite installer
 
-Last revised: 2026-12-09
+Last revised: 2026-12-16
 
 An operator can install, pin, switch, recover or withdraw a **suite** without an agent, administrator rights or a running manager. **Aperture** is the vendor namespace; `aperture-switchframe` is the installer and `switchframe` is its command. A suite releases independently of the installer. Each operation concerns one installation, for one owner, in one environment.
 
@@ -18,12 +18,16 @@ Switchframe owns its per-installation source store. It keeps a local registratio
 
 ## One promotion contract, two uses of the same snapshot
 
-Switchframe provides a common `promote` operation that any suite can invoke on development source. Give it one resolved `dev` revision and an output folder. Its output is install-ready without the dev checkout. The producer may use that folder directly or commit its contents to `main`. A new commit on `dev` alone does not change `main`; publishing promotion output need not rewrite branch history or reproduce that output with a second build.
+Switchframe provides a common `promote` operation that any suite can invoke on development source. Give it one resolved `dev` revision and an output folder. Its output is install-ready without the dev checkout. The producer may use that folder directly or commit its contents to a release channel. A new commit on `dev` alone does not change a release channel; publishing promotion output need not rewrite branch history or reproduce that output with a second build.
+
+**Two-track release train (`current` and `stable`).** Both Switchframe and managed suites support two release tracks delivered through the exact same immutable slot mechanism with no extra updaters:
+- **`current`:** Promoted automatically from validated `dev` for dogfood and pilot installations.
+- **`stable`:** Cut on a calm weekly cadence (plus qualified hotfixes) from a soaked `current` revision for everyday installations.
 
 | Suite target | Source selected locally | Install from |
 |---|---|---|
-| Follow `main` | Current upstream `main` | The checkout directly |
-| Pin from `main` | Exact main-lane commit | The checkout directly |
+| Follow `stable` or `current` (or `main`) | Current upstream release track | The checkout directly |
+| Pin from a release track | Exact promoted commit | The checkout directly |
 | Follow `dev` | A per-suite staging folder on this machine | The complete footprint a user or agent publishes there, on their cadence |
 | Pin from `dev` | A staging folder for the requested dev commit | The footprint prepared there by the user or agent; a pin change does not reuse an old target's staging folder |
 
@@ -41,7 +45,11 @@ By default, installation writes the invoking user's files and every command, sch
 
 **Short, flat suite roots outside the Switchframe folder (Windows `MAX_PATH` hygiene).** To keep Windows `MAX_PATH` safe without forcing global registry or OS policy changes, Switchframe does **not** nest managed suites inside the `switchframe` folder. Each managed suite gets its own short directory directly under the user-local app data root (such as `%LOCALAPPDATA%\<suiteId>\` on Windows, or an operator-configured `installRoot`), with compact internal segments. Shared content-addressed artifact blobs and deduplicated prepared environments also live under short sibling directories (such as `%LOCALAPPDATA%\.aperture\`).
 
-**Host runtime and `PATH` restraint.** Developer machines carry pre-installed runtimes (such as Python 3.9) and carefully configured `PATH` values. Switchframe registers only its own stable outer suite binstub directories on `PATH` (once, without duplication) and isolates suite runtimes inside Switchframe-managed footprints—never replacing host runtimes and never forcing other apps or agents to mutate `PATH` or environment variables when invoking suite tools.
+**Host runtime, zero-dependency suites, and `PATH` restraint.** Developer machines carry pre-installed runtimes and carefully configured `PATH` values. Switchframe registers only its own stable outer suite binstub directories on `PATH` (once, without duplication) and isolates its bundled runtime inside Switchframe-managed footprints—never replacing host runtimes and never forcing other apps or agents to mutate `PATH` or environment variables when invoking suite tools. Host-native suites stay strictly **zero-dependency** (inspectable scripts on the bundled signed runtime or single self-contained binaries); heavy language runtimes, Python virtual environments, and npm package trees belong in OCI containers, not host-side package provisioning.
+
+**Cross-release runtime state contract.** Every Switchframe-owned persisted JSON record (`config.json`, `current.json`, `current-manager.json`, `gates.json`, `local-overrides.json`, peer heartbeats) carries an explicit `schemaVersion`. Within a schema version, readers validate known fields, tolerate unknown fields at every object level, and preserve them on read/modify/write; unknown fields never grant authority or enable features an older reader does not understand. Release `N` must read both `N-1` and `N+1` records cleanly, guarded in CI by checked-in fixtures. A breaking state change requires a `schemaVersion` bump, an atomic backed-up migration under the single-flight lock, and a **pre-selection rollback refusal** naming the affected records and backup recovery path. Rollback selects a prior immutable slot—never accumulating per-bugfix legacy-behavior environment variable flags.
+
+**Guard real harm only.** Every refusal or check must name the concrete harm it prevents (acting on the wrong installation, executing unverified bytes, crossing OS user boundaries, or deleting unowned files). Prefer running the operation and reporting the native failure cause over chains of brittle preemptive assertions.
 
 **Atomic whole-suite install with config-driven app self-election.** Switchframe installs and selects complete suites atomically—keeping packaging, verification, and rollback simple with no partial-suite install states. Individual apps and services within a suite elect whether to run or stay dormant based on layered machine/harness/knowledge-repo configuration; changing which **suites** are enrolled on a machine is reconciled cleanly at the Switchframe layer.
 
