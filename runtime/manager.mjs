@@ -753,8 +753,8 @@ function registerFallbackNoUacTask(root, taskName, cadenceMinutes, nodeExe, task
     [pscustomobject]@{ registered = $true; taskName = $taskName; taskMode = '${taskMode}'; runLevel = 'Limited'; logonType = 'Interactive'; mode = 'fallback-no-uac'; state = 'Ready' } | ConvertTo-Json -Compress
   `;
   const enc = Buffer.from(script, 'utf16le').toString('base64');
-  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
-    env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 45000,
+  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-EncodedCommand', enc], {
+    env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 45000,
   });
   if (r.error || r.status !== 0) {
     throw new Error(`Fallback non-UAC task registration failed (${r.error?.code ?? r.status}): ${(r.stderr || r.error?.message || '').trim()}`);
@@ -769,8 +769,8 @@ function registerWindowsTask(root, taskName, cadenceMinutes, nodeExe, { taskMode
   if (process.platform !== 'win32') return { registered: false, reason: 'non-windows' };
   const script = buildWindowsTaskScript(root, taskName, cadenceMinutes, nodeExe, taskMode);
   const enc = Buffer.from(script, 'utf16le').toString('base64');
-  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
-    env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 45000,
+  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-EncodedCommand', enc], {
+    env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 45000,
   });
   if (!r.error && r.status === 0) {
     return JSON.parse(r.stdout.trim());
@@ -783,8 +783,8 @@ function registerWindowsTask(root, taskName, cadenceMinutes, nodeExe, { taskMode
     const uacScript = `${script.replace(/\[pscustomobject\].*$/mu, '')}\n[pscustomobject]@{ registered = $true; taskName = $taskName; taskMode = '${taskMode}'; runLevel = 'Limited'; logonType = 'Interactive'; uacUsed = $true; state = 'Ready' } | ConvertTo-Json -Compress | Set-Content -LiteralPath '${markerPath.replaceAll("'", "''")}' -Encoding UTF8\n`;
     const uacEnc = Buffer.from(uacScript, 'utf16le').toString('base64');
     const launcher = `Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand','${uacEnc}')`;
-    const u = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', launcher], {
-      env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
+    const u = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-Command', launcher], {
+      env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
     });
     if (!u.error && u.status === 0 && existsSync(markerPath)) {
       try {
@@ -2325,7 +2325,7 @@ export async function doctor(rootInput) {
   let taskInfo = { checked: false };
   if (process.platform === 'win32') {
     const q = spawnSync('schtasks.exe', ['/Query', '/TN', cfg.taskName, '/FO', 'LIST'], {
-      env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000,
+      env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000,
     });
     const statusMatch = /^Status:\s+(.+)$/mu.exec(q.stdout || '');
     taskInfo = { checked: true, name: cfg.taskName, registered: !q.error && q.status === 0, state: statusMatch ? statusMatch[1].trim() : null };
@@ -2695,8 +2695,8 @@ function launchViaWmi(commandLine) {
     [pscustomobject]@{ pid = [int]$res.ProcessId; returnValue = [int]$res.ReturnValue } | ConvertTo-Json -Compress
   `;
   const enc = Buffer.from(script, 'utf16le').toString('base64');
-  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
-    env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 45000,
+  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-EncodedCommand', enc], {
+    env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 45000,
   });
   if (r.error || r.status !== 0) throw new Error(`WMI launch failed: ${(r.stderr || r.error?.message || '').trim()}`);
   return JSON.parse(r.stdout.trim());
@@ -3718,8 +3718,8 @@ export function startResidentApp(rootInput, suiteId) {
     [pscustomobject]@{ pid = [int]$res.ProcessId; returnValue = [int]$res.ReturnValue } | ConvertTo-Json -Compress
   `;
   const enc = Buffer.from(script, 'utf16le').toString('base64');
-  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
-    env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 60000,
+  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-EncodedCommand', enc], {
+    env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 60000,
   });
   if (r.error || r.status !== 0) {
     const detail = (r.error?.message || r.stderr || r.stdout || `exit ${r.status}`).trim();
