@@ -4,7 +4,7 @@ This file guides automated (Copilot) and human pull-request reviews for `apertur
 
 ## 1. Branch & governance checks
 
-- **Target branch:** Flag any human/feature PR targeting `main`, `current`, or `stable` directly. Routine changes must target `dev`; release tracks (`current` / `main` and weekly/hotfix `stable`) are promoted automatically by `.github/workflows/validate-and-promote.yml`.
+- **Target branch:** Flag any human/feature PR targeting `main` (or any future `current`/`stable` release track branch) directly. Routine changes must target `dev`; `.github/workflows/validate-and-promote.yml` currently promotes validated `dev` commits to `main` (the two-track `current`/`stable` release train is defined as target intent in `visions/` until its promotion automation is added).
 - **Workflow & CODEOWNERS lockdown:** Changes to `.github/workflows/`, `.github/actions/`, or `.github/CODEOWNERS` are restricted to `@ThomasMichon`.
 
 ## 2. Guard fiercely against over-engineering & guard real harm only
@@ -24,7 +24,7 @@ Push every change toward **simplicity, clarity, and minimal moving parts**:
 
 ## 4. Protect performance, CI, and resource budgets
 
-- **Hard operational ceilings (tracked in `budgets.json`):** Flag any change that threatens:
+- **Hard operational ceilings (matching `visions/README.md`):** Flag any change that threatens:
   - CI wall-clock **≤ 3 min per OS** (if tests grow slow, consolidate or delete slow tests instead of raising budgets)
   - CLI cold startup **≤ 150 ms**
   - Idle Supervisor **≤ 100 MiB RSS**, **≤ 1% of 1 CPU core** (600 ms/min), and **≤ 1 MiB retained heap growth** across 50 maintenance cycles
