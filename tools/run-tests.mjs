@@ -131,6 +131,9 @@ function measureCliStartup(env, sandboxRoot, runs = 3) {
 }
 
 function runInContainer(opts) {
+  if (opts.report) {
+    throw new Error('--report is not supported with --tier container (read-only workspace mount)');
+  }
   const args = [
     'run', '--rm', '--network=none',
     '-v', `${REPO_ROOT}:/workspace:ro`,
@@ -156,8 +159,8 @@ async function main() {
     runInContainer(opts);
     return;
   }
-  if (opts.tier !== 'unit' && opts.tier !== 'os-boundary') {
-    throw new Error(`Unsupported --tier "${opts.tier}" (expected: unit | container | os-boundary)`);
+  if (opts.tier !== 'unit' && opts.tier !== 'os-boundary' && opts.tier !== 'all') {
+    throw new Error(`Unsupported --tier "${opts.tier}" (expected: unit | container | os-boundary | all)`);
   }
 
   const budgets = JSON.parse(readFileSync(join(REPO_ROOT, 'budgets.json'), 'utf8'));
@@ -169,8 +172,10 @@ async function main() {
   try {
     const leafCases = [];
     const suiteFailures = [];
+    const runUnit = opts.tier === 'unit' || opts.tier === 'all';
+    const runOsBoundary = opts.tier === 'os-boundary' || opts.tier === 'all';
 
-    if (opts.tier === 'unit') {
+    if (runUnit) {
       leafCases.push(runSubprocessCheck('public hygiene lint', 'tools/hygiene-lint.mjs', [HYGIENE_SCRIPT], sandboxEnv, 15000));
       const runtimeFiles = readdirSync(join(REPO_ROOT, 'runtime')).filter(f => f.endsWith('.mjs')).sort();
       for (const rf of runtimeFiles) {
@@ -181,10 +186,27 @@ async function main() {
       Object.assign(process.env, sandboxEnv);
 
       const expectedFiles = new Map(UNIT_FILES.map(f => [relative(REPO_ROOT, f).replaceAll('\\', '/'), 0]));
+      const activeStacks = new Map();
       const stream = runNodeTests({ files: UNIT_FILES, timeout: budgets.suiteMaxMs });
       for await (const ev of stream) {
-        if (ev.type === 'test:pass' || ev.type === 'test:fail') {
-          const isSuite = ev.data.details?.type === 'suite';
+        if (ev.type === 'test:start') {
+          const fKey = ev.data.file || '(unknown)';
+          const stack = activeStacks.get(fKey) || [];
+          const top = stack[stack.length - 1];
+          if (top && ev.data.nesting > top.nesting) top.hasSubtests = true;
+          stack.push({ name: ev.data.name, nesting: ev.data.nesting, hasSubtests: false });
+          activeStacks.set(fKey, stack);
+        } else if (ev.type === 'test:pass' || ev.type === 'test:fail') {
+          const fKey = ev.data.file || '(unknown)';
+          const stack = activeStacks.get(fKey) || [];
+          let entry = null;
+          for (let idx = stack.length - 1; idx >= 0; idx--) {
+            if (stack[idx].name === ev.data.name && stack[idx].nesting === ev.data.nesting) {
+              entry = stack.splice(idx, 1)[0];
+              break;
+            }
+          }
+          const isSuite = ev.data.details?.type === 'suite' || Boolean(entry?.hasSubtests);
           const isFileWrapper = ev.data.file && ev.data.name === ev.data.file;
           const ms = Number((ev.data.details?.duration_ms ?? 0).toFixed(2));
           const fileRel = ev.data.file ? relative(REPO_ROOT, ev.data.file).replaceAll('\\', '/') : '(unknown)';
@@ -212,12 +234,17 @@ async function main() {
       for (const [fRel, count] of expectedFiles.entries()) {
         if (count === 0) suiteFailures.push({ name: fRel, file: fRel, error: 'executed 0 real non-skipped leaf tests' });
       }
-    } else {
-      // OS-boundary tier: runs real Windows qualification suites against an isolated temp directory.
+    }
+
+    if (runOsBoundary) {
+      // OS-boundary tier: runs real Windows qualification suites directly inside --temp-root
+      // (avoiding extra nested directories that push schtasks /TR over Windows' 261-char limit).
       // Omit subprocess hard-kill timeout so child finally blocks always unregister Scheduled Tasks;
       // post-exit osBoundaryTestMaxMs budget and CI job timeout-minutes enforce bounds.
-      leafCases.push(runSubprocessCheck('public hygiene lint', 'tools/hygiene-lint.mjs', [HYGIENE_SCRIPT], savedEnv, 15000, 'unit'));
-      const qualDir = join(sandboxRoot, 'qual');
+      if (!runUnit) {
+        leafCases.push(runSubprocessCheck('public hygiene lint', 'tools/hygiene-lint.mjs', [HYGIENE_SCRIPT], savedEnv, 15000, 'unit'));
+      }
+      const qualDir = opts.tempRoot ? resolve(opts.tempRoot) : sandboxRoot;
       mkdirSync(qualDir, { recursive: true });
       for (const f of OS_BOUNDARY_FILES) {
         const rel = relative(REPO_ROOT, f).replaceAll('\\', '/');
@@ -225,8 +252,8 @@ async function main() {
       }
     }
 
+    const startup = (runUnit && !opts.skipStartup) ? measureCliStartup(sandboxEnv, sandboxRoot, 3) : null;
     const totalMs = Number((performance.now() - startedAt).toFixed(2));
-    const startup = (opts.tier === 'unit' && !opts.skipStartup) ? measureCliStartup(sandboxEnv, sandboxRoot, 3) : null;
     const startupLimit = budgets.cliStartupMaxMs?.[process.platform] ?? 400;
     const osBoundaryMax = budgets.osBoundaryTestMaxMs ?? 90000;
 

@@ -56,7 +56,7 @@ By default, installation writes the invoking user's files and every command, sch
 **Explicit sequenced gates for disruptive or elevated updates.** Most updates (routine suite slots, bug fixes, non-disruptive refreshes) apply automatically with no user prompt. On-machine updates that require Windows UAC (or elevated host privileges), alter a machine's enrolled loadout, or risk shutting down or disrupting active work sit behind **explicit, sequenced gates**. Downstream work accumulates cleanly behind the gate without being lost; an authorized agent (when available) or the user running a single release command executes the gate in order and releases everything accumulated behind it.
 
 **End-to-end performance and resource budgets.** Switchframe and every compatible suite must meet strict operational ceilings so busy fleet machines never time out or suffer memory-induced process-spawn cancellations:
-- **CLI cold startup:** ≤ 150 ms.
+- **CLI startup:** ≤ 150 ms on Linux/macOS (≤ 400 ms on Windows, reflecting Windows Node process spawn overhead).
 - **Idle Supervisor footprint:** ≤ 100 MiB RSS, ≤ 1% of 1 CPU core (600 ms/min), and ≤ 1 MiB retained heap growth across 50 maintenance cycles.
 - **No-op check:** ≤ 5 seconds (hard ceiling 10 s; target < 1 s).
 - **Download / acquire:** **≤ 5 minutes** hard ceiling (warm-cache target < 15 s), using shallow single-ref Git fetches (`--no-tags`), streaming downloads, and a SHA-256 local blob cache.

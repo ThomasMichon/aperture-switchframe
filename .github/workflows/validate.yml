@@ -30,11 +30,9 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Install uv-managed Python 3.11
         run: uv python install 3.11
-      - name: Run timed unit suite & startup checks on Windows
-        run: node tools/run-tests.mjs --tier unit --ci
-      - name: Run Windows OS-boundary qualification suites
+      - name: Run combined Windows unit, startup & OS-boundary qualification suites
         shell: pwsh
         run: |
           $tmp = Join-Path $env:RUNNER_TEMP "sf-ci"
           New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-          node tools/run-tests.mjs --tier os-boundary --temp-root $tmp --ci
+          node tools/run-tests.mjs --tier all --temp-root $tmp --ci
