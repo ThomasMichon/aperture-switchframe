@@ -3025,6 +3025,12 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   }
 
   function spawnServicePeer(suiteId, suiteDir, snap, app, state) {
+    // Re-verify committed loadout eligibility in the shared spawn path so deferred restarts
+    // (pending crash-backoff retries or restart-service retirement callbacks) cannot bypass it.
+    if (!shouldAllowCommittedServiceLaunch(readCommittedLoadoutSafe(), suiteId, snap.revision)) {
+      state.pendingRelaunch = null;
+      return;
+    }
     // Wait until any retiring peer finishes exiting before spawning a replacement so two instances never overlap.
     if (state.retiringPid && isProcessAlive(state.retiringPid)) {
       state.pendingRelaunch = { suiteId, suiteDir, appId: app.id };
