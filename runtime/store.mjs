@@ -1231,7 +1231,13 @@ export function resolveEffectiveLoadout({
         harnessSnap = suiteSnapshots[boundHarnessId] !== undefined
           ? suiteSnapshots[boundHarnessId]
           : readInstalledSuiteSlot(resolveSuiteDir(root, boundHarnessId, policies[boundHarnessId]));
-      } catch { /* Fault-isolate an unreadable bound harness slot. */ }
+      } catch (err) {
+        // Fail closed for dependent targets when their bound harness overlay is unreadable so
+        // a corrupt harness never strips an `enabled: false` gate and starts disabled services.
+        delete suites[sid];
+        skippedSuites[sid] = `Bound harness "${boundHarnessId}" unreadable: ${err?.message || String(err)}`;
+        continue;
+      }
     }
     const harnessOverlayForSuite = harnessSnap?.configOverlays?.[sid] || {};
 

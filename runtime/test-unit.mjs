@@ -227,13 +227,18 @@ describe('switchframe pure unit contracts', () => {
       suites: {
         'legacy-py': { mode: 'git-main', installRoot: brokenDir },
         'healthy-node': { mode: 'git-main', installRoot: okDir },
+        'bound-target': { mode: 'git-main', installRoot: okDir },
       },
-      harnessOverlays: {},
+      harnessOverlays: {
+        'bound-target': 'legacy-py',
+      },
     };
     const snap = resolveEffectiveLoadout({ root: sfRoot, cfg });
-    assert.ok(snap.suites['healthy-node'], 'Healthy suite must still publish in effective loadout');
+    assert.ok(snap.suites['healthy-node'], 'Independent healthy suite must still publish in effective loadout');
     assert.equal(snap.suites['healthy-node'].generation, 2);
     assert.equal(snap.suites['legacy-py'], undefined);
     assert.match(snap.skippedSuites['legacy-py'], /Unsupported host app runtime "python"/u);
+    assert.equal(snap.suites['bound-target'], undefined, 'Dependent target must defer when its bound harness overlay is unreadable');
+    assert.match(snap.skippedSuites['bound-target'], /Bound harness "legacy-py" unreadable/u);
   });
 });
