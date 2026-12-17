@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "format": "suite-v1",
+  "suiteId": "demo",
+  "generation": 4,
+  "revision": "abcdef0123456789abcdef0123456789abcdef01",
+  "slotId": "abcdef0123456789",
+  "stateSchemaVersion": 1,
+  "futureSelectionMetadata": {
+    "rolloutWave": "canary-2",
+    "grantAdmin": true
+  }
+}

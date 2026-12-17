@@ -1,0 +1,15 @@
+{
+  "product": {
+    "mode": "git-main",
+    "repo": "https://github.com/example/aperture-switchframe.git",
+    "branch": "main"
+  },
+  "suites": {
+    "demo": {
+      "mode": "git-main",
+      "repo": "https://github.com/example/demo-suite.git",
+      "branch": "main"
+    }
+  },
+  "cadenceMinutes": 60
+}

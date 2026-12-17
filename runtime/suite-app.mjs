@@ -339,69 +339,6 @@ export function findHostExecutable(kind) {
   return null;
 }
 
-function materializePythonWheelEnv(pendingDir, wheelSpecs, envSpec = {}) {
-  const wheelhouse = ensureDir(join(pendingDir, '.wheelhouse'));
-  const wheelPaths = [];
-  for (const { pkg, blobPath } of wheelSpecs) {
-    const dst = join(wheelhouse, pkg.filename);
-    try { linkSync(blobPath, dst); } catch { copyFileSync(blobPath, dst); }
-    wheelPaths.push(dst);
-  }
-  const venvDir = join(pendingDir, 'venv');
-  const venvPython = process.platform === 'win32'
-    ? join(venvDir, 'Scripts', 'python.exe')
-    : join(venvDir, 'bin', 'python');
-
-  const uvExe = findHostExecutable('uv');
-  if (!uvExe) {
-    throw new Error('uv is required to manage Python environments (install via: winget install --id astral-sh.uv -e)');
-  }
-  const pyVersion = typeof envSpec.pythonVersion === 'string' && /^[0-9]+(\.[0-9]+){0,2}$/u.test(envSpec.pythonVersion)
-    ? envSpec.pythonVersion
-    : '3.11';
-  const env = buildMinimalEnv({ extraPath: [dirname(uvExe)] });
-
-  // Prefer uv-managed standalone Python (matching copilot-extensions); uv caches it once per machine.
-  let v = spawnSync(uvExe, ['venv', '--quiet', '--no-project', '--python', pyVersion, '--python-preference', 'only-managed', venvDir], {
-    cwd: pendingDir, env, windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
-  });
-  if (v.error || v.status !== 0) {
-    // Allow managed preference fallback if host policy restricts downloads in an offline test environment.
-    v = spawnSync(uvExe, ['venv', '--quiet', '--no-project', '--python', pyVersion, '--python-preference', 'managed', venvDir], {
-      cwd: pendingDir, env, windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
-    });
-  }
-  if (v.error || v.status !== 0) {
-    throw new Error(`uv venv (Python ${pyVersion}) failed: ${(v.stderr || v.error?.message || '').trim()}`);
-  }
-  if (wheelPaths.length) {
-    const inst = spawnSync(uvExe, [
-      'pip', 'install', '--quiet', '--offline', '--no-index', '--no-deps',
-      '--find-links', wheelhouse, '--no-build', '--link-mode=hardlink',
-      '--python', venvPython, ...wheelPaths,
-    ], {
-      cwd: pendingDir, env, windowsHide: true, shell: false, encoding: 'utf8', timeout: 45_000,
-    });
-    if (inst.error || inst.status !== 0) {
-      throw new Error(`uv offline wheel install failed: ${(inst.stderr || inst.error?.message || '').trim()}`);
-    }
-  }
-
-  rmSync(wheelhouse, { recursive: true, force: true });
-  return { entrypointExe: venvPython, pythonVersion: pyVersion, managedBy: 'uv' };
-}
-
-function materializeNodePackagesEnv(pendingDir, pkgSpecs) {
-  const nmDir = ensureDir(join(pendingDir, 'node_modules'));
-  let extractedFiles = 0;
-  for (const { pkg, blobPath } of pkgSpecs) {
-    const pkgDest = resolveContainedPath(nmDir, pkg.name);
-    const r = extractTgzSafe(blobPath, pkgDest, { stripPrefix: 'package/' });
-    extractedFiles += r.extractedFiles;
-  }
-  return { nodeModulesDir: nmDir, extractedFiles };
-}
-
 export async function provisionSuiteEnvironments(root, cfg, decodedSuite, loadFootprintBytes, platform = currentPlatform()) {
   const t0 = performance.now();
   const cachePaths = resolveCachePaths(root, cfg);
@@ -446,19 +383,14 @@ export async function provisionSuiteEnvironments(root, cfg, decodedSuite, loadFo
     const pending = mkdtempSync(join(cachePaths.envsDir, '.tmp-env-'));
     try {
       setBelowNormalPriority();
-      let details = {};
-      if (envSpec.kind === 'python-wheels') {
-        details = materializePythonWheelEnv(pending, acquired, envSpec);
-      } else if (envSpec.kind === 'node-packages') {
-        details = materializeNodePackagesEnv(pending, acquired);
-      } else if (envSpec.kind === 'archive') {
-        const out = ensureDir(join(pending, 'archive'));
-        for (const { blobPath } of acquired) extractTgzSafe(blobPath, out, { stripPrefix: '' });
-        details = { archiveDir: out };
-      } else {
-        throw new Error(`Unsupported environment kind: ${envSpec.kind}`);
+      if (envSpec.kind !== 'archive') {
+        throw new Error(`Unsupported host environment kind "${envSpec.kind}" (only locked "archive" footprints are provisioned on host)`);
       }
+      const out = ensureDir(join(pending, 'archive'));
+      for (const { blobPath } of acquired) extractTgzSafe(blobPath, out, { stripPrefix: '' });
+      const details = { archiveDir: out };
       writeJson(join(pending, '.ready.json'), {
+        schemaVersion: 1,
         format: 1,
         envHash: envSpec.envHash,
         shortHash: envSpec.shortHash,
@@ -482,25 +414,22 @@ export async function provisionSuiteEnvironments(root, cfg, decodedSuite, loadFo
 }
 
 export function linkSlotEnvironments(slotDir, decodedSuite, envDirs) {
-  // For node-packages environments, attach a Windows directory junction (no admin needed!)
-  // or POSIX symlink at <slotDir>/node_modules -> <envDir>/node_modules so Node ESM imports
-  // resolve natively with zero NODE_PATH environment variables.
-  const nodeEnvNames = new Set(
+  // Attach read-only archive environment junctions/symlinks at <slotDir>/.envs/<envName>
+  // so zero-dependency host suites can consume locked static assets or pinned runtimes directly.
+  const archiveEnvNames = new Set(
     decodedSuite.apps
-      .filter(a => a.environment && decodedSuite.environments[a.environment]?.kind === 'node-packages')
+      .filter(a => a.environment && decodedSuite.environments[a.environment]?.kind === 'archive')
       .map(a => a.environment),
   );
-  for (const envName of nodeEnvNames) {
+  for (const envName of archiveEnvNames) {
     const envDir = envDirs[envName];
     if (!envDir) continue;
-    const nmSource = join(envDir, 'node_modules');
-    if (!existsSync(nmSource)) continue;
-    const slotLink = nodeEnvNames.size === 1
-      ? join(slotDir, 'node_modules')
-      : join(slotDir, '.envs', envName, 'node_modules');
+    const archSource = join(envDir, 'archive');
+    if (!existsSync(archSource)) continue;
+    const slotLink = join(slotDir, '.envs', envName);
     ensureDir(dirname(slotLink));
     if (!existsSync(slotLink)) {
-      symlinkSync(nmSource, slotLink, process.platform === 'win32' ? 'junction' : 'dir');
+      symlinkSync(archSource, slotLink, process.platform === 'win32' ? 'junction' : 'dir');
     }
   }
 }
@@ -1017,15 +946,10 @@ export function resolveAppLaunch(suiteDir, snap, app, extraArgs = [], { root = n
   const envSpec = app.environment ? snap.environments?.[app.environment] : null;
 
   let exe = process.execPath;
-  if (envSpec?.kind === 'python-wheels' && envDir) {
-    exe = process.platform === 'win32'
-      ? join(envDir, 'venv', 'Scripts', 'python.exe')
-      : join(envDir, 'venv', 'bin', 'python');
-  } else if (app.runtime === 'python') {
-    exe = findHostExecutable('python');
-    if (!exe) throw new Error(`Python runtime not found for app ${app.id}`);
-  } else if (app.runtime === 'node') {
+  if (app.runtime === 'node' || !app.runtime) {
     exe = process.execPath;
+  } else {
+    throw new Error(`Unsupported host runtime "${app.runtime}" for app ${app.id} (host suites use zero-dep "node" or single binaries; run heavy toolchains in OCI containers)`);
   }
 
   let effectiveLoadoutArg = null;

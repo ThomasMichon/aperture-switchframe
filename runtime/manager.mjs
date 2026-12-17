@@ -12,11 +12,11 @@ import {
 } from './git.mjs';
 import {
   CATALOG_LIMIT, DEFAULT_CONFIG_POLL_MS, FILE_LIMIT, MANAGER_FEATURES, MANIFEST_LIMIT, STAGE_BUDGETS,
-  activeSuitePolicies, assertSafeRelPath, buildMinimalEnv, checkCatalogNames, currentPlatform,
+  activeSuitePolicies, assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, checkCatalogNames, currentPlatform,
   decodeCatalog, decodeFootprint, decodeLocalOverrides, decodeSuiteManifest, decodeTrackedLoadout,
   defaultRoot, defaultSuiteInstallRoot, digest, ensureDir, installImmutableSlot, isProcessAlive,
-  loadoutDir, loadoutPointerPath, localOverridesPath, normalizeLocalPath, publishEffectiveLoadout,
-  readEffectiveLoadout, readInstalledSuiteSlot, readJson, readRegular, replaceFile,
+  loadoutDir, loadoutPointerPath, localOverridesPath, mergeVersionedState, normalizeLocalPath, publishEffectiveLoadout,
+  readEffectiveLoadout, readInstalledSuiteSlot, readJson, readRegular, readVersionedState, replaceFile,
   resolveCachePaths, resolveContainedPath, resolveEffectiveLoadout, resolveSuiteDir,
   setBelowNormalPriority, supervisorPipePath, verifyManagerSlot, withSingleFlightLock,
   withSingleFlightLockSync, writeJson,
@@ -701,7 +701,7 @@ function stageManagerFiles(root, versionId, commit, filesMap) {
 }
 
 export function selfCheck(root) {
-  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
   const probePath = join(root, `.selfcheck-${process.pid}.json`);
   const nonce = `${process.pid}-${Date.now()}`;
   try {
@@ -714,86 +714,181 @@ export function selfCheck(root) {
   return { event: 'self-check-ok', suites: Object.keys(cfg.suites), cadenceMinutes: cfg.cadenceMinutes, features: [...MANAGER_FEATURES] };
 }
 
-function buildWindowsTaskScript(root, taskName, cadenceMinutes, nodeExe, taskMode) {
-  const dispatch = join(root, 'bin', 'dispatch.mjs');
-  const commandArg = taskMode === 'reconcile' ? 'reconcile' : 'supervisor';
-  const execLimit = taskMode === 'reconcile' ? '(New-TimeSpan -Minutes 5)' : '(New-TimeSpan -Days 0)';
-  const watchdogMins = taskMode === 'reconcile' ? cadenceMinutes : 30;
-  return `
-    $ErrorActionPreference = 'Stop'
-    $ProgressPreference = 'SilentlyContinue'
-    $taskName = '${taskName}'
-    $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless "${nodeExe}" "${dispatch}" ${commandArg}'
-    $tRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(${watchdogMins}) -RepetitionInterval (New-TimeSpan -Minutes ${watchdogMins}) -RepetitionDuration (New-TimeSpan -Days 365)
-    $tLogon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ${execLimit} -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    $settings.Priority = 4
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($tRepeat, $tLogon) -Settings $settings -Principal $principal -Force | Out-Null
-    [pscustomobject]@{ registered = $true; taskName = $taskName; taskMode = '${taskMode}'; runLevel = 'Limited'; logonType = 'Interactive'; state = 'Ready' } | ConvertTo-Json -Compress
-  `;
+function xmlEscape(s) {
+  return String(s)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+function resolveWindowsTaskUserId() {
+  const user = process.env.USERNAME || '';
+  const dom = process.env.USERDOMAIN || '';
+  return dom && user ? `${dom}\\${user}` : user;
+}
+
+export function buildWindowsTaskXml({
+  command = 'conhost.exe',
+  args,
+  userId = resolveWindowsTaskUserId(),
+  includeRepeat = true,
+  repeatMinutes = 30,
+  includeLogon = true,
+  executionTimeLimit = 'PT0S',
+  restartOnFailure = true,
+  priority = 4,
+}) {
+  const startBoundary = new Date(Date.now() + Math.max(1, repeatMinutes) * 60_000).toISOString().slice(0, 19) + 'Z';
+  const triggers = [];
+  if (includeRepeat) {
+    triggers.push(`    <TimeTrigger>
+      <Repetition>
+        <Interval>PT${Math.max(1, Math.round(repeatMinutes))}M</Interval>
+        <Duration>P365D</Duration>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>${xmlEscape(startBoundary)}</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>`);
+  }
+  if (includeLogon) {
+    triggers.push(`    <LogonTrigger>
+      <Enabled>true</Enabled>${userId ? `\n      <UserId>${xmlEscape(userId)}</UserId>` : ''}
+    </LogonTrigger>`);
+  }
+  const restartBlock = restartOnFailure
+    ? `\n    <RestartOnFailure>\n      <Interval>PT1M</Interval>\n      <Count>3</Count>\n    </RestartOnFailure>`
+    : '';
+  return `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Aperture Switchframe user task</Description>
+  </RegistrationInfo>
+  <Triggers>
+${triggers.join('\n')}
+  </Triggers>
+  <Principals>
+    <Principal id="Author">${userId ? `\n      <UserId>${xmlEscape(userId)}</UserId>` : ''}
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>${xmlEscape(executionTimeLimit)}</ExecutionTimeLimit>
+    <Priority>${priority}</Priority>${restartBlock}
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>${xmlEscape(command)}</Command>
+      <Arguments>${xmlEscape(args)}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+`;
+}
+
+function registerTaskXmlWithSchtasks(root, taskName, xmlContent) {
+  ensureDir(root);
+  const xmlPath = join(root, `.task-${process.pid}-${Date.now().toString(36)}.xml`);
+  // UTF-16LE with BOM is required by schtasks.exe /Create /XML.
+  const bom = Buffer.from([0xff, 0xfe]);
+  writeFileSync(xmlPath, Buffer.concat([bom, Buffer.from(xmlContent, 'utf16le')]));
+  try {
+    return spawnSync('schtasks.exe', ['/Create', '/TN', taskName, '/XML', xmlPath, '/F'], {
+      env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 15000,
+    });
+  } finally {
+    rmSync(xmlPath, { force: true });
+  }
 }
 
 function registerFallbackNoUacTask(root, taskName, cadenceMinutes, nodeExe, taskMode) {
   const dispatch = join(root, 'bin', 'dispatch.mjs');
   const commandArg = taskMode === 'reconcile' ? 'reconcile' : 'supervisor';
   const watchdogMins = taskMode === 'reconcile' ? cadenceMinutes : 30;
-  const cmdLine = `conhost.exe --headless "${nodeExe}" "${dispatch}" ${commandArg}`;
-  const script = `
-    $ErrorActionPreference = 'Stop'
-    $ProgressPreference = 'SilentlyContinue'
-    $taskName = '${taskName}'
-    $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless "${nodeExe}" "${dispatch}" ${commandArg}'
-    $tRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(${watchdogMins}) -RepetitionInterval (New-TimeSpan -Minutes ${watchdogMins}) -RepetitionDuration (New-TimeSpan -Days 365)
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew
-    $settings.Priority = 4
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $tRepeat -Settings $settings -Principal $principal -Force | Out-Null
-    Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name $taskName -Value '${cmdLine.replaceAll("'", "''")}'
-    [pscustomobject]@{ registered = $true; taskName = $taskName; taskMode = '${taskMode}'; runLevel = 'Limited'; logonType = 'Interactive'; mode = 'fallback-no-uac'; state = 'Ready' } | ConvertTo-Json -Compress
-  `;
-  const enc = Buffer.from(script, 'utf16le').toString('base64');
-  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-EncodedCommand', enc], {
-    env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 45000,
+  const taskArgs = `--headless "${nodeExe}" "${dispatch}" ${commandArg}`;
+  const xml = buildWindowsTaskXml({
+    args: taskArgs,
+    includeRepeat: true,
+    repeatMinutes: watchdogMins,
+    includeLogon: false,
+    executionTimeLimit: taskMode === 'reconcile' ? 'PT5M' : 'PT0S',
+    restartOnFailure: false,
+    priority: 4,
   });
+  const r = registerTaskXmlWithSchtasks(root, taskName, xml);
   if (r.error || r.status !== 0) {
-    throw new Error(`Fallback non-UAC task registration failed (${r.error?.code ?? r.status}): ${(r.stderr || r.error?.message || '').trim()}`);
+    throw new Error(`Fallback non-UAC task registration failed (${r.error?.code ?? r.status}): ${(r.stderr || r.stdout || r.error?.message || '').trim()}`);
   }
-  return JSON.parse(r.stdout.trim());
+  const cmdLine = `conhost.exe ${taskArgs}`;
+  const regRes = spawnSync('reg.exe', [
+    'add', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', taskName, '/t', 'REG_SZ', '/d', cmdLine, '/f',
+  ], { env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 5000 });
+  if (regRes.error || regRes.status !== 0) {
+    throw new Error(`Fallback HKCU Run key registration failed (${regRes.error?.code ?? regRes.status}): ${(regRes.stderr || regRes.stdout || regRes.error?.message || '').trim()}`);
+  }
+  return { registered: true, taskName, taskMode, runLevel: 'Limited', logonType: 'Interactive', mode: 'fallback-no-uac', state: 'Ready' };
 }
 
 // Registers ONE non-elevated (RunLevel=Limited, InteractiveToken) Scheduled Task pointing to the
-// stable outer launcher. Only explicit user-invoked bootstrap may prompt UAC once if AtLogOn
-// requires elevation; silent updates never touch this registration and never prompt UAC.
+// stable outer launcher via native schtasks.exe /Create /XML (~100ms, zero PowerShell CIM cold start).
+// Only explicit user-invoked bootstrap may prompt UAC once if AtLogOn requires elevation; silent updates never trigger UAC.
 function registerWindowsTask(root, taskName, cadenceMinutes, nodeExe, { taskMode = 'supervisor', allowUac = true, attended = true } = {}) {
   if (process.platform !== 'win32') return { registered: false, reason: 'non-windows' };
-  const script = buildWindowsTaskScript(root, taskName, cadenceMinutes, nodeExe, taskMode);
-  const enc = Buffer.from(script, 'utf16le').toString('base64');
-  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-EncodedCommand', enc], {
-    env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 45000,
+  const dispatch = join(root, 'bin', 'dispatch.mjs');
+  const commandArg = taskMode === 'reconcile' ? 'reconcile' : 'supervisor';
+  const watchdogMins = taskMode === 'reconcile' ? cadenceMinutes : 30;
+  const xml = buildWindowsTaskXml({
+    args: `--headless "${nodeExe}" "${dispatch}" ${commandArg}`,
+    includeRepeat: true,
+    repeatMinutes: watchdogMins,
+    includeLogon: true,
+    executionTimeLimit: taskMode === 'reconcile' ? 'PT5M' : 'PT0S',
+    restartOnFailure: true,
+    priority: 4,
   });
+  const r = registerTaskXmlWithSchtasks(root, taskName, xml);
   if (!r.error && r.status === 0) {
-    return JSON.parse(r.stdout.trim());
+    return { registered: true, taskName, taskMode, runLevel: 'Limited', logonType: 'Interactive', state: 'Ready' };
   }
-  const errText = (r.stderr || r.error?.message || '').trim();
+  const errText = (r.stderr || r.stdout || r.error?.message || '').trim();
   const isAccessDenied = /access is denied|0x80070005|permission/iu.test(errText);
   if (isAccessDenied && allowUac && attended) {
-    // One-time bounded UAC prompt strictly to register the RunLevel=Limited task.
-    const markerPath = join(root, `.uac-reg-${process.pid}.json`);
-    const uacScript = `${script.replace(/\[pscustomobject\].*$/mu, '')}\n[pscustomobject]@{ registered = $true; taskName = $taskName; taskMode = '${taskMode}'; runLevel = 'Limited'; logonType = 'Interactive'; uacUsed = $true; state = 'Ready' } | ConvertTo-Json -Compress | Set-Content -LiteralPath '${markerPath.replaceAll("'", "''")}' -Encoding UTF8\n`;
-    const uacEnc = Buffer.from(uacScript, 'utf16le').toString('base64');
-    const launcher = `Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -ArgumentList @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand','${uacEnc}')`;
-    const u = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-Command', launcher], {
-      env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
-    });
-    if (!u.error && u.status === 0 && existsSync(markerPath)) {
-      try {
-        const res = readJson(markerPath, 4096);
-        rmSync(markerPath, { force: true });
-        return res;
-      } catch { rmSync(markerPath, { force: true }); }
+    // One-time bounded UAC prompt strictly to register the RunLevel=Limited task via schtasks.exe /XML.
+    const xmlPath = join(root, `.uac-task-${process.pid}.xml`);
+    const bom = Buffer.from([0xff, 0xfe]);
+    writeFileSync(xmlPath, Buffer.concat([bom, Buffer.from(xml, 'utf16le')]));
+    try {
+      const escXml = xmlPath.replaceAll('"', '\\"').replaceAll("'", "''");
+      const escTn = taskName.replaceAll('"', '\\"').replaceAll("'", "''");
+      const argLine = `/Create /TN "${escTn}" /XML "${escXml}" /F`;
+      const launcher = `$p = Start-Process -FilePath 'schtasks.exe' -Verb RunAs -Wait -PassThru -ArgumentList '${argLine}'; exit $p.ExitCode`;
+      const u = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-Command', launcher], {
+        env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
+      });
+      if (!u.error && u.status === 0) {
+        return { registered: true, taskName, taskMode, runLevel: 'Limited', logonType: 'Interactive', uacUsed: true, state: 'Ready' };
+      }
+    } finally {
+      rmSync(xmlPath, { force: true });
     }
-    rmSync(markerPath, { force: true });
   }
   if (isAccessDenied) {
     return registerFallbackNoUacTask(root, taskName, cadenceMinutes, nodeExe, taskMode);
@@ -1218,7 +1313,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
   return withSingleFlightLock(join(root, '.reconcile.lock'), async () => {
     setBelowNormalPriority();
     const totalStart = performance.now();
-    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     recoverPendingReleases(root, cfg);
     const currentManager = readJson(join(root, 'current-manager.json'), 8192);
     const activeVersion = context?.managerVersion ?? currentManager.version;
@@ -1676,7 +1771,7 @@ export async function reconcileUnlocked(rootInput, context, opts) {
 export function gc(rootInput) {
   const root = normalizeLocalPath(rootInput);
   return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
-    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     recoverPendingReleases(root, cfg);
     return runGarbageCollection(root, cfg);
   });
@@ -1685,7 +1780,7 @@ export function gc(rootInput) {
 export async function gcAsync(rootInput, { timeoutMs = 2000 } = {}) {
   const root = normalizeLocalPath(rootInput);
   return await withSingleFlightLock(join(root, '.reconcile.lock'), () => {
-    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     recoverPendingReleases(root, cfg);
     return runGarbageCollection(root, cfg);
   }, { timeoutMs });
@@ -1745,7 +1840,7 @@ export function releaseGates(rootInput, {
 
   const root = normalizeLocalPath(rootInput);
   return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
-    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     recoverPendingReleases(root, cfg);
     const ledger = readGateLedger(root);
     const appliedState = readAppliedLoadoutState(root);
@@ -2162,7 +2257,7 @@ export function releaseGates(rootInput, {
 export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
   const root = normalizeLocalPath(rootInput);
   return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
-    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     recoverPendingReleases(root, cfg);
     const appliedState = readAppliedLoadoutState(root);
     const enrolled = activeSuitePolicies(cfg, appliedState);
@@ -2171,7 +2266,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
     const suiteDir = resolveSuiteDir(root, suiteId, policy);
     const pointerPath = join(suiteDir, 'current.json');
     if (!existsSync(pointerPath)) throw new Error(`Suite ${suiteId} has no current selection to roll back`);
-    const current = readJson(pointerPath, 16384);
+    const current = readVersionedState(pointerPath, { limit: 16384, label: `${suiteId}/current.json` });
     const isV1 = current.format === 'suite-v1' || current.slotLayout === 'v';
     const container = isV1 ? 'v' : 'versions';
     const vDir = join(suiteDir, container);
@@ -2225,7 +2320,12 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
     }
     if (!chosen) throw new Error(`No alternate previously-activated slot available to roll back ${suiteId}`);
 
-    const meta = existsSync(join(chosen.full, 'metadata.json')) ? readJson(join(chosen.full, 'metadata.json'), 32768) : {};
+    const meta = existsSync(join(chosen.full, 'metadata.json')) ? readVersionedState(join(chosen.full, 'metadata.json'), { limit: 32768, label: `${suiteId}/${chosen.name}/metadata.json` }) : {};
+    const targetSuiteRaw = isV1 && existsSync(join(chosen.full, 'suite.json')) ? readJson(join(chosen.full, 'suite.json'), FILE_LIMIT) : {};
+    assertRollbackStateCompatible(current, {
+      stateSchemaVersion: meta.stateSchemaVersion ?? targetSuiteRaw.stateSchemaVersion ?? 1,
+      maxStateSchemaVersion: meta.maxStateSchemaVersion ?? targetSuiteRaw.maxStateSchemaVersion ?? meta.stateSchemaVersion ?? targetSuiteRaw.stateSchemaVersion ?? 1,
+    }, { suiteId });
     const nextGeneration = (Number.isSafeInteger(current.generation) ? current.generation : 1) + 1;
 
     // Verify target slot integrity before flipping current.json!
@@ -2250,8 +2350,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
       revision = decodeFootprint(catBytes, chosen.full).revision;
     }
 
-    const nextPointer = {
-      ...current,
+    const nextPointer = mergeVersionedState(current, {
       generation: nextGeneration,
       ...(isV1 ? { slotId: chosen.name, envDirs: meta.envDirs ?? current.envDirs ?? {} } : {}),
       revision,
@@ -2262,7 +2361,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
       pinCommit: meta.pinCommit ?? null,
       rolledBackFrom: current.revision,
       selectedAt: new Date().toISOString(),
-    };
+    }, { label: `${suiteId}/current.json` });
     writeJson(pointerPath, nextPointer);
     const verified = readInstalledSuiteSlot(suiteDir);
     if (!verified || verified.revision !== revision) throw new Error(`Rollback verification failed for ${suiteId}`);
@@ -2285,30 +2384,20 @@ export async function doctor(rootInput) {
   const root = normalizeLocalPath(rootInput);
   const findings = [];
   const gitExe = 'C:\\Program Files\\Git\\cmd\\git.exe';
-  const uvExe = findHostExecutable('uv');
   const ghExe = findHostExecutable('gh');
-  let uvPy = null;
-  if (uvExe) {
-    const r = spawnSync(uvExe, ['python', 'find', '3.11', '--managed-python'], {
-      env: buildMinimalEnv({ extraPath: [dirname(uvExe)] }), windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000,
-    });
-    if (!r.error && r.status === 0) uvPy = r.stdout.trim();
-  }
   const tools = {
     node: { ok: true, path: process.execPath, version: process.versions.node },
     git: { ok: existsSync(gitExe), path: existsSync(gitExe) ? gitExe : null },
-    uv: { ok: Boolean(uvExe), path: uvExe, managedPython311: uvPy },
     gh: { ok: Boolean(ghExe), path: ghExe, optional: true },
   };
   if (!tools.git.ok) findings.push({ severity: 'error', code: 'git-missing', hint: 'winget install --id Git.Git -e' });
-  if (!tools.uv.ok) findings.push({ severity: 'warn', code: 'uv-missing', hint: 'winget install --id astral-sh.uv -e' });
 
   const cfgPath = join(root, 'config.json');
   if (!existsSync(cfgPath)) {
     findings.push({ severity: 'error', code: 'not-bootstrapped', hint: `No config.json at ${root}` });
     return { healthy: false, checkedAt: new Date().toISOString(), root, tools, findings };
   }
-  const cfg = validateConfig(readJson(cfgPath, FILE_LIMIT));
+  const cfg = validateConfig(readVersionedState(cfgPath, { limit: FILE_LIMIT, label: 'config.json' }));
   const curMgr = readJson(join(root, 'current-manager.json'), 8192);
   let mgrVerified = false;
   try { verifyManagerSlot(curMgr.slotPath); mgrVerified = true; }
@@ -2378,7 +2467,7 @@ export async function doctor(rootInput) {
 // Strictly read-only passive observation: never fetches, installs, or starts an app.
 export function status(rootInput) {
   const root = normalizeLocalPath(rootInput);
-  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
   const currentManager = readJson(join(root, 'current-manager.json'), 8192);
   const lastState = existsSync(join(root, 'state.json')) ? readJson(join(root, 'state.json'), FILE_LIMIT) : null;
   const supPath = join(root, 'runtime', 'supervisor.json');
@@ -3659,7 +3748,7 @@ export const runDaemon = runSupervisor;
 
 export function startSupervisor(rootInput, { localWatchOnly = false, configPollMs = null } = {}) {
   const root = normalizeLocalPath(rootInput);
-  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
   for (const p of [join(root, 'runtime', 'supervisor.json'), join(root, 'daemon.json')]) {
     if (existsSync(p)) {
       try {
@@ -3689,7 +3778,7 @@ export const startDaemon = startSupervisor;
 
 export function startResidentApp(rootInput, suiteId) {
   const root = normalizeLocalPath(rootInput);
-  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
   if (!Object.hasOwn(cfg.suites, suiteId)) throw new Error(`Unknown suite: ${suiteId}`);
   if (process.platform !== 'win32') throw new Error('Resident app launch requires Windows');
   const suiteDir = resolveSuiteDir(root, suiteId, cfg.suites[suiteId]);
@@ -3703,30 +3792,27 @@ export function startResidentApp(rootInput, suiteId) {
   const appTask = `${cfg.taskName}-App-${suiteId}`;
   const dispatch = join(root, 'bin', 'dispatch.mjs');
   const nodeExe = process.execPath;
-  const cmdLine = `conhost.exe --headless "${nodeExe}" "${dispatch}" serve-app --suite "${suiteId}"`;
-  const escapedCmd = cmdLine.replaceAll("'", "''");
-  const script = `
-    $ErrorActionPreference = 'Stop'
-    $taskName = '${appTask}'
-    $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless "${nodeExe}" "${dispatch}" serve-app --suite "${suiteId}"'
-    $tLogon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Days 30) -MultipleInstances IgnoreNew
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $tLogon -Settings $settings -Principal $principal -Force | Out-Null
-    $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${escapedCmd}' }
-    if ($res.ReturnValue -ne 0) { throw "Win32_Process.Create failed with code $($res.ReturnValue)" }
-    [pscustomobject]@{ pid = [int]$res.ProcessId; returnValue = [int]$res.ReturnValue } | ConvertTo-Json -Compress
-  `;
-  const enc = Buffer.from(script, 'utf16le').toString('base64');
-  const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-EncodedCommand', enc], {
-    env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 60000,
+  const xml = buildWindowsTaskXml({
+    args: `--headless "${nodeExe}" "${dispatch}" serve-app --suite "${suiteId}"`,
+    includeRepeat: false,
+    includeLogon: true,
+    executionTimeLimit: 'P30D',
+    restartOnFailure: false,
+    priority: 4,
   });
+  const r = registerTaskXmlWithSchtasks(root, appTask, xml);
   if (r.error || r.status !== 0) {
-    const detail = (r.error?.message || r.stderr || r.stdout || `exit ${r.status}`).trim();
-    throw new Error(`Failed to register and launch resident app task: ${detail}`);
+    const detail = (r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).trim();
+    throw new Error(`Failed to register resident app task: ${detail}`);
   }
-  const launched = JSON.parse(r.stdout.trim());
-  return { started: true, taskName: appTask, suiteId, launcherPid: launched.pid };
+  const runRes = spawnSync('schtasks.exe', ['/Run', '/TN', appTask], {
+    env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 15000,
+  });
+  if (runRes.error || runRes.status !== 0) {
+    const detail = (runRes.stderr || runRes.stdout || runRes.error?.message || `exit ${runRes.status}`).trim();
+    throw new Error(`Failed to launch resident app task: ${detail}`);
+  }
+  return { started: true, taskName: appTask, suiteId };
 }
 
 export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = false } = {}) {
@@ -3749,7 +3835,7 @@ export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = f
   }
 
   if (existsSync(join(root, 'config.json'))) {
-    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     taskResult = unregisterWindowsTask(cfg.taskName);
     let applied = null;
     try { applied = readAppliedLoadoutState(root); } catch {}

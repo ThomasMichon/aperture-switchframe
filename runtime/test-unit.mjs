@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
-import { validateConfig } from './manager.mjs';
+import { buildWindowsTaskXml, validateConfig } from './manager.mjs';
 import {
-  assertSafeRelPath, buildMinimalEnv, decodeLocalOverrides, decodeTrackedLoadout,
-  digest, readJson, resolveContainedPath, resolveEffectiveLoadout, writeJson,
+  assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, decodeLocalOverrides,
+  decodeSuiteManifest, decodeTrackedLoadout, digest, mergeVersionedState, readJson,
+  readVersionedState, resolveContainedPath, resolveEffectiveLoadout, writeJson,
 } from './store.mjs';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const COMPAT_FIXTURES = join(REPO_ROOT, 'fixtures', 'state-compat');
 
 describe('switchframe pure unit contracts', () => {
   const workDir = mkdtempSync(join(tmpdir(), 'sf-unit-'));
@@ -97,5 +102,95 @@ describe('switchframe pure unit contracts', () => {
     });
     assert.equal(eff.apps['suite-a'].svc.enabled, false);
     assert.deepEqual(eff.apps['suite-a'].svc.settings, { base: 1, level: 'debug', region: 'west' });
+  });
+
+  test('cross-release state contract: N-1 legacy read, N+1 unknown-field preservation, and v2 rollback refusal', () => {
+    // 1. N-1 legacy unversioned config reads cleanly as schemaVersion 1.
+    const legacyCfg = readVersionedState(join(COMPAT_FIXTURES, 'n-minus-1-legacy-config.json'));
+    assert.equal(legacyCfg.schemaVersion, 1);
+    const validatedLegacy = validateConfig(legacyCfg);
+    assert.equal(validatedLegacy.cadenceMinutes, 60);
+
+  // 2. N+1 config with unknown fields (top-level AND nested) reads cleanly, never grants authority, and preserves unknown fields on RMW.
+    const futureCfgCopy = join(workDir, 'future-config.json');
+    const futureSrc = readJson(join(COMPAT_FIXTURES, 'n-plus-1-future-config.json'));
+    futureSrc.product = { ...futureSrc.product, futureProductHint: 'keep-me' };
+    writeJson(futureCfgCopy, futureSrc);
+    const futureCfg = readVersionedState(futureCfgCopy);
+    assert.equal(futureCfg.schemaVersion, 1);
+    const validatedFuture = validateConfig(futureCfg);
+    assert.equal(validatedFuture.futureFlag, undefined, 'Unknown N+1 fields must never become active config authority');
+    const mergedCfg = mergeVersionedState(futureCfg, { cadenceMinutes: 120, product: { branch: 'stable' } }, { label: 'config.json' });
+    writeJson(futureCfgCopy, mergedCfg);
+    const rereadCfg = readVersionedState(futureCfgCopy);
+    assert.equal(rereadCfg.cadenceMinutes, 120);
+    assert.equal(rereadCfg.product.branch, 'stable');
+    assert.equal(rereadCfg.product.futureProductHint, 'keep-me', 'Unknown nested N+1 fields must be preserved on RMW');
+    assert.deepEqual(rereadCfg.futureFlag, futureCfg.futureFlag, 'Unknown top-level N+1 fields must be preserved verbatim on RMW');
+
+    // 3. N+1 current.json preserves unknown metadata on RMW.
+    const futureCur = readVersionedState(join(COMPAT_FIXTURES, 'n-plus-1-future-current.json'));
+    const updatedCur = mergeVersionedState(futureCur, { generation: 5 }, { label: 'current.json' });
+    assert.deepEqual(updatedCur.futureSelectionMetadata, futureCur.futureSelectionMetadata);
+
+    // 4. Breaking schemaVersion 2 is refused BEFORE selection/rollback, naming the file.
+    const v2Path = join(COMPAT_FIXTURES, 'breaking-v2-current.json');
+    assert.throws(() => readVersionedState(v2Path, { label: 'demo/current.json' }), /Unsupported schemaVersion 2 in demo\/current\.json/u);
+    const v2Raw = readJson(v2Path);
+    assert.throws(() => assertRollbackStateCompatible(v2Raw, null, { suiteId: 'demo' }), /Refusing rollback for demo before selection/u);
+    assert.throws(
+      () => assertRollbackStateCompatible({ schemaVersion: 1, stateSchemaVersion: 2 }, {}, { suiteId: 'demo' }),
+      /stateSchemaVersion 2, but target slot supports <= 1/u,
+    );
+  });
+
+  test('retired host python-wheels, node-packages, and non-Node runtimes are rejected during manifest decode', () => {
+    const suiteBytes = Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      suiteId: 'bad-suite',
+      manifestDir: 'manifest',
+      release: { version: '1.0.0' },
+      apps: [{ id: 'a', kind: 'command', runtime: 'node', environment: 'deps', entrypoint: 'a.mjs', commands: ['a'] }],
+    }));
+    for (const retiredKind of ['python-wheels', 'node-packages']) {
+      assert.throws(
+        () => decodeSuiteManifest(suiteBytes, rel => {
+          if (rel.includes('manifest/envs/deps.')) {
+            return Buffer.from(JSON.stringify({ kind: retiredKind, packages: [] }));
+          }
+          if (rel === 'manifest/files.json') return Buffer.from(JSON.stringify({ files: { 'a.mjs': '0'.repeat(64) } }));
+          return null;
+        }, 'win32-x64'),
+        new RegExp(`Host-side "${retiredKind}" provisioning is retired`, 'u'),
+      );
+    }
+    const pySuiteBytes = Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      suiteId: 'py-suite',
+      manifestDir: 'manifest',
+      release: { version: '1.0.0' },
+      apps: [{ id: 'py', kind: 'command', runtime: 'python', entrypoint: 'a.py', commands: ['py'] }],
+    }));
+    assert.throws(
+      () => decodeSuiteManifest(pySuiteBytes, rel => (rel === 'manifest/files.json' ? Buffer.from(JSON.stringify({ files: { 'a.py': '0'.repeat(64) } })) : null), 'win32-x64'),
+      /Unsupported host app runtime "python"/u,
+    );
+  });
+
+  test('buildWindowsTaskXml produces LeastPrivilege InteractiveToken Priority-4 XML with safe escaping', () => {
+    const xml = buildWindowsTaskXml({
+      args: '--headless "C:\\Program Files\\node.exe" "C:\\a&b\\dispatch.mjs" supervisor',
+      userId: 'DOMAIN\\alice',
+      repeatMinutes: 30,
+      includeLogon: true,
+      executionTimeLimit: 'PT0S',
+      priority: 4,
+    });
+    assert.match(xml, /<LogonType>InteractiveToken<\/LogonType>/u);
+    assert.match(xml, /<RunLevel>LeastPrivilege<\/RunLevel>/u);
+    assert.match(xml, /<Priority>4<\/Priority>/u);
+    assert.match(xml, /<Command>conhost\.exe<\/Command>/u);
+    assert.match(xml, /C:\\a&amp;b\\dispatch\.mjs/u);
+    assert.match(xml, /<UserId>DOMAIN\\alice<\/UserId>/u);
   });
 });
