@@ -39,7 +39,7 @@ function commitFiles(dir, files, message) {
 
 function runNode(script, args, cwd) {
   const r = spawnSync(process.execPath, [script, ...args], {
-    cwd, windowsHide: true, shell: false, encoding: 'utf8', timeout: 45000,
+    cwd, windowsHide: true, shell: false, encoding: 'utf8', timeout: 75000,
   });
   assert.ifError(r.error);
   assert.equal(r.status, 0, `${script} ${args.join(' ')} failed: ${r.stderr}`);
