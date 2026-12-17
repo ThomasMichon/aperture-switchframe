@@ -3085,6 +3085,8 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         if (shuttingDown || state.launchId !== myLaunchId || state.paused || !state.desiredEnabled || state.activeGen !== gen) return;
         const activePols = currentActivePolicies();
         if (!activePols[suiteId] || !isServiceDesiredEnabled(suiteId, app.id)) return;
+        const lo = readCommittedLoadoutSafe();
+        if (!shouldAllowCommittedServiceLaunch(lo, suiteId, rev)) return;
         try {
           const latest = readInstalledSuiteSlot(suiteDir);
           if (latest && latest.generation === gen && latest.revision === rev) {
@@ -3106,17 +3108,17 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     if (!snap || snap.format !== 'suite-v1') return;
 
     const lo = committedLoadout ?? readCommittedLoadoutSafe();
-    // Fail closed if loadout/current.json exists but failed integrity verification: never launch
-    // new services from suite defaults when the committed loadout cannot be verified!
-    if (lo?.corrupt) return;
-    // When loadout mode is active, defer launching uncommitted suite selections (where suite
-    // current.json has flipped ahead of loadout/current.json, or a newly added baseline suite
-    // has not yet been published into the committed loadout) WITHOUT retiring running services!
-    if (lo?.snapshot) {
-      const committedSuite = lo.snapshot.suites?.[suiteId];
-      if (!committedSuite || committedSuite.revision !== snap.revision) {
-        return;
+    // Fail closed if loadout/current.json exists but failed integrity verification or omits/mismatches
+    // this suite (e.g. skipped because its bound harness overlay was unreadable) — cancel any pending
+    // crash-backoff retry so a deferred/skipped target cannot respawn behind the loadout gate.
+    if (!shouldAllowCommittedServiceLaunch(lo, suiteId, snap.revision)) {
+      for (const [, state] of managedServices.entries()) {
+        if (state.suiteId === suiteId && state.backoffTimer) {
+          clearTimeout(state.backoffTimer);
+          state.backoffTimer = null;
+        }
       }
+      return;
     }
     const activeAppKeys = new Set();
     for (const app of snap.apps) {
@@ -3745,6 +3747,15 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
 }
 
 export const runDaemon = runSupervisor;
+
+export function shouldAllowCommittedServiceLaunch(lo, suiteId, rev) {
+  if (lo?.corrupt) return false;
+  if (lo?.snapshot) {
+    const committedSuite = lo.snapshot.suites?.[suiteId];
+    if (!committedSuite || committedSuite.revision !== rev) return false;
+  }
+  return true;
+}
 
 export function startSupervisor(rootInput, { localWatchOnly = false, configPollMs = null } = {}) {
   const root = normalizeLocalPath(rootInput);

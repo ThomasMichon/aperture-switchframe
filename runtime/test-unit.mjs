@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
-import { buildWindowsTaskXml, validateConfig } from './manager.mjs';
+import { buildWindowsTaskXml, shouldAllowCommittedServiceLaunch, validateConfig } from './manager.mjs';
 import {
   assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, decodeLocalOverrides,
   decodeSuiteManifest, decodeTrackedLoadout, digest, mergeVersionedState, readJson,
@@ -240,5 +240,10 @@ describe('switchframe pure unit contracts', () => {
     assert.match(snap.skippedSuites['legacy-py'], /Unsupported host app runtime "python"/u);
     assert.equal(snap.suites['bound-target'], undefined, 'Dependent target must defer when its bound harness overlay is unreadable');
     assert.match(snap.skippedSuites['bound-target'], /Bound harness "legacy-py" unreadable/u);
+    // Pending crash-retry guard must refuse launching skipped, mismatched, or corrupt-loadout suites.
+    assert.equal(shouldAllowCommittedServiceLaunch({ snapshot: snap }, 'bound-target', okDecoded.revision), false);
+    assert.equal(shouldAllowCommittedServiceLaunch({ snapshot: snap }, 'healthy-node', okDecoded.revision), true);
+    assert.equal(shouldAllowCommittedServiceLaunch({ snapshot: snap }, 'healthy-node', 'f'.repeat(64)), false);
+    assert.equal(shouldAllowCommittedServiceLaunch({ corrupt: true }, 'healthy-node', okDecoded.revision), false);
   });
 });
