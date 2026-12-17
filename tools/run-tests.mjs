@@ -93,6 +93,7 @@ function runSubprocessCheck(name, fileRel, args, env, timeoutMs, tier = 'unit') 
   const spawnOpts = {
     cwd: REPO_ROOT,
     env,
+    stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
     windowsHide: true,
   };
@@ -127,6 +128,7 @@ function measureCliStartup(env, sandboxRoot, runs = 3) {
     const res = spawnSync(process.execPath, [CLI_ENTRY, 'status', '--root', fakeRoot], {
       cwd: REPO_ROOT,
       env,
+      stdio: ['ignore', 'pipe', 'pipe'],
       encoding: 'utf8',
       windowsHide: true,
       timeout: 15000,
