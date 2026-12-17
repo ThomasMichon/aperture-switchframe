@@ -2,7 +2,8 @@ name: Validate
 
 on:
   pull_request:
-    branches: [dev, main]
+    branches: [dev, main, current, stable]
+  workflow_call:
 
 permissions:
   contents: read
@@ -15,16 +16,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Public hygiene lint
-        run: node tools/hygiene-lint.mjs
-      - name: Syntax check runtime modules
-        run: |
-          for f in runtime/*.mjs; do
-            node --check "$f"
-          done
+      - name: Run timed unit suite, hygiene lint, syntax & startup checks
+        run: node tools/run-tests.mjs --tier unit --ci
 
   windows-qualification:
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -33,12 +30,11 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Install uv-managed Python 3.11
         run: uv python install 3.11
-      - name: Public hygiene lint
-        run: node tools/hygiene-lint.mjs
-      - name: Run v1 contracts & pilot runtime qualification
+      - name: Run timed unit suite & startup checks on Windows
+        run: node tools/run-tests.mjs --tier unit --ci
+      - name: Run Windows OS-boundary qualification suites
         shell: pwsh
         run: |
           $tmp = Join-Path $env:RUNNER_TEMP "sf-ci"
           New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-          node runtime/test-pilot-runtime.mjs $tmp
-          node runtime/test-v1-contracts.mjs $tmp
+          node tools/run-tests.mjs --tier os-boundary --temp-root $tmp --ci
