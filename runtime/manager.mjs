@@ -2696,7 +2696,7 @@ function launchViaWmi(commandLine) {
   `;
   const enc = Buffer.from(script, 'utf16le').toString('base64');
   const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
-    env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 20000,
+    env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 45000,
   });
   if (r.error || r.status !== 0) throw new Error(`WMI launch failed: ${(r.stderr || r.error?.message || '').trim()}`);
   return JSON.parse(r.stdout.trim());
@@ -3703,6 +3703,8 @@ export function startResidentApp(rootInput, suiteId) {
   const appTask = `${cfg.taskName}-App-${suiteId}`;
   const dispatch = join(root, 'bin', 'dispatch.mjs');
   const nodeExe = process.execPath;
+  const cmdLine = `conhost.exe --headless "${nodeExe}" "${dispatch}" serve-app --suite "${suiteId}"`;
+  const escapedCmd = cmdLine.replaceAll("'", "''");
   const script = `
     $ErrorActionPreference = 'Stop'
     $taskName = '${appTask}'
@@ -3711,6 +3713,9 @@ export function startResidentApp(rootInput, suiteId) {
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Days 30) -MultipleInstances IgnoreNew
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $tLogon -Settings $settings -Principal $principal -Force | Out-Null
+    $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${escapedCmd}' }
+    if ($res.ReturnValue -ne 0) { throw "Win32_Process.Create failed with code $($res.ReturnValue)" }
+    [pscustomobject]@{ pid = [int]$res.ProcessId; returnValue = [int]$res.ReturnValue } | ConvertTo-Json -Compress
   `;
   const enc = Buffer.from(script, 'utf16le').toString('base64');
   const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
@@ -3718,9 +3723,9 @@ export function startResidentApp(rootInput, suiteId) {
   });
   if (r.error || r.status !== 0) {
     const detail = (r.error?.message || r.stderr || r.stdout || `exit ${r.status}`).trim();
-    throw new Error(`Failed to register resident app task: ${detail}`);
+    throw new Error(`Failed to register and launch resident app task: ${detail}`);
   }
-  const launched = launchViaWmi(`conhost.exe --headless "${nodeExe}" "${dispatch}" serve-app --suite "${suiteId}"`);
+  const launched = JSON.parse(r.stdout.trim());
   return { started: true, taskName: appTask, suiteId, launcherPid: launched.pid };
 }
 
