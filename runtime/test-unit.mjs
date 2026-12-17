@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
-import { buildWindowsTaskXml, validateConfig } from './manager.mjs';
+import { buildWindowsTaskXml, shouldAllowCommittedServiceLaunch, validateConfig } from './manager.mjs';
 import {
   assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, decodeLocalOverrides,
   decodeSuiteManifest, decodeTrackedLoadout, digest, mergeVersionedState, readJson,
@@ -192,5 +192,58 @@ describe('switchframe pure unit contracts', () => {
     assert.match(xml, /<Command>conhost\.exe<\/Command>/u);
     assert.match(xml, /C:\\a&amp;b\\dispatch\.mjs/u);
     assert.match(xml, /<UserId>DOMAIN\\alice<\/UserId>/u);
+  });
+
+  test('resolveEffectiveLoadout fault-isolates invalid or retired suite slots so healthy suites still publish', () => {
+    const sfRoot = join(workDir, 'fault-iso-sf');
+    const brokenDir = join(sfRoot, 'suites', 'legacy-py');
+    const brokenSlot = join(brokenDir, 'v', 'slot-py');
+    mkdirSync(join(brokenSlot, 'manifest'), { recursive: true });
+    writeFileSync(join(brokenDir, 'current.json'), JSON.stringify({
+      format: 'suite-v1', slotLayout: 'v', generation: 1, slotId: 'slot-py', revision: '1'.repeat(64),
+    }));
+    writeFileSync(join(brokenSlot, 'manifest', 'files.json'), JSON.stringify({ files: { 'a.py': '0'.repeat(64) } }));
+    writeFileSync(join(brokenSlot, 'suite.json'), JSON.stringify({
+      schemaVersion: 1, suiteId: 'legacy-py', manifestDir: 'manifest', release: { version: '1.0.0' },
+      apps: [{ id: 'py', kind: 'command', runtime: 'python', entrypoint: 'a.py', commands: ['py'] }],
+    }));
+
+    const okDir = join(sfRoot, 'suites', 'healthy-node');
+    const okSuiteBytes = Buffer.from(JSON.stringify({
+      schemaVersion: 1, suiteId: 'healthy-node', manifestDir: 'manifest', release: { version: '1.0.0' },
+      apps: [{ id: 'svc', kind: 'service', runtime: 'node', entrypoint: 'a.mjs' }],
+    }));
+    const okFilesBytes = Buffer.from(JSON.stringify({ files: { 'a.mjs': '0'.repeat(64) } }));
+    const okDecoded = decodeSuiteManifest(okSuiteBytes, rel => (rel === 'manifest/files.json' ? okFilesBytes : null));
+    const okSlot = join(okDir, 'v', okDecoded.shortSlotId);
+    mkdirSync(join(okSlot, 'manifest'), { recursive: true });
+    writeFileSync(join(okDir, 'current.json'), JSON.stringify({
+      format: 'suite-v1', slotLayout: 'v', generation: 2, slotId: okDecoded.shortSlotId, revision: okDecoded.revision,
+    }));
+    writeFileSync(join(okSlot, 'manifest', 'files.json'), okFilesBytes);
+    writeFileSync(join(okSlot, 'suite.json'), okSuiteBytes);
+
+    const cfg = {
+      suites: {
+        'legacy-py': { mode: 'git-main', installRoot: brokenDir },
+        'healthy-node': { mode: 'git-main', installRoot: okDir },
+        'bound-target': { mode: 'git-main', installRoot: okDir },
+      },
+      harnessOverlays: {
+        'bound-target': 'legacy-py',
+      },
+    };
+    const snap = resolveEffectiveLoadout({ root: sfRoot, cfg });
+    assert.ok(snap.suites['healthy-node'], 'Independent healthy suite must still publish in effective loadout');
+    assert.equal(snap.suites['healthy-node'].generation, 2);
+    assert.equal(snap.suites['legacy-py'], undefined);
+    assert.match(snap.skippedSuites['legacy-py'], /Unsupported host app runtime "python"/u);
+    assert.equal(snap.suites['bound-target'], undefined, 'Dependent target must defer when its bound harness overlay is unreadable');
+    assert.match(snap.skippedSuites['bound-target'], /Bound harness "legacy-py" unreadable/u);
+    // Pending crash-retry guard must refuse launching skipped, mismatched, or corrupt-loadout suites.
+    assert.equal(shouldAllowCommittedServiceLaunch({ snapshot: snap }, 'bound-target', okDecoded.revision), false);
+    assert.equal(shouldAllowCommittedServiceLaunch({ snapshot: snap }, 'healthy-node', okDecoded.revision), true);
+    assert.equal(shouldAllowCommittedServiceLaunch({ snapshot: snap }, 'healthy-node', 'f'.repeat(64)), false);
+    assert.equal(shouldAllowCommittedServiceLaunch({ corrupt: true }, 'healthy-node', okDecoded.revision), false);
   });
 });

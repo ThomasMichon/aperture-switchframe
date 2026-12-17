@@ -1199,11 +1199,19 @@ export function resolveEffectiveLoadout({
   const policies = activeSuitePolicies(cfg, { appliedTrackedSuites: applied, appliedPolicies });
   const suites = {};
   const apps = {};
+  const skippedSuites = {};
 
   for (const sid of Object.keys(policies).sort()) {
     const policy = policies[sid];
     const suiteDir = resolveSuiteDir(root, sid, policy);
-    const snap = suiteSnapshots[sid] !== undefined ? suiteSnapshots[sid] : readInstalledSuiteSlot(suiteDir);
+    let snap;
+    try {
+      snap = suiteSnapshots[sid] !== undefined ? suiteSnapshots[sid] : readInstalledSuiteSlot(suiteDir);
+    } catch (err) {
+      // Fault-isolate an unreadable or retired suite slot so healthy suites still publish and cut over.
+      skippedSuites[sid] = err?.message || String(err);
+      continue;
+    }
     if (!snap) continue;
     suites[sid] = {
       installRoot: suiteDir,
@@ -1217,11 +1225,20 @@ export function resolveEffectiveLoadout({
 
     // Layer 2: bound consuming harness overlay (only if that harness is actively enrolled and installed).
     const boundHarnessId = cfg.harnessOverlays?.[sid] || null;
-    const harnessSnap = boundHarnessId && policies[boundHarnessId]
-      ? (suiteSnapshots[boundHarnessId] !== undefined
+    let harnessSnap = null;
+    if (boundHarnessId && policies[boundHarnessId]) {
+      try {
+        harnessSnap = suiteSnapshots[boundHarnessId] !== undefined
           ? suiteSnapshots[boundHarnessId]
-          : readInstalledSuiteSlot(resolveSuiteDir(root, boundHarnessId, policies[boundHarnessId])))
-      : null;
+          : readInstalledSuiteSlot(resolveSuiteDir(root, boundHarnessId, policies[boundHarnessId]));
+      } catch (err) {
+        // Fail closed for dependent targets when their bound harness overlay is unreadable so
+        // a corrupt harness never strips an `enabled: false` gate and starts disabled services.
+        delete suites[sid];
+        skippedSuites[sid] = `Bound harness "${boundHarnessId}" unreadable: ${err?.message || String(err)}`;
+        continue;
+      }
+    }
     const harnessOverlayForSuite = harnessSnap?.configOverlays?.[sid] || {};
 
     const suiteApps = {};
@@ -1249,6 +1266,7 @@ export function resolveEffectiveLoadout({
         }
       : null,
     localOverridesHash: localOverrides?.hash || null,
+    ...(Object.keys(skippedSuites).length > 0 ? { skippedSuites } : {}),
     suites,
     apps,
   };
