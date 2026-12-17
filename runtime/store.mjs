@@ -365,16 +365,33 @@ export function readVersionedState(path, { supportedVersion = SUPPORTED_STATE_SC
   return doc;
 }
 
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function deepMergePreservingUnknown(base, patch) {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (v === undefined) continue;
+    if (isPlainObject(v) && isPlainObject(out[k])) {
+      out[k] = deepMergePreservingUnknown(out[k], v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 export function mergeVersionedState(existing, patch, { supportedVersion = SUPPORTED_STATE_SCHEMA_VERSION, label = 'state' } = {}) {
-  const base = existing && typeof existing === 'object' && !Array.isArray(existing) ? existing : {};
+  const base = isPlainObject(existing) ? existing : {};
   const existingVer = base.schemaVersion ?? 1;
   if (!Number.isInteger(existingVer) || existingVer < 1 || existingVer > supportedVersion) {
     throw new Error(
       `Refusing write over incompatible schemaVersion ${String(existingVer)} in ${label} (this Switchframe supports <= ${supportedVersion})`,
     );
   }
-  // Preserve unknown fields from N+1 writers on read/modify/write while stamping supportedVersion.
-  return { ...base, ...patch, schemaVersion: supportedVersion };
+  // Recursively preserve unknown fields from N+1 writers at every object level while stamping supportedVersion.
+  return { ...deepMergePreservingUnknown(base, patch), schemaVersion: supportedVersion };
 }
 
 export function assertRollbackStateCompatible(current, targetSlotMeta, { supportedVersion = SUPPORTED_STATE_SCHEMA_VERSION, suiteId = 'suite' } = {}) {
@@ -385,7 +402,7 @@ export function assertRollbackStateCompatible(current, targetSlotMeta, { support
     );
   }
   const curStateVer = current?.stateSchemaVersion ?? 1;
-  const targetMaxVer = targetSlotMeta?.maxStateSchemaVersion ?? targetSlotMeta?.stateSchemaVersion ?? curStateVer;
+  const targetMaxVer = targetSlotMeta?.maxStateSchemaVersion ?? targetSlotMeta?.stateSchemaVersion ?? 1;
   if (Number.isInteger(curStateVer) && Number.isInteger(targetMaxVer) && curStateVer > targetMaxVer) {
     throw new Error(
       `Refusing rollback for ${suiteId} before selection: active durable state uses stateSchemaVersion ${curStateVer}, but target slot supports <= ${targetMaxVer}; restore pre-migration backup first`,
@@ -634,7 +651,12 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
     }
     const entrypoint = assertSafeRelPath(app.entrypoint);
     const runtime = typeof app.runtime === 'string' && app.runtime ? app.runtime : 'node';
-    if (runtime !== 'system') neededRuntimes.add(runtime);
+    if (runtime !== 'node') {
+      throw new Error(
+        `Unsupported host app runtime "${runtime}" for app "${app.id}" in suite.json (host suites use zero-dep "node"; run other language toolchains in OCI containers)`,
+      );
+    }
+    neededRuntimes.add(runtime);
     const environment = typeof app.environment === 'string' && app.environment ? app.environment : null;
     if (environment) neededEnvs.add(environment);
     const args = Array.isArray(app.args) ? app.args.map(String) : [];

@@ -701,7 +701,7 @@ function stageManagerFiles(root, versionId, commit, filesMap) {
 }
 
 export function selfCheck(root) {
-  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
   const probePath = join(root, `.selfcheck-${process.pid}.json`);
   const nonce = `${process.pid}-${Date.now()}`;
   try {
@@ -838,9 +838,12 @@ function registerFallbackNoUacTask(root, taskName, cadenceMinutes, nodeExe, task
     throw new Error(`Fallback non-UAC task registration failed (${r.error?.code ?? r.status}): ${(r.stderr || r.stdout || r.error?.message || '').trim()}`);
   }
   const cmdLine = `conhost.exe ${taskArgs}`;
-  spawnSync('reg.exe', [
+  const regRes = spawnSync('reg.exe', [
     'add', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', taskName, '/t', 'REG_SZ', '/d', cmdLine, '/f',
   ], { env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 5000 });
+  if (regRes.error || regRes.status !== 0) {
+    throw new Error(`Fallback HKCU Run key registration failed (${regRes.error?.code ?? regRes.status}): ${(regRes.stderr || regRes.stdout || regRes.error?.message || '').trim()}`);
+  }
   return { registered: true, taskName, taskMode, runLevel: 'Limited', logonType: 'Interactive', mode: 'fallback-no-uac', state: 'Ready' };
 }
 
@@ -873,9 +876,10 @@ function registerWindowsTask(root, taskName, cadenceMinutes, nodeExe, { taskMode
     const bom = Buffer.from([0xff, 0xfe]);
     writeFileSync(xmlPath, Buffer.concat([bom, Buffer.from(xml, 'utf16le')]));
     try {
-      const escXml = xmlPath.replaceAll("'", "''");
-      const escTn = taskName.replaceAll("'", "''");
-      const launcher = `$p = Start-Process -FilePath 'schtasks.exe' -Verb RunAs -Wait -PassThru -ArgumentList @('/Create','/TN','${escTn}','/XML','${escXml}','/F'); exit $p.ExitCode`;
+      const escXml = xmlPath.replaceAll('"', '\\"').replaceAll("'", "''");
+      const escTn = taskName.replaceAll('"', '\\"').replaceAll("'", "''");
+      const argLine = `/Create /TN "${escTn}" /XML "${escXml}" /F`;
+      const launcher = `$p = Start-Process -FilePath 'schtasks.exe' -Verb RunAs -Wait -PassThru -ArgumentList '${argLine}'; exit $p.ExitCode`;
       const u = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-Command', launcher], {
         env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
       });
@@ -1309,7 +1313,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
   return withSingleFlightLock(join(root, '.reconcile.lock'), async () => {
     setBelowNormalPriority();
     const totalStart = performance.now();
-    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     recoverPendingReleases(root, cfg);
     const currentManager = readJson(join(root, 'current-manager.json'), 8192);
     const activeVersion = context?.managerVersion ?? currentManager.version;
@@ -1767,7 +1771,7 @@ export async function reconcileUnlocked(rootInput, context, opts) {
 export function gc(rootInput) {
   const root = normalizeLocalPath(rootInput);
   return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
-    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     recoverPendingReleases(root, cfg);
     return runGarbageCollection(root, cfg);
   });
@@ -1776,7 +1780,7 @@ export function gc(rootInput) {
 export async function gcAsync(rootInput, { timeoutMs = 2000 } = {}) {
   const root = normalizeLocalPath(rootInput);
   return await withSingleFlightLock(join(root, '.reconcile.lock'), () => {
-    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     recoverPendingReleases(root, cfg);
     return runGarbageCollection(root, cfg);
   }, { timeoutMs });
@@ -1836,7 +1840,7 @@ export function releaseGates(rootInput, {
 
   const root = normalizeLocalPath(rootInput);
   return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
-    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     recoverPendingReleases(root, cfg);
     const ledger = readGateLedger(root);
     const appliedState = readAppliedLoadoutState(root);
@@ -2263,7 +2267,6 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
     const pointerPath = join(suiteDir, 'current.json');
     if (!existsSync(pointerPath)) throw new Error(`Suite ${suiteId} has no current selection to roll back`);
     const current = readVersionedState(pointerPath, { limit: 16384, label: `${suiteId}/current.json` });
-    assertRollbackStateCompatible(current, null, { suiteId });
     const isV1 = current.format === 'suite-v1' || current.slotLayout === 'v';
     const container = isV1 ? 'v' : 'versions';
     const vDir = join(suiteDir, container);
@@ -2317,7 +2320,12 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
     }
     if (!chosen) throw new Error(`No alternate previously-activated slot available to roll back ${suiteId}`);
 
-    const meta = existsSync(join(chosen.full, 'metadata.json')) ? readJson(join(chosen.full, 'metadata.json'), 32768) : {};
+    const meta = existsSync(join(chosen.full, 'metadata.json')) ? readVersionedState(join(chosen.full, 'metadata.json'), { limit: 32768, label: `${suiteId}/${chosen.name}/metadata.json` }) : {};
+    const targetSuiteRaw = isV1 && existsSync(join(chosen.full, 'suite.json')) ? readJson(join(chosen.full, 'suite.json'), FILE_LIMIT) : {};
+    assertRollbackStateCompatible(current, {
+      stateSchemaVersion: meta.stateSchemaVersion ?? targetSuiteRaw.stateSchemaVersion ?? 1,
+      maxStateSchemaVersion: meta.maxStateSchemaVersion ?? targetSuiteRaw.maxStateSchemaVersion ?? meta.stateSchemaVersion ?? targetSuiteRaw.stateSchemaVersion ?? 1,
+    }, { suiteId });
     const nextGeneration = (Number.isSafeInteger(current.generation) ? current.generation : 1) + 1;
 
     // Verify target slot integrity before flipping current.json!
@@ -2342,8 +2350,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
       revision = decodeFootprint(catBytes, chosen.full).revision;
     }
 
-    const nextPointer = {
-      ...current,
+    const nextPointer = mergeVersionedState(current, {
       generation: nextGeneration,
       ...(isV1 ? { slotId: chosen.name, envDirs: meta.envDirs ?? current.envDirs ?? {} } : {}),
       revision,
@@ -2354,7 +2361,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
       pinCommit: meta.pinCommit ?? null,
       rolledBackFrom: current.revision,
       selectedAt: new Date().toISOString(),
-    };
+    }, { label: `${suiteId}/current.json` });
     writeJson(pointerPath, nextPointer);
     const verified = readInstalledSuiteSlot(suiteDir);
     if (!verified || verified.revision !== revision) throw new Error(`Rollback verification failed for ${suiteId}`);
@@ -2390,7 +2397,7 @@ export async function doctor(rootInput) {
     findings.push({ severity: 'error', code: 'not-bootstrapped', hint: `No config.json at ${root}` });
     return { healthy: false, checkedAt: new Date().toISOString(), root, tools, findings };
   }
-  const cfg = validateConfig(readJson(cfgPath, FILE_LIMIT));
+  const cfg = validateConfig(readVersionedState(cfgPath, { limit: FILE_LIMIT, label: 'config.json' }));
   const curMgr = readJson(join(root, 'current-manager.json'), 8192);
   let mgrVerified = false;
   try { verifyManagerSlot(curMgr.slotPath); mgrVerified = true; }
@@ -2460,7 +2467,7 @@ export async function doctor(rootInput) {
 // Strictly read-only passive observation: never fetches, installs, or starts an app.
 export function status(rootInput) {
   const root = normalizeLocalPath(rootInput);
-  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
   const currentManager = readJson(join(root, 'current-manager.json'), 8192);
   const lastState = existsSync(join(root, 'state.json')) ? readJson(join(root, 'state.json'), FILE_LIMIT) : null;
   const supPath = join(root, 'runtime', 'supervisor.json');
@@ -3741,7 +3748,7 @@ export const runDaemon = runSupervisor;
 
 export function startSupervisor(rootInput, { localWatchOnly = false, configPollMs = null } = {}) {
   const root = normalizeLocalPath(rootInput);
-  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
   for (const p of [join(root, 'runtime', 'supervisor.json'), join(root, 'daemon.json')]) {
     if (existsSync(p)) {
       try {
@@ -3771,7 +3778,7 @@ export const startDaemon = startSupervisor;
 
 export function startResidentApp(rootInput, suiteId) {
   const root = normalizeLocalPath(rootInput);
-  const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+  const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
   if (!Object.hasOwn(cfg.suites, suiteId)) throw new Error(`Unknown suite: ${suiteId}`);
   if (process.platform !== 'win32') throw new Error('Resident app launch requires Windows');
   const suiteDir = resolveSuiteDir(root, suiteId, cfg.suites[suiteId]);
@@ -3828,7 +3835,7 @@ export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = f
   }
 
   if (existsSync(join(root, 'config.json'))) {
-    const cfg = validateConfig(readJson(join(root, 'config.json'), FILE_LIMIT));
+    const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     taskResult = unregisterWindowsTask(cfg.taskName);
     let applied = null;
     try { applied = readAppliedLoadoutState(root); } catch {}

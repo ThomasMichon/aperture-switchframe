@@ -111,18 +111,22 @@ describe('switchframe pure unit contracts', () => {
     const validatedLegacy = validateConfig(legacyCfg);
     assert.equal(validatedLegacy.cadenceMinutes, 60);
 
-    // 2. N+1 config with unknown fields reads cleanly, never grants authority, and preserves unknown fields on RMW.
+  // 2. N+1 config with unknown fields (top-level AND nested) reads cleanly, never grants authority, and preserves unknown fields on RMW.
     const futureCfgCopy = join(workDir, 'future-config.json');
-    copyFileSync(join(COMPAT_FIXTURES, 'n-plus-1-future-config.json'), futureCfgCopy);
+    const futureSrc = readJson(join(COMPAT_FIXTURES, 'n-plus-1-future-config.json'));
+    futureSrc.product = { ...futureSrc.product, futureProductHint: 'keep-me' };
+    writeJson(futureCfgCopy, futureSrc);
     const futureCfg = readVersionedState(futureCfgCopy);
     assert.equal(futureCfg.schemaVersion, 1);
     const validatedFuture = validateConfig(futureCfg);
     assert.equal(validatedFuture.futureFlag, undefined, 'Unknown N+1 fields must never become active config authority');
-    const mergedCfg = mergeVersionedState(futureCfg, { cadenceMinutes: 120 }, { label: 'config.json' });
+    const mergedCfg = mergeVersionedState(futureCfg, { cadenceMinutes: 120, product: { branch: 'stable' } }, { label: 'config.json' });
     writeJson(futureCfgCopy, mergedCfg);
     const rereadCfg = readVersionedState(futureCfgCopy);
     assert.equal(rereadCfg.cadenceMinutes, 120);
-    assert.deepEqual(rereadCfg.futureFlag, futureCfg.futureFlag, 'Unknown N+1 fields must be preserved verbatim on RMW');
+    assert.equal(rereadCfg.product.branch, 'stable');
+    assert.equal(rereadCfg.product.futureProductHint, 'keep-me', 'Unknown nested N+1 fields must be preserved on RMW');
+    assert.deepEqual(rereadCfg.futureFlag, futureCfg.futureFlag, 'Unknown top-level N+1 fields must be preserved verbatim on RMW');
 
     // 3. N+1 current.json preserves unknown metadata on RMW.
     const futureCur = readVersionedState(join(COMPAT_FIXTURES, 'n-plus-1-future-current.json'));
@@ -135,12 +139,12 @@ describe('switchframe pure unit contracts', () => {
     const v2Raw = readJson(v2Path);
     assert.throws(() => assertRollbackStateCompatible(v2Raw, null, { suiteId: 'demo' }), /Refusing rollback for demo before selection/u);
     assert.throws(
-      () => assertRollbackStateCompatible({ schemaVersion: 1, stateSchemaVersion: 2 }, { maxStateSchemaVersion: 1 }, { suiteId: 'demo' }),
+      () => assertRollbackStateCompatible({ schemaVersion: 1, stateSchemaVersion: 2 }, {}, { suiteId: 'demo' }),
       /stateSchemaVersion 2, but target slot supports <= 1/u,
     );
   });
 
-  test('retired host python-wheels and node-packages env manifests are rejected cleanly', () => {
+  test('retired host python-wheels, node-packages, and non-Node runtimes are rejected during manifest decode', () => {
     const suiteBytes = Buffer.from(JSON.stringify({
       schemaVersion: 1,
       suiteId: 'bad-suite',
@@ -160,6 +164,17 @@ describe('switchframe pure unit contracts', () => {
         new RegExp(`Host-side "${retiredKind}" provisioning is retired`, 'u'),
       );
     }
+    const pySuiteBytes = Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      suiteId: 'py-suite',
+      manifestDir: 'manifest',
+      release: { version: '1.0.0' },
+      apps: [{ id: 'py', kind: 'command', runtime: 'python', entrypoint: 'a.py', commands: ['py'] }],
+    }));
+    assert.throws(
+      () => decodeSuiteManifest(pySuiteBytes, rel => (rel === 'manifest/files.json' ? Buffer.from(JSON.stringify({ files: { 'a.py': '0'.repeat(64) } })) : null), 'win32-x64'),
+      /Unsupported host app runtime "python"/u,
+    );
   });
 
   test('buildWindowsTaskXml produces LeastPrivilege InteractiveToken Priority-4 XML with safe escaping', () => {
