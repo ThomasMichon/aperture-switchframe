@@ -3714,9 +3714,12 @@ export function startResidentApp(rootInput, suiteId) {
   `;
   const enc = Buffer.from(script, 'utf16le').toString('base64');
   const r = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
-    env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 20000,
+    env: buildMinimalEnv(), windowsHide: true, shell: false, encoding: 'utf8', timeout: 60000,
   });
-  if (r.error || r.status !== 0) throw new Error(`Failed to register resident app task: ${(r.stderr || '').trim()}`);
+  if (r.error || r.status !== 0) {
+    const detail = (r.error?.message || r.stderr || r.stdout || `exit ${r.status}`).trim();
+    throw new Error(`Failed to register resident app task: ${detail}`);
+  }
   const launched = launchViaWmi(`conhost.exe --headless "${nodeExe}" "${dispatch}" serve-app --suite "${suiteId}"`);
   return { started: true, taskName: appTask, suiteId, launcherPid: launched.pid };
 }

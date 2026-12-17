@@ -4,7 +4,7 @@ This file guides automated (Copilot) and human pull-request reviews for `apertur
 
 ## 1. Branch & governance checks
 
-- **Target branch:** Flag any human/feature PR targeting `main` (or any future `current`/`stable` release track branch) directly. Routine changes must target `dev`; `.github/workflows/validate-and-promote.yml` currently promotes validated `dev` commits to `main` (the two-track `current`/`stable` release train is defined as target intent in `visions/` until its promotion automation is added).
+- **Target branch:** Flag any human/feature PR targeting `main`, `current`, or `stable` directly. Routine changes must target `dev`; `.github/workflows/validate-and-promote.yml` promotes validated `dev` commits to `current` (atomically aliasing `main`), and `.github/workflows/promote-stable.yml` reflects soaked `current` releases onto `stable` weekly (or via explicit hotfix dispatch) with zero rebuild.
 - **Workflow & CODEOWNERS lockdown:** Changes to `.github/workflows/`, `.github/actions/`, or `.github/CODEOWNERS` are restricted to `@ThomasMichon`.
 
 ## 2. Guard fiercely against over-engineering & guard real harm only
@@ -24,9 +24,9 @@ Push every change toward **simplicity, clarity, and minimal moving parts**:
 
 ## 4. Protect performance, CI, and resource budgets
 
-- **Hard operational ceilings (matching `visions/README.md`):** Flag any change that threatens:
-  - CI wall-clock **≤ 3 min per OS** (if tests grow slow, consolidate or delete slow tests instead of raising budgets)
-  - CLI cold startup **≤ 150 ms**
+- **Hard operational ceilings (enforced by `budgets.json` via `tools/run-tests.mjs`, matching `visions/README.md`):** Flag any change that threatens:
+  - CI wall-clock **≤ 3 min per OS** (`suiteMaxMs` in `budgets.json`; if tests grow slow, consolidate or delete slow tests instead of raising budgets)
+  - CLI startup within `cliStartupMaxMs` (`150 ms` Linux/macOS; `400 ms` Windows measured baseline)
   - Idle Supervisor **≤ 100 MiB RSS**, **≤ 1% of 1 CPU core** (600 ms/min), and **≤ 1 MiB retained heap growth** across 50 maintenance cycles
   - No-op check ≤ 5 s (hard ceiling 10 s, target < 1 s)
   - Download ≤ 5 min (shallow single-ref Git `--no-tags`, streaming HTTP, SHA-256 blob cache)
@@ -51,4 +51,4 @@ Push every change toward **simplicity, clarity, and minimal moving parts**:
 ## 7. Cleanliness, hygiene, and justified tests
 
 - **Public hygiene:** Reject any hardcoded local user paths, machine names, internal org references, credentials, private LAN IPs, or literal private-identifier denylists.
-- **Everything earns its cost — including tests:** Every added test must cover a real behavior or proven bug (must fail without the change). Extend an existing test file before creating a new one; prefer in-process checks and spawn child processes only when that process boundary is the contract under test. Any single test exceeding 1 s needs a clear consumer-boundary justification. Reject tests of constants, re-exports, types, or prose, and delete redundant tests. Verify cleanup in `finally` blocks so tests never leave stray Scheduled Tasks, processes, or temp files behind.
+- **Everything earns its cost — including tests (two-tier isolation):** Tests must be either **Tier 1 pure unit** (`node tools/run-tests.mjs --tier unit`, fast `< 1 s` per leaf test, sandboxed env, zero host-global mutation, enforced by `budgets.json`), **Tier 2 containerized** (`--tier container` in disposable rootless Podman), or explicitly justified **OS-boundary** Windows qualification tests run on disposable CI runners. Agents reproduce bugs as unit or containerized tests and run live host E2E checks only when high confidence already exists for a specific local OS situation (using Switchframe's temporary local-override lease). Every added test must fail without the fix; reject tests of constants, re-exports, types, or prose, and delete redundant tests. Verify cleanup in `finally` blocks so tests never leave stray Scheduled Tasks, processes, or temp files behind.

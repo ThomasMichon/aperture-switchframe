@@ -18,12 +18,15 @@ Aperture Switchframe is a reusable, per-user auto-installer and local Supervisor
 
 ## Workflow & validation
 
-- All pull requests target **`dev`** (squash-merged). **`main`** is updated automatically by `.github/workflows/validate-and-promote.yml` after `dev` CI passes, so enrolled machines receive promoted updates automatically.
+- All pull requests target **`dev`** (squash-merged). `.github/workflows/validate-and-promote.yml` promotes validated `dev` commits to **`current`** (atomically aliasing `main`), and `.github/workflows/promote-stable.yml` reflects soaked `current` releases onto **`stable`** weekly (or via explicit hotfix dispatch) with zero second build.
 - Sole Maintainer: `@ThomasMichon`. Changes under `.github/workflows/`, `.github/actions/`, and `.github/CODEOWNERS` are restricted to `@ThomasMichon`.
+- **Two-tier test isolation & host E2E rule:**
+  - **Tier 1 (`node tools/run-tests.mjs --tier unit`, default):** Fast pure-unit tests, hygiene lint, syntax checks, and CLI startup probe in a sandboxed per-run environment reporting exact leaf-test wall times against `budgets.json` (never touching host globals).
+  - **Tier 2 (`node tools/run-tests.mjs --tier container`):** Runs Tier 1 inside a disposable rootless Podman container (repo mounted read-only; zero writes to host checkout or user state).
+  - **OS-boundary (`node tools/run-tests.mjs --tier os-boundary`):** Windows-native qualification suites (`test-pilot-runtime.mjs`, `test-v1-contracts.mjs`) run on disposable Windows CI runners.
+  - **Host E2E:** Reproduce issues as Tier 1 or Tier 2 test cases by default. Run live host E2E checks only when you already have high confidence a local change works and must verify a specific local OS situation, using Switchframe's temporary local-override lease pointing at the local worktree.
 - **Copilot Code Review & sole-maintainer merge rule (`dev`):** Wait for all required CI checks and Copilot Code Review, and fix every concrete issue Copilot flags. Because Copilot Code Review only reads static diffs and cannot observe live GitHub Actions runs or Windows-native runtime behavior (such as Task Scheduler, NTFS ACLs, or process trees), it may return `COMMENTED` (`Needs a closer look`) with **0 open issues**. Once **all required CI checks pass** and **0 concrete issues remain**, the sole maintainer (or an authorized agent using the maintainer's account) may squash-merge via the repository's configured `dev branch policy: maintainer review (sole maintainer bypass)` ruleset (`gh pr merge --squash --admin --delete-branch`). Never bypass failing CI or unresolved concrete review findings.
 - Validate locally before pushing:
   ```bash
-  node tools/hygiene-lint.mjs
-  node runtime/test-pilot-runtime.mjs <absolute-temp-dir>
-  node runtime/test-v1-contracts.mjs <absolute-temp-dir>
+  node tools/run-tests.mjs --tier unit
   ```

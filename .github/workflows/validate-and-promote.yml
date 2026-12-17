@@ -1,4 +1,4 @@
-name: Validate and Promote
+name: Validate and Promote (dev -> current)
 
 on:
   push:
@@ -6,63 +6,74 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: promote-main
+  group: promote-current
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  hygiene-and-syntax:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Public hygiene lint
-        run: node tools/hygiene-lint.mjs
-      - name: Syntax check runtime modules
-        run: |
-          for f in runtime/*.mjs; do
-            node --check "$f"
-          done
+  validate:
+    uses: ./.github/workflows/validate.yml
 
-  windows-qualification:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - uses: astral-sh/setup-uv@v5
-      - name: Install uv-managed Python 3.11
-        run: uv python install 3.11
-      - name: Public hygiene lint
-        run: node tools/hygiene-lint.mjs
-      - name: Run qualification suites
-        shell: pwsh
-        run: |
-          $tmp = Join-Path $env:RUNNER_TEMP "sf-promote-ci"
-          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-          node runtime/test-pilot-runtime.mjs $tmp
-          node runtime/test-v1-contracts.mjs $tmp
-
-  promote-main:
-    needs: [hygiene-and-syntax, windows-qualification]
+  promote-current:
+    if: github.ref == 'refs/heads/dev'
+    needs: [validate]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
-      - name: Promote verified dev commit to main
+      - name: Promote verified dev commit atomically to current and main alias
         run: |
-          git fetch --no-tags origin main:refs/remotes/origin/main
+          set -euo pipefail
           DEV_SHA=$(git rev-parse HEAD)
+          DEV_SHORT=$(git rev-parse --short HEAD)
+
+          git fetch --no-tags origin main:refs/remotes/origin/main
           MAIN_SHA=$(git rev-parse origin/main)
-          if [ "$DEV_SHA" = "$MAIN_SHA" ]; then
-            echo "main is already at $DEV_SHA; nothing to promote."
+
+          set +e
+          git ls-remote --exit-code --heads origin current >/dev/null 2>&1
+          CUR_RC=$?
+          set -e
+          HAS_CUR=0
+          CUR_SHA=""
+          if [ "$CUR_RC" -eq 0 ]; then
+            git fetch --no-tags origin current:refs/remotes/origin/current
+            CUR_SHA=$(git rev-parse origin/current)
+            HAS_CUR=1
+          elif [ "$CUR_RC" -ne 2 ]; then
+            echo "::error::Failed to query origin/current (exit $CUR_RC)."
+            exit "$CUR_RC"
+          fi
+
+          # Reject stale delayed dev runs so an older commit cannot regress current/main.
+          if ! git merge-base --is-ancestor "$MAIN_SHA" "$DEV_SHA"; then
+            echo "::error::Refusing non-fast-forward promotion: origin/main ($MAIN_SHA) is not an ancestor of $DEV_SHA."
+            exit 1
+          fi
+          if [ "$HAS_CUR" -eq 1 ] && ! git merge-base --is-ancestor "$CUR_SHA" "$DEV_SHA"; then
+            echo "::error::Refusing non-fast-forward promotion: origin/current ($CUR_SHA) is not an ancestor of $DEV_SHA."
+            exit 1
+          fi
+
+          if [ "$HAS_CUR" -eq 1 ] && [ "$DEV_SHA" = "$CUR_SHA" ] && [ "$DEV_SHA" = "$MAIN_SHA" ]; then
+            echo "current and main are already at $DEV_SHA; nothing to promote."
             exit 0
           fi
-          git push origin "$DEV_SHA:refs/heads/main"
-          echo "Promoted Switchframe dev ($DEV_SHA) -> main."
+
+          EPOCH=$(date -u +%s)
+          TAG="promoted/current/${EPOCH}-${DEV_SHORT}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "$TAG" "$DEV_SHA" -m "Promoted aperture-switchframe to current at epoch $EPOCH"
+
+          git push --atomic origin \
+            "$DEV_SHA:refs/heads/current" \
+            "$DEV_SHA:refs/heads/main" \
+            "refs/tags/$TAG"
+          echo "Atomically promoted Switchframe dev ($DEV_SHA) -> current & main, tag $TAG."
