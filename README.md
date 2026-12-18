@@ -20,6 +20,7 @@ node runtime/test-v1-contracts.mjs /absolute/temp/dir
 
 ## Documentation
 
+- [Roadmap](ROADMAP.md)
 - [Switchframe Vision](visions/README.md)
 - [Suites and Applications](visions/suites-and-apps.md)
 - [Automatic Updates](visions/automatic-updates.md)

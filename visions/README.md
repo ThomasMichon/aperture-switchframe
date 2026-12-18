@@ -1,6 +1,6 @@
 # Aperture Switchframe: an independent suite installer
 
-Last revised: 2026-12-16
+Last revised: 2026-12-18
 
 An operator can install, pin, switch, recover or withdraw a **suite** without an agent, administrator rights or a running manager. **Aperture** is the vendor namespace; `aperture-switchframe` is the installer and `switchframe` is its command. A suite releases independently of the installer. Each operation concerns one installation, for one owner, in one environment.
 
@@ -53,7 +53,7 @@ By default, installation writes the invoking user's files and every command, sch
 
 **Atomic whole-suite install with config-driven app self-election.** Switchframe installs and selects complete suites atomically—keeping packaging, verification, and rollback simple with no partial-suite install states. Individual apps and services within a suite elect whether to run or stay dormant based on layered machine/harness/knowledge-repo configuration; changing which **suites** are enrolled on a machine is reconciled cleanly at the Switchframe layer.
 
-**Explicit sequenced gates for disruptive or elevated updates.** Most updates (routine suite slots, bug fixes, non-disruptive refreshes) apply automatically with no user prompt. On-machine updates that require Windows UAC (or elevated host privileges), alter a machine's enrolled loadout, or risk shutting down or disrupting active work sit behind **explicit, sequenced gates**. Downstream work accumulates cleanly behind the gate without being lost; an authorized agent (when available) or the user running a single release command executes the gate in order and releases everything accumulated behind it.
+**Explicit sequenced gates unified with sync-backed machine maintenance.** Most updates (routine suite slots, bug fixes, non-disruptive refreshes) apply automatically with no user prompt. On-machine updates that require Windows UAC (or Linux `sudo`), alter a machine's enrolled loadout, or risk shutting down or disrupting active work sit behind **explicit, sequenced gates**. Switchframe assumes a personal file-sync engine (OneDrive on Windows by default, or an equivalent configured sync root on macOS/Linux) is available for cross-machine desired state, bootstrap/recovery queues, and receipts. Downstream work accumulates cleanly behind pending gates without being lost; when the operator sits down at that machine, a **single non-admin local maintenance command** (provided by the enrolled harness or Switchframe's gate runner) presents all pending gates and host maintenance together, runs non-admin steps directly, and executes the entire elevated batch under **at most one UAC/`sudo` prompt**.
 
 **End-to-end performance and resource budgets.** Switchframe and every compatible suite must meet strict operational ceilings so busy fleet machines never time out or suffer memory-induced process-spawn cancellations:
 - **CLI startup:** ≤ 150 ms on Linux/macOS (≤ 400 ms on Windows, reflecting Windows Node process spawn overhead).
