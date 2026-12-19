@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
-import { buildWindowsTaskXml, shouldAllowCommittedServiceLaunch, validateConfig } from './manager.mjs';
+import { buildWindowsTaskXml, shouldAllowCommittedServiceLaunch, syncSharedPeerBin, validateConfig } from './manager.mjs';
 import {
   assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, decodeLocalOverrides,
   decodeSuiteManifest, decodeTrackedLoadout, digest, mergeVersionedState, readJson,
-  readVersionedState, resolveContainedPath, resolveEffectiveLoadout, writeJson,
+  readVersionedState, resolveContainedPath, resolveEffectiveLoadout, sharedBinDir, writeJson,
 } from './store.mjs';
+import { runSuiteCommand } from './suite-app.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const COMPAT_FIXTURES = join(REPO_ROOT, 'fixtures', 'state-compat');
@@ -245,5 +246,104 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(shouldAllowCommittedServiceLaunch({ snapshot: snap }, 'healthy-node', okDecoded.revision), true);
     assert.equal(shouldAllowCommittedServiceLaunch({ snapshot: snap }, 'healthy-node', 'f'.repeat(64)), false);
     assert.equal(shouldAllowCommittedServiceLaunch({ corrupt: true }, 'healthy-node', okDecoded.revision), false);
+  });
+
+  test('shared peer bin emits switchframe alongside per-suite rootCommand stubs, rejects collisions, and resolves via commandNamespaces', () => {
+    const sfRoot = join(workDir, 'peer-bin-test', 'switchframe');
+    mkdirSync(join(sfRoot, 'bin'), { recursive: true });
+    writeFileSync(join(sfRoot, 'bin', 'dispatch.mjs'), '// dispatch stub\n');
+
+    const makeSuite = (suiteId, rootCommand, aliases = {}, marker = 'ok') => {
+      const sDir = join(workDir, 'peer-bin-test', suiteId);
+      const entryBytes = Buffer.from(`import { writeFileSync } from 'node:fs'; const i = process.argv.indexOf('--out'); writeFileSync(process.argv[i + 1], JSON.stringify(process.argv.slice(2)));\n`);
+      const entrySha = digest(entryBytes);
+      const suiteBytes = Buffer.from(JSON.stringify({
+        schemaVersion: 1,
+        suiteId,
+        rootCommand,
+        aliases,
+        manifestDir: 'manifest',
+        release: { version: '1.0.0' },
+        apps: [{ id: 'gantry', kind: 'command', runtime: 'node', entrypoint: 'cli.mjs', commands: ['gantry'] }],
+      }));
+      const filesBytes = Buffer.from(JSON.stringify({ files: { 'cli.mjs': entrySha } }));
+      const decoded = decodeSuiteManifest(suiteBytes, rel => (rel === 'manifest/files.json' ? filesBytes : null));
+      const slotDir = join(sDir, 'v', decoded.shortSlotId);
+      mkdirSync(join(slotDir, 'manifest'), { recursive: true });
+      writeFileSync(join(sDir, 'current.json'), JSON.stringify({
+        format: 'suite-v1', slotLayout: 'v', suiteId, generation: 1, slotId: decoded.shortSlotId, revision: decoded.revision,
+      }));
+      writeFileSync(join(slotDir, 'manifest', 'files.json'), filesBytes);
+      writeFileSync(join(slotDir, 'suite.json'), suiteBytes);
+      writeFileSync(join(slotDir, 'cli.mjs'), entryBytes);
+      return { sDir, decoded, marker };
+    };
+
+    const s1 = makeSuite('aperture-harness', 'aperture', { maintain: ['gantry', 'maintain'] });
+    const s2 = makeSuite('citadel-harness', 'citadel');
+    const sConflict = makeSuite('other-harness', 'aperture');
+    const sReserved = makeSuite('bad-reserved', 'switchframe');
+
+    // 1. Clean peers: switchframe + aperture + citadel all live in sharedBinDir(sfRoot).
+    const cfgClean = validateConfig({
+      suites: {
+        'aperture-harness': { mode: 'git-main', repo: 'https://github.com/example/a', installRoot: s1.sDir },
+        'citadel-harness': { mode: 'git-main', repo: 'https://github.com/example/c', installRoot: s2.sDir },
+      },
+    });
+    const peerDir = sharedBinDir(sfRoot);
+    mkdirSync(peerDir, { recursive: true });
+    writeFileSync(join(peerDir, 'foreign-tool.cmd'), '@echo foreign\r\n');
+    const r1 = syncSharedPeerBin(sfRoot, cfgClean, process.execPath, { registerUserPath: false });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.conflicts.length, 0);
+    assert.ok(r1.stubs.switchframe && r1.stubs.aperture && r1.stubs.citadel);
+    const ext = process.platform === 'win32' ? '.cmd' : '';
+    assert.ok(existsSync(join(peerDir, `switchframe${ext}`)));
+    assert.ok(existsSync(join(peerDir, `aperture${ext}`)));
+    assert.ok(existsSync(join(peerDir, `citadel${ext}`)));
+    assert.ok(existsSync(join(peerDir, 'foreign-tool.cmd')), 'Non-Switchframe files in shared bin must never be deleted');
+
+    // 2. Binstub collision + reserved `switchframe` claim balk & reject with remediation!
+    const cfgCollide = validateConfig({
+      suites: {
+        'aperture-harness': { mode: 'git-main', repo: 'https://github.com/example/a', installRoot: s1.sDir },
+        'other-harness': { mode: 'git-main', repo: 'https://github.com/example/o', installRoot: sConflict.sDir },
+        'bad-reserved': { mode: 'git-main', repo: 'https://github.com/example/r', installRoot: sReserved.sDir },
+      },
+    });
+    const r2 = syncSharedPeerBin(sfRoot, cfgCollide, process.execPath, { registerUserPath: false });
+    assert.equal(r2.ok, false);
+    assert.equal(r2.conflicts.length, 2);
+    assert.ok(r2.conflicts.some(c => c.kind === 'binstub-collision' && c.command === 'aperture' && c.suites.length === 2));
+    assert.ok(r2.conflicts.some(c => c.kind === 'reserved-command' && c.command === 'switchframe'));
+    assert.equal(r2.stubs.aperture, undefined, 'Colliding binstub must be rejected rather than silently overwritten');
+
+    // 3. Explicit commandNamespaces resolves collision cleanly and prunes obsolete stubs!
+    const cfgResolved = validateConfig({
+      suites: {
+        'aperture-harness': { mode: 'git-main', repo: 'https://github.com/example/a', installRoot: s1.sDir },
+        'other-harness': { mode: 'git-main', repo: 'https://github.com/example/o', installRoot: sConflict.sDir },
+      },
+      commandNamespaces: { 'other-harness': 'alt' },
+    });
+    const r3 = syncSharedPeerBin(sfRoot, cfgResolved, process.execPath, { registerUserPath: false });
+    assert.equal(r3.ok, true);
+    assert.ok(r3.stubs.aperture && r3.stubs['alt-aperture']);
+    assert.ok(existsSync(join(peerDir, `alt-aperture${ext}`)));
+    assert.equal(existsSync(join(peerDir, `citadel${ext}`)), false, 'Withdrawn suite stub must be pruned');
+
+    // 4. suite-cmd dispatches both direct subcommands (`aperture gantry ...`) and aliases (`aperture maintain ...`).
+    const outDirect = join(workDir, 'suite-cmd-direct.json');
+    const outAlias = join(workDir, 'suite-cmd-alias.json');
+    const dRes = runSuiteCommand(s1.sDir, ['gantry', 'status', '--out', outDirect], { root: sfRoot });
+    assert.equal(dRes.dispatched, true);
+    assert.equal(dRes.exitCode, 0);
+    assert.deepEqual(JSON.parse(readFileSync(outDirect, 'utf8')).slice(-3), ['status', '--out', outDirect]);
+
+    const aRes = runSuiteCommand(s1.sDir, ['maintain', '--dry-run', '--out', outAlias], { root: sfRoot });
+    assert.equal(aRes.dispatched, true);
+    assert.equal(aRes.exitCode, 0);
+    assert.deepEqual(JSON.parse(readFileSync(outAlias, 'utf8')).slice(-4), ['maintain', '--dry-run', '--out', outAlias]);
   });
 });
