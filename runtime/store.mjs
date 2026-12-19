@@ -634,6 +634,28 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
     }
   }
   const manifestDir = suite.manifestDir ? assertSafeRelPath(suite.manifestDir) : 'manifest';
+  let rootCommand = suite.suiteId;
+  if (suite.rootCommand !== undefined && suite.rootCommand !== null) {
+    if (typeof suite.rootCommand !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(suite.rootCommand)) {
+      throw new Error(`Invalid suite.json rootCommand: "${suite.rootCommand}"`);
+    }
+    rootCommand = suite.rootCommand;
+  }
+  const aliases = {};
+  if (suite.aliases !== undefined && suite.aliases !== null) {
+    if (typeof suite.aliases !== 'object' || Array.isArray(suite.aliases)) {
+      throw new Error('suite.json "aliases" must be an object mapping alias -> [appOrCommand, ...prefixArgs]');
+    }
+    for (const [aliasName, target] of Object.entries(suite.aliases)) {
+      if (FORBIDDEN_KEYS.has(aliasName) || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(aliasName)) {
+        throw new Error(`Invalid alias name "${aliasName}" in suite.json`);
+      }
+      if (!Array.isArray(target) || target.length === 0 || target.some(t => typeof t !== 'string' || !t.trim())) {
+        throw new Error(`Alias "${aliasName}" in suite.json must map to a non-empty string array`);
+      }
+      aliases[aliasName] = target.map(String);
+    }
+  }
   if (!Array.isArray(suite.apps)) throw new Error('suite.json must declare an "apps" array (may be empty)');
 
   const apps = [];
@@ -809,6 +831,8 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
   return {
     format: 'suite-v1',
     suiteId: suite.suiteId,
+    rootCommand,
+    aliases,
     revision,
     shortSlotId: revision.slice(0, 16),
     release: suite.release ?? {},
@@ -862,6 +886,8 @@ export function readInstalledSuiteSlot(suiteDir) {
       selectedAt: pointer.selectedAt ?? null,
       slotDir,
       format: 'suite-v1',
+      rootCommand: decoded.rootCommand,
+      aliases: decoded.aliases,
       release: decoded.release,
       apps: decoded.apps,
       configDefaults: decoded.configDefaults,
@@ -993,6 +1019,12 @@ export function defaultRoot() {
   const base = process.env.LOCALAPPDATA || process.env.HOME || process.env.USERPROFILE;
   if (!base) throw new Error('Cannot resolve default Switchframe root');
   return join(base, '.aperture', 'switchframe');
+}
+
+// Single shared peer bin directory on User PATH (`%LOCALAPPDATA%\.aperture\bin` on Windows,
+// `~/.aperture/bin` on POSIX) where `switchframe` lives as a peer to per-suite root stubs.
+export function sharedBinDir(root) {
+  return join(dirname(normalizeLocalPath(root)), 'bin');
 }
 
 export function installImmutableSlot(versionsDir, id, writer) {

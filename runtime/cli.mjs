@@ -175,8 +175,14 @@ export async function main(argv, context = {}) {
 
   if (command === 'suite-cmd') {
     const suiteId = flags.suite || rest[0];
-    if (!suiteId) throw new Error('Usage: suite-cmd --suite <suite-id>');
-    console.log(JSON.stringify(runSuiteCommand(getSuiteDirFromConfig(root, suiteId))));
+    if (!suiteId) throw new Error('Usage: suite-cmd --suite <suite-id> [-- <subcommand> [args...]]');
+    const subArgs = passthrough.length > 0 ? passthrough : (flags.suite ? rest : rest.slice(1));
+    const res = runSuiteCommand(getSuiteDirFromConfig(root, suiteId), subArgs, { root });
+    if (res.dispatched) {
+      process.exitCode = res.exitCode ?? 0;
+    } else {
+      console.log(JSON.stringify(res));
+    }
     return;
   }
 

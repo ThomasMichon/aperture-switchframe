@@ -1172,14 +1172,43 @@ export async function serveSuiteApp(suiteDir, { intervalMs = 10000, heartbeatMs 
   return { port, stop, feed };
 }
 
-export function runSuiteCommand(suiteDir) {
+export function runSuiteCommand(suiteDir, subArgs = [], opts = {}) {
   const snap = readInstalledSuiteSlot(suiteDir);
   if (!snap) {
     return { status: 'awaiting-footprint', suiteDir, servingRevision: null, items: [] };
   }
+  const args = Array.isArray(subArgs) ? subArgs.map(String) : [];
+  if (args.length > 0 && snap.format === 'suite-v1') {
+    const [first, ...rest] = args;
+    if (first === '--help' || first === '-h' || first === 'help') {
+      const rootCmd = snap.rootCommand || snap.suiteId;
+      const cmds = (snap.apps || []).filter(a => a.kind === 'command').flatMap(a => a.commands?.length ? a.commands : [a.id]);
+      const aliasNames = Object.keys(snap.aliases || {}).sort();
+      const lines = [
+        `Usage: ${rootCmd} <command> [args...]`,
+        `Suite: ${snap.suiteId} (gen ${snap.generation ?? 1})`,
+        `Commands: ${cmds.join(', ') || '(none)'}`,
+        ...(aliasNames.length ? [`Aliases: ${aliasNames.map(a => `${a} -> ${snap.aliases[a].join(' ')}`).join(', ')}`] : []),
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return { status: 'help', exitCode: 0, dispatched: true };
+    }
+    const aliasTarget = snap.aliases && Object.prototype.hasOwnProperty.call(snap.aliases, first)
+      ? snap.aliases[first]
+      : null;
+    if (aliasTarget) {
+      const [targetApp, ...prefix] = aliasTarget;
+      const r = runSuiteAppCommand(suiteDir, targetApp, [...prefix, ...rest], opts);
+      return { ...r, dispatched: true };
+    }
+    const r = runSuiteAppCommand(suiteDir, first, rest, opts);
+    return { ...r, dispatched: true };
+  }
   return {
     status: 'ready',
     suiteId: snap.suiteId,
+    rootCommand: snap.rootCommand || snap.suiteId,
+    aliases: snap.aliases || {},
     generation: snap.generation ?? 1,
     servingRevision: snap.revision,
     commit: snap.commit,

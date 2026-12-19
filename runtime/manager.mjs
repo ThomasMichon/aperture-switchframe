@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync,
+  chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync,
   readFileSync, rmSync, statSync, watch as fsWatch, writeFileSync,
 } from 'node:fs';
 import { createConnection, createServer as createNetServer } from 'node:net';
@@ -18,7 +18,7 @@ import {
   loadoutDir, loadoutPointerPath, localOverridesPath, mergeVersionedState, normalizeLocalPath, publishEffectiveLoadout,
   readEffectiveLoadout, readInstalledSuiteSlot, readJson, readRegular, readVersionedState, replaceFile,
   resolveCachePaths, resolveContainedPath, resolveEffectiveLoadout, resolveSuiteDir,
-  setBelowNormalPriority, supervisorPipePath, verifyManagerSlot, withSingleFlightLock,
+  setBelowNormalPriority, sharedBinDir, supervisorPipePath, verifyManagerSlot, withSingleFlightLock,
   withSingleFlightLockSync, writeJson,
 } from './store.mjs';
 import {
@@ -617,7 +617,34 @@ export function validateConfig(raw) {
     };
   }
 
-  return { format: 1, product, suites: validatedSuites, loadout, harnessOverlays, cadenceMinutes, configPollMinutes, taskName, taskMode, cache };
+  const commandNamespaces = {};
+  if (raw.commandNamespaces !== undefined && raw.commandNamespaces !== null) {
+    if (typeof raw.commandNamespaces !== 'object' || Array.isArray(raw.commandNamespaces)) {
+      throw new Error('Config "commandNamespaces" must be an object mapping suiteId -> namespacePrefix');
+    }
+    for (const [sid, ns] of Object.entries(raw.commandNamespaces)) {
+      if (!SUITE_ID_RE.test(sid) || typeof ns !== 'string' || !SUITE_ID_RE.test(ns)) {
+        throw new Error(`Invalid commandNamespaces entry: "${sid}" -> "${ns}"`);
+      }
+      commandNamespaces[sid] = ns;
+    }
+  }
+  const registerPath = raw.registerPath === undefined ? undefined : Boolean(raw.registerPath);
+
+  return {
+    format: 1,
+    product,
+    suites: validatedSuites,
+    loadout,
+    harnessOverlays,
+    ...(Object.keys(commandNamespaces).length > 0 ? { commandNamespaces } : {}),
+    ...(registerPath !== undefined ? { registerPath } : {}),
+    cadenceMinutes,
+    configPollMinutes,
+    taskName,
+    taskMode,
+    cache,
+  };
 }
 
 function writeStableEntryStubs(root, nodeExe) {
@@ -653,7 +680,7 @@ function writeSuiteCommandStub(root, suiteDir, suiteId, cmdName, nodeExe, mode =
   if (!existsSync(ps1Path)) {
     const invoke = mode === 'run-app'
       ? `& $node $dispatch run-app --suite "${suiteId}" --app "${cmdName}" -- @args`
-      : `& $node $dispatch suite-cmd --suite "${suiteId}" @args`;
+      : `& $node $dispatch suite-cmd --suite "${suiteId}" -- @args`;
     const ps1 = [
       '$ErrorActionPreference = "Stop"',
       `$node = "${nodeExe.replaceAll('"', '`"')}"`,
@@ -668,9 +695,185 @@ function writeSuiteCommandStub(root, suiteDir, suiteId, cmdName, nodeExe, mode =
   if (!existsSync(cmdPath)) {
     const invoke = mode === 'run-app'
       ? `"${nodeExe}" "${dispatch}" run-app --suite "${suiteId}" --app "${cmdName}" -- %*`
-      : `"${nodeExe}" "${dispatch}" suite-cmd --suite "${suiteId}" %*`;
+      : `"${nodeExe}" "${dispatch}" suite-cmd --suite "${suiteId}" -- %*`;
     replaceFile(cmdPath, Buffer.from(`@echo off\r\n${invoke}\r\n`, 'utf8'));
   }
+}
+
+const PEER_STUB_MARKER = 'switchframe-managed-peer-stub';
+
+function writeManagedPeerStub(binDir, cmdName, nodeExe, dispatchPath, suiteId = null) {
+  const written = [];
+  if (process.platform === 'win32') {
+    const ps1Path = join(binDir, `${cmdName}.ps1`);
+    const psInvoke = suiteId
+      ? `& $node $dispatch suite-cmd --suite "${suiteId}" -- @args`
+      : '& $node $dispatch @args';
+    const ps1 = [
+      `# ${PEER_STUB_MARKER} suite=${suiteId || 'switchframe'}`,
+      '$ErrorActionPreference = "Stop"',
+      `$node = "${nodeExe.replaceAll('"', '`"')}"`,
+      `$dispatch = "${dispatchPath.replaceAll('"', '`"')}"`,
+      psInvoke,
+      'exit $LASTEXITCODE',
+      '',
+    ].join('\r\n');
+    replaceFile(ps1Path, Buffer.from(ps1, 'utf8'));
+    const cmdPath = join(binDir, `${cmdName}.cmd`);
+    const cmdInvoke = suiteId
+      ? `"${nodeExe}" "${dispatchPath}" suite-cmd --suite "${suiteId}" -- %*`
+      : `"${nodeExe}" "${dispatchPath}" %*`;
+    const cmd = `@echo off\r\n@rem ${PEER_STUB_MARKER} suite=${suiteId || 'switchframe'}\r\n${cmdInvoke}\r\n`;
+    replaceFile(cmdPath, Buffer.from(cmd, 'utf8'));
+    written.push(cmdPath, ps1Path);
+  } else {
+    const shPath = join(binDir, cmdName);
+    const shInvoke = suiteId
+      ? `exec "${nodeExe}" "${dispatchPath}" suite-cmd --suite "${suiteId}" -- "$@"`
+      : `exec "${nodeExe}" "${dispatchPath}" "$@"`;
+    const sh = `#!/bin/sh\n# ${PEER_STUB_MARKER} suite=${suiteId || 'switchframe'}\n${shInvoke}\n`;
+    replaceFile(shPath, Buffer.from(sh, 'utf8'));
+    try { chmodSync(shPath, 0o755); } catch {}
+    written.push(shPath);
+  }
+  return written;
+}
+
+export function ensureSharedBinOnUserPath(binDir) {
+  if (process.platform !== 'win32') {
+    return { registered: false, platform: process.platform, binDir };
+  }
+  const normTarget = normalizeLocalPath(binDir);
+  const ps = `
+    $ErrorActionPreference = 'Stop'
+    $target = '${normTarget.replaceAll("'", "''")}'
+    $cur = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $parts = @()
+    if ($cur) { $parts = @($cur -split ';' | Where-Object { $_ -and $_.Trim().Length -gt 0 }) }
+    $exists = $false
+    foreach ($p in $parts) {
+      if ($p.Trim().TrimEnd('\\').Equals($target.TrimEnd('\\'), [StringComparison]::OrdinalIgnoreCase)) { $exists = $true; break }
+    }
+    if (-not $exists) {
+      $next = (@($target) + $parts) -join ';'
+      [Environment]::SetEnvironmentVariable('Path', $next, 'User')
+      Write-Output 'ADDED'
+    } else {
+      Write-Output 'ALREADY_PRESENT'
+    }
+  `;
+  const psExe = join(process.env.SYSTEMROOT || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const enc = Buffer.from(ps, 'utf16le').toString('base64');
+  const r = spawnSync(psExe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
+    env: buildMinimalEnv({ extraPath: [dirname(psExe)] }),
+    windowsHide: true,
+    shell: false,
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  if (r.error || r.status !== 0) {
+    return { registered: false, error: (r.stderr || r.stdout || r.error?.message || 'PATH update failed').trim(), binDir: normTarget };
+  }
+  return { registered: true, event: (r.stdout || '').trim() || 'OK', binDir: normTarget };
+}
+
+// Reconciles the single shared peer `bin/` directory (`%LOCALAPPDATA%\.aperture\bin` on Windows)
+// where `switchframe` lives as a peer to each active suite's root command (e.g. `aperture`, `citadel`).
+// If two suites claim the same binstub name (or reserved `switchframe`), Switchframe balks and
+// rejects the colliding stub(s) with explicit `commandNamespaces` remediation options.
+export function syncSharedPeerBin(rootInput, cfg, nodeExe = process.execPath, { appliedState = null, registerUserPath = null } = {}) {
+  const root = normalizeLocalPath(rootInput);
+  const binDir = ensureDir(sharedBinDir(root));
+  const dispatchPath = join(root, 'bin', 'dispatch.mjs');
+  const policies = activeSuitePolicies(cfg, appliedState);
+  const namespaces = cfg.commandNamespaces || {};
+
+  // Group suites by their effective peer command name so collisions fail closed before writing.
+  const claims = new Map(); // cmdName -> [{ suiteId, baseCommand, namespace }]
+  for (const sid of Object.keys(policies).sort()) {
+    const suiteDir = resolveSuiteDir(root, sid, policies[sid]);
+    let snap = null;
+    try { snap = readInstalledSuiteSlot(suiteDir); } catch { continue; }
+    const baseCommand = (snap?.format === 'suite-v1' && snap.rootCommand) ? snap.rootCommand : sid;
+    const ns = namespaces[sid] || null;
+    const effective = ns ? `${ns}-${baseCommand}` : baseCommand;
+    if (!claims.has(effective)) claims.set(effective, []);
+    claims.get(effective).push({ suiteId: sid, baseCommand, namespace: ns });
+  }
+
+  const conflicts = [];
+  const stubs = { switchframe: { suiteId: 'switchframe', command: 'switchframe' } };
+  const expectedFiles = new Set();
+
+  for (const f of writeManagedPeerStub(binDir, 'switchframe', nodeExe, dispatchPath, null)) {
+    expectedFiles.add(f.toLowerCase());
+  }
+
+  for (const [cmdName, claimants] of claims.entries()) {
+    if (cmdName === 'switchframe') {
+      conflicts.push({
+        kind: 'reserved-command',
+        command: cmdName,
+        suites: claimants.map(c => c.suiteId),
+        remediation: `Command "${cmdName}" is reserved for Switchframe itself. Namespace the suite in config.json via "commandNamespaces": { "${claimants[0].suiteId}": "<prefix>" }.`,
+      });
+      continue;
+    }
+    if (claimants.length > 1) {
+      const sids = claimants.map(c => c.suiteId);
+      const nsExample = Object.fromEntries(sids.map(s => [s, s]));
+      conflicts.push({
+        kind: 'binstub-collision',
+        command: cmdName,
+        suites: sids,
+        remediation: `Multiple suites claim binstub "${cmdName}" (${sids.join(', ')}). Rejecting colliding stub; namespace one or both in config.json via "commandNamespaces": ${JSON.stringify(nsExample)}.`,
+      });
+      continue;
+    }
+    const { suiteId } = claimants[0];
+    stubs[cmdName] = { suiteId, command: cmdName };
+    for (const f of writeManagedPeerStub(binDir, cmdName, nodeExe, dispatchPath, suiteId)) {
+      expectedFiles.add(f.toLowerCase());
+    }
+  }
+
+  // Prune stale Switchframe-managed peer stubs for withdrawn/renamed suites without touching foreign files.
+  const pruned = [];
+  if (existsSync(binDir)) {
+    for (const name of readdirSync(binDir)) {
+      const full = join(binDir, name);
+      if (expectedFiles.has(full.toLowerCase())) continue;
+      try {
+        const st = lstatSync(full);
+        if (!st.isFile() || st.isSymbolicLink() || st.size > 4096) continue;
+        const head = readFileSync(full, 'utf8');
+        if (head.includes(PEER_STUB_MARKER)) {
+          rmSync(full, { force: true });
+          pruned.push(name);
+        }
+      } catch { /* Ignore unreadable entries. */ }
+    }
+  }
+
+  let pathResult = { registered: false, skipped: true, binDir };
+  const isDefaultInstall = (() => {
+    try { return normalizeLocalPath(root).toLowerCase() === normalizeLocalPath(defaultRoot()).toLowerCase(); }
+    catch { return false; }
+  })();
+  const shouldRegister = registerUserPath === true
+    || (registerUserPath === null && cfg.registerPath !== false && isDefaultInstall);
+  if (shouldRegister) {
+    pathResult = ensureSharedBinOnUserPath(binDir);
+  }
+
+  return {
+    ok: conflicts.length === 0,
+    binDir,
+    stubs,
+    conflicts,
+    pruned,
+    pathRegistration: pathResult,
+  };
 }
 
 function writeSuiteStubs(root, suiteId, policy, nodeExe) {
@@ -1736,6 +1939,14 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       effectiveLoadoutResult = { event: 'error', reason: err.message };
     }
 
+    // Step 2.6: Reconcile single shared peer bin directory (`switchframe` + per-suite root stubs).
+    let peerBinResult = null;
+    try {
+      peerBinResult = syncSharedPeerBin(root, cfg, process.execPath, { appliedState });
+    } catch (err) {
+      peerBinResult = { ok: false, error: err.message };
+    }
+
     // Step 3: Automatic safe cache & slot purging as auto-updates progress.
     let gcResult = null;
     if (cfg.cache?.autoGc !== false) {
@@ -1751,6 +1962,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       manager: managerResult,
       ...(loadoutResult ? { loadout: loadoutResult } : {}),
       ...(effectiveLoadoutResult ? { effectiveLoadout: effectiveLoadoutResult } : {}),
+      ...(peerBinResult ? { peerBin: peerBinResult } : {}),
       suites: suiteResults,
       gc: gcResult,
     };
