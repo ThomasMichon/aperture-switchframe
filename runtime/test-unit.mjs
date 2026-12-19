@@ -346,4 +346,24 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(aRes.exitCode, 0);
     assert.deepEqual(JSON.parse(readFileSync(outAlias, 'utf8')).slice(-4), ['maintain', '--dry-run', '--out', outAlias]);
   });
+
+  test('validateConfig defaults omitted loadout.machineId to sanitized hostname while still rejecting invalid explicit values', () => {
+    const cfg = validateConfig({
+      suites: { 'aperture-harness': { mode: 'git-main', repo: 'https://github.com/example/a' } },
+      loadout: {
+        source: { mode: 'git-main', repo: 'https://github.com/example/k', branch: 'main', file: 'config/aperture/loadout.json' },
+      },
+    });
+    assert.match(cfg.loadout.machineId, /^[a-z0-9][a-z0-9._-]{0,63}$/iu);
+    assert.throws(
+      () => validateConfig({
+        suites: { 'aperture-harness': { mode: 'git-main', repo: 'https://github.com/example/a' } },
+        loadout: {
+          machineId: 'bad id!',
+          source: { mode: 'git-main', repo: 'https://github.com/example/k', branch: 'main', file: 'config/aperture/loadout.json' },
+        },
+      }),
+      /Invalid loadout\.machineId/u,
+    );
+  });
 });
