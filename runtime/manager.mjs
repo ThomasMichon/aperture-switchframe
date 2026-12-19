@@ -4,6 +4,7 @@ import {
   readFileSync, rmSync, statSync, watch as fsWatch, writeFileSync,
 } from 'node:fs';
 import { createConnection, createServer as createNetServer } from 'node:net';
+import { hostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -518,7 +519,10 @@ export function validateConfig(raw) {
     if (!lo || typeof lo !== 'object' || Array.isArray(lo)) {
       throw new Error('Config "loadout" must be a JSON object');
     }
-    if (typeof lo.machineId !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/iu.test(lo.machineId)) {
+    const resolvedMachineId = lo.machineId === undefined || lo.machineId === null
+      ? (String(hostname() || 'local').toLowerCase().replace(/[^a-z0-9._-]/gu, '-').replace(/^[^a-z0-9]+/u, '').slice(0, 64) || 'local')
+      : lo.machineId;
+    if (typeof resolvedMachineId !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/iu.test(resolvedMachineId)) {
       throw new Error(`Invalid loadout.machineId: "${lo.machineId}"`);
     }
     const src = lo.source;
@@ -546,7 +550,7 @@ export function validateConfig(raw) {
         allowedSuites[id] = validateSuitePolicy(id, policy);
       }
     }
-    loadout = { machineId: lo.machineId, source: validatedSource, allowedSuites };
+    loadout = { machineId: resolvedMachineId, source: validatedSource, allowedSuites };
   }
 
   const harnessOverlays = {};
