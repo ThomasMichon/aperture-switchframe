@@ -9,13 +9,13 @@ import { get as httpsGet } from 'node:https';
 import { dirname, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { pruneGitStore } from './git.mjs';
-import { reconcileDesiredStateLedger, sweepOrphanedLedgerResources } from './ledger.mjs';
 import {
   FILE_LIMIT, MANIFEST_LIMIT, activeSuitePolicies, assertSafeRelPath, buildMinimalEnv,
   currentPlatform, decodeSuiteManifest, digest, ensureDir, followSlot, isProcessAlive,
   loadoutDir, loadoutPointerPath, publishNewFolder, readEffectiveLoadout,
-  readInstalledSuiteSlot, readJson, readRegular, resolveCachePaths, resolveContainedPath,
-  resolveSuiteDir, setBelowNormalPriority, writeJson,
+  readInstalledSuiteSlot, readJson, readRegular, reconcileDesiredStateLedger,
+  resolveCachePaths, resolveContainedPath, resolveSuiteDir, setBelowNormalPriority,
+  sweepOrphanedLedgerResources, writeJson,
 } from './store.mjs';
 
 const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
@@ -466,6 +466,7 @@ export function runGarbageCollection(root, cfg) {
   const protectedEnvs = new Set();
   const protectedBlobs = new Set();
   const protectedRevisionsBySuite = new Map();
+  const protectedSlotDirsBySuite = new Map();
   const liveSuiteAppKeys = new Set();
   const removed = { managerSlots: [], suiteSlots: [], envs: [], blobs: [], peerFiles: [], orphanTemps: [], orphanSources: [], ledgerStateDirs: [] };
   const archivedLedgerStateDirs = [];
@@ -721,6 +722,8 @@ export function runGarbageCollection(root, cfg) {
         if (keepSlotNames.has(s.name)) {
           if (!protectedRevisionsBySuite.has(id)) protectedRevisionsBySuite.set(id, new Set());
           protectedRevisionsBySuite.get(id).add(s.name);
+          if (!protectedSlotDirsBySuite.has(id)) protectedSlotDirsBySuite.set(id, []);
+          protectedSlotDirsBySuite.get(id).push({ slotDir: s.full, suiteDir });
           // Record referenced shared environments and blobs from this protected slot.
           const metaPath = join(s.full, 'metadata.json');
           if (existsSync(metaPath)) {
@@ -942,6 +945,7 @@ export function runGarbageCollection(root, cfg) {
     }
     const ledgerSweep = sweepOrphanedLedgerResources(root, {
       protectedRevisionsBySuite,
+      protectedSlotDirsBySuite,
       liveSuiteKeys: liveSuiteAppKeys,
       deferred,
     });

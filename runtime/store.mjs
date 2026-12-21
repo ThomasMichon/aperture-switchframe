@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
-  openSync, readFileSync, readSync, renameSync, rmSync, watch as fsWatch, writeFileSync,
+  openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, watch as fsWatch, writeFileSync,
 } from 'node:fs';
-import { constants as osConstants, setPriority } from 'node:os';
+import { constants as osConstants, homedir, setPriority } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const FILE_LIMIT = 256 * 1024;
@@ -1514,4 +1514,707 @@ export function readEffectiveLoadout(root) {
   }
   return { pointer: ptr, snapshot: snap, pointerPath: ptrPath, snapshotPath };
 }
+
+// --- Desired-State Ledger (`<root>/applied-ledger.json`) ---
+
+export const LEDGER_SCHEMA_VERSION = SUPPORTED_STATE_SCHEMA_VERSION;
+const MAX_COMPLETED_RETIREMENTS = 128;
+
+function isPlainObj(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+export function appliedLedgerPath(root) {
+  return join(root, 'applied-ledger.json');
+}
+
+export function emptyAppliedLedger(nowIso = new Date().toISOString()) {
+  return {
+    schemaVersion: LEDGER_SCHEMA_VERSION,
+    updatedAt: nowIso,
+    active: {},
+    orphaned: {},
+    systemDepRefcounts: {},
+    pendingMaintenance: [],
+    completedRetirements: {},
+  };
+}
+
+/**
+ * Reads `<root>/applied-ledger.json` under the cross-release state contract:
+ * - Missing file -> empty v1 ledger.
+ * - Unversioned N-1 record -> defaults to schemaVersion 1.
+ * - N+1 unknown fields -> tolerated and preserved on write.
+ * - Breaking v2+ record -> refused before selection/activation.
+ */
+export function readAppliedLedger(root) {
+  const path = appliedLedgerPath(root);
+  if (!existsSync(path)) return emptyAppliedLedger();
+  const doc = readVersionedState(path, {
+    limit: FILE_LIMIT,
+    supportedVersion: LEDGER_SCHEMA_VERSION,
+    label: 'applied-ledger.json',
+  });
+  return {
+    ...doc,
+    schemaVersion: doc.schemaVersion ?? LEDGER_SCHEMA_VERSION,
+    active: isPlainObj(doc.active) ? { ...doc.active } : {},
+    orphaned: isPlainObj(doc.orphaned) ? { ...doc.orphaned } : {},
+    systemDepRefcounts: isPlainObj(doc.systemDepRefcounts) ? { ...doc.systemDepRefcounts } : {},
+    pendingMaintenance: Array.isArray(doc.pendingMaintenance) ? [...doc.pendingMaintenance] : [],
+    completedRetirements: isPlainObj(doc.completedRetirements) ? { ...doc.completedRetirements } : {},
+  };
+}
+
+export function assertLedgerCompatible(root) {
+  if (existsSync(appliedLedgerPath(root))) readAppliedLedger(root);
+}
+
+function pruneCompletedRetirements(map, maxEntries = MAX_COMPLETED_RETIREMENTS) {
+  const entries = Object.entries(map || {});
+  if (entries.length <= maxEntries) return { ...map };
+  entries.sort((a, b) => String(b[1]?.completedAt || '').localeCompare(String(a[1]?.completedAt || '')));
+  const out = {};
+  for (const [k, v] of entries.slice(0, maxEntries)) out[k] = v;
+  return out;
+}
+
+export function writeAppliedLedger(root, prevDoc, nextPatch) {
+  const base = isPlainObj(prevDoc) ? prevDoc : emptyAppliedLedger();
+  const merged = mergeVersionedState(base, nextPatch, {
+    supportedVersion: LEDGER_SCHEMA_VERSION,
+    label: 'applied-ledger.json',
+  });
+  // Replace collection maps wholesale so genuinely retired keys are removed, while callers
+  // already recursively preserved nested N+1 unknown fields on surviving entries via deepMergePreservingUnknown.
+  if (nextPatch.active !== undefined) merged.active = nextPatch.active;
+  if (nextPatch.orphaned !== undefined) merged.orphaned = nextPatch.orphaned;
+  if (nextPatch.systemDepRefcounts !== undefined) merged.systemDepRefcounts = nextPatch.systemDepRefcounts;
+  if (nextPatch.pendingMaintenance !== undefined) merged.pendingMaintenance = nextPatch.pendingMaintenance;
+  if (nextPatch.completedRetirements !== undefined) {
+    merged.completedRetirements = pruneCompletedRetirements(nextPatch.completedRetirements);
+  }
+  const checkBytes = Buffer.byteLength(`${JSON.stringify(merged, null, 2)}\n`, 'utf8');
+  if (checkBytes > FILE_LIMIT) {
+    merged.completedRetirements = pruneCompletedRetirements(merged.completedRetirements, 16);
+    const trimmedBytes = Buffer.byteLength(`${JSON.stringify(merged, null, 2)}\n`, 'utf8');
+    if (trimmedBytes > FILE_LIMIT) {
+      throw new Error(`Refusing to write oversized applied-ledger.json (${trimmedBytes} bytes > ${FILE_LIMIT} byte limit)`);
+    }
+  }
+  writeJson(appliedLedgerPath(root), merged);
+  return merged;
+}
+
+function resourceKey(suiteId, kind, id) {
+  return `${suiteId}:${kind}:${id}`;
+}
+
+function specHashOf(spec) {
+  return digest(Buffer.from(JSON.stringify(spec), 'utf8')).slice(0, 16);
+}
+
+export function resolveStateDirBase(suiteDir, stateDirSpec) {
+  const scope = stateDirSpec.scope || defaultScopeForStateDirClass(stateDirSpec.class);
+  if (scope === 'user-home') return join(homedir(), '.aperture');
+  const sub = scope === 'suite-cache' ? 'cache' : (scope === 'suite-runtime' ? 'runtime' : 'state');
+  return join(suiteDir, sub);
+}
+
+export function resolveStateDirPath(suiteDir, stateDirSpec) {
+  return resolveContainedPath(resolveStateDirBase(suiteDir, stateDirSpec), stateDirSpec.path);
+}
+
+function normPathKey(p) {
+  const r = resolve(p);
+  return process.platform === 'win32' ? r.toLowerCase() : r;
+}
+
+function pathsOverlap(a, b) {
+  const ka = normPathKey(a);
+  const kb = normPathKey(b);
+  if (ka === kb) return true;
+  const pa = ka.endsWith(sep) ? ka : `${ka}${sep}`;
+  const pb = kb.endsWith(sep) ? kb : `${kb}${sep}`;
+  return ka.startsWith(pb) || kb.startsWith(pa);
+}
+
+/**
+ * Walks every existing ancestor segment from `anchorDir` down to `targetPath` using `lstatSync`
+ * (never `existsSync`, so dangling symlinks are detected and rejected) plus `realpathSync` containment.
+ */
+function inspectContainedNoSymlinkPath(anchorDir, targetPath) {
+  const absAnchor = resolve(anchorDir);
+  const absTarget = resolve(targetPath);
+  const rel = relative(absAnchor, absTarget);
+  if (rel.startsWith('..') || rel.includes(`..${sep}`) || resolve(absAnchor, rel) !== absTarget) {
+    return { safe: false, exists: false, isSymlink: false, reason: 'path-outside-anchor' };
+  }
+  const anchorSt = lstatSync(absAnchor, { throwIfNoEntry: false });
+  if (!anchorSt) return { safe: true, exists: false, isSymlink: false };
+  if (anchorSt.isSymbolicLink()) return { safe: false, exists: true, isSymlink: true, reason: 'anchor-is-symlink' };
+
+  const realAnchor = realpathSync(absAnchor);
+  const segments = rel ? rel.split(/[\\/]+/u).filter(Boolean) : [];
+  let cur = absAnchor;
+  for (let i = 0; i < segments.length; i++) {
+    cur = join(cur, segments[i]);
+    const st = lstatSync(cur, { throwIfNoEntry: false });
+    if (!st) return { safe: true, exists: false, isSymlink: false };
+    if (st.isSymbolicLink()) return { safe: false, exists: true, isSymlink: true, reason: 'symlink-in-path' };
+    const realCur = realpathSync(cur);
+    if (!pathsOverlap(realCur, realAnchor) || !normPathKey(realCur).startsWith(normPathKey(realAnchor))) {
+      return { safe: false, exists: true, isSymlink: false, reason: 'realpath-escape' };
+    }
+  }
+  return { safe: true, exists: true, isSymlink: false };
+}
+
+function stripOrphanFields(rec) {
+  if (!isPlainObj(rec)) return {};
+  const copy = { ...rec };
+  delete copy.state;
+  delete copy.orphanedAt;
+  delete copy.orphanedFromRevision;
+  delete copy.retirementAction;
+  return copy;
+}
+
+export function collectDesiredResources(root, cfg, appliedState = null) {
+  const policies = activeSuitePolicies(cfg, appliedState);
+  const desired = {};
+  const declaredRetirements = {};
+  const systemDepOwners = new Map();
+  const suiteRevisions = {};
+  const unreadableSuites = new Set();
+
+  for (const [suiteId, policy] of Object.entries(policies)) {
+    const suiteDir = resolveSuiteDir(root, suiteId, policy);
+    let snap = null;
+    try {
+      snap = readInstalledSuiteSlot(suiteDir);
+    } catch {
+      unreadableSuites.add(suiteId);
+      continue;
+    }
+    // Missing current.json on an enrolled suite is unavailable state (not withdrawal, which removes from policies).
+    if (!snap) {
+      unreadableSuites.add(suiteId);
+      continue;
+    }
+    if (snap.format !== 'suite-v1') continue;
+
+    suiteRevisions[suiteId] = { revision: snap.revision, slotId: snap.shortSlotId, suiteDir };
+
+    if (snap.rootCommand) {
+      const spec = { rootCommand: snap.rootCommand, aliases: snap.aliases || {} };
+      const k = resourceKey(suiteId, 'stub', snap.rootCommand);
+      desired[k] = {
+        key: k, suiteId, kind: 'stub', id: snap.rootCommand,
+        retentionClass: 'ephemeral', ownershipMode: 'managed', suiteDir, revision: snap.revision,
+        specHash: specHashOf(spec), spec,
+      };
+    }
+
+    for (const app of snap.apps || []) {
+      const spec = { kind: app.kind, entrypoint: app.entrypoint, commands: app.commands || [], args: app.args || [] };
+      const k = resourceKey(suiteId, app.kind, app.id);
+      desired[k] = {
+        key: k, suiteId, kind: app.kind, id: app.id,
+        retentionClass: 'ephemeral', ownershipMode: 'managed', suiteDir, revision: snap.revision,
+        specHash: specHashOf(spec), spec,
+      };
+    }
+
+    const res = snap.resources || { stateDirs: [], systemDeps: [], containers: [] };
+    for (const sd of res.stateDirs || []) {
+      const k = resourceKey(suiteId, 'stateDir', sd.id);
+      desired[k] = {
+        key: k, suiteId, kind: 'stateDir', id: sd.id,
+        retentionClass: sd.class, ownershipMode: sd.scope === 'user-home' ? 'declared-external' : 'managed',
+        suiteDir, revision: snap.revision, specHash: specHashOf(sd), spec: sd,
+      };
+    }
+    for (const dep of res.systemDeps || []) {
+      const k = resourceKey(suiteId, 'systemDep', dep.id);
+      desired[k] = {
+        key: k, suiteId, kind: 'systemDep', id: dep.id,
+        retentionClass: 'durable', ownershipMode: 'refcounted', suiteDir, revision: snap.revision,
+        specHash: specHashOf(dep), spec: dep,
+      };
+      if (!systemDepOwners.has(dep.id)) systemDepOwners.set(dep.id, new Set());
+      systemDepOwners.get(dep.id).add(suiteId);
+    }
+    for (const ctr of res.containers || []) {
+      const k = resourceKey(suiteId, 'container', ctr.id);
+      desired[k] = {
+        key: k, suiteId, kind: 'container', id: ctr.id,
+        retentionClass: 'ephemeral', ownershipMode: 'declared-external', suiteDir, revision: snap.revision,
+        specHash: specHashOf(ctr), spec: ctr,
+      };
+    }
+
+    for (const ret of snap.retirements || []) {
+      const rk = resourceKey(suiteId, ret.kind, ret.id);
+      declaredRetirements[rk] = { ...ret, suiteId, suiteDir, revision: snap.revision };
+    }
+  }
+
+  return { desired, declaredRetirements, systemDepOwners, suiteRevisions, unreadableSuites };
+}
+
+/**
+ * Pure level-triggered reconciliation: `diff(Desired(G_new), OwnedLedger)`.
+ */
+export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, nowIso = new Date().toISOString() } = {}) {
+  const prev = readAppliedLedger(root);
+  const { desired, declaredRetirements, systemDepOwners, unreadableSuites } = collectDesiredResources(root, cfg, appliedState);
+
+  const nextActive = {};
+  const nextOrphaned = { ...prev.orphaned };
+  const nextCompletedRetirements = { ...prev.completedRetirements };
+
+  const added = [];
+  const updated = [];
+  const restored = [];
+  const retired = [];
+  const orphaned = [];
+
+  for (const [k, item] of Object.entries(desired)) {
+    const existedActive = prev.active[k];
+    const existedOrphan = nextOrphaned[k];
+
+    // Materialize managed suite-local stateDirs before recording them active (symlink-safe).
+    if (item.kind === 'stateDir' && item.ownershipMode === 'managed' && item.suiteDir && item.spec?.path) {
+      try {
+        const anchorDir = resolveStateDirBase(item.suiteDir, item.spec);
+        const targetPath = resolveStateDirPath(item.suiteDir, item.spec);
+        const chk = inspectContainedNoSymlinkPath(anchorDir, targetPath);
+        if (chk.safe && !chk.exists) mkdirSync(targetPath, { recursive: true });
+      } catch { /* Non-fatal; app can also create its dir on launch. */ }
+    }
+
+    // If a stateDir changed physical path or scope while keeping its ID, retain the OLD physical path as an orphan!
+    if (existedActive && existedActive.kind === 'stateDir' && item.kind === 'stateDir'
+      && existedActive.suiteDir && existedActive.spec?.path && item.suiteDir && item.spec?.path) {
+      try {
+        const oldPath = resolveStateDirPath(existedActive.suiteDir, existedActive.spec);
+        const newPath = resolveStateDirPath(item.suiteDir, item.spec);
+        if (normPathKey(oldPath) !== normPathKey(newPath)) {
+          const movedKey = `${k}@prev:${existedActive.specHash || specHashOf(existedActive.spec)}`;
+          if (!nextOrphaned[movedKey]) {
+            nextOrphaned[movedKey] = {
+              ...existedActive,
+              key: movedKey,
+              state: 'orphaned',
+              orphanedAt: nowIso,
+              orphanedFromRevision: existedActive.revision || null,
+              retirementAction: existedActive.retentionClass === 'durable' ? 'preserve' : 'sweep-after-keepSlots',
+            };
+            orphaned.push(movedKey);
+          }
+        }
+      } catch { /* Ignore invalid path. */ }
+    }
+
+    if (existedOrphan) {
+      delete nextOrphaned[k];
+      restored.push(k);
+    }
+
+    if (!existedActive) {
+      if (!existedOrphan) added.push(k);
+      const baseRec = existedOrphan ? stripOrphanFields(existedOrphan) : {};
+      nextActive[k] = deepMergePreservingUnknown(baseRec, {
+        ...item,
+        firstSeenAt: existedOrphan?.firstSeenAt || nowIso,
+        lastSeenAt: nowIso,
+      });
+    } else if (existedActive.specHash !== item.specHash || existedActive.revision !== item.revision) {
+      updated.push(k);
+      nextActive[k] = deepMergePreservingUnknown(existedActive, {
+        ...item,
+        firstSeenAt: existedActive.firstSeenAt || nowIso,
+        lastSeenAt: nowIso,
+      });
+    } else {
+      nextActive[k] = { ...existedActive, lastSeenAt: nowIso };
+    }
+  }
+
+  for (const [k, prevItem] of Object.entries(prev.active)) {
+    if (Object.hasOwn(desired, k)) continue;
+    if (unreadableSuites.has(prevItem.suiteId)) {
+      nextActive[k] = { ...prevItem };
+      if (prevItem.kind === 'systemDep') {
+        if (!systemDepOwners.has(prevItem.id)) systemDepOwners.set(prevItem.id, new Set());
+        systemDepOwners.get(prevItem.id).add(prevItem.suiteId);
+      }
+      continue;
+    }
+    const explicitRet = declaredRetirements[k] || null;
+    if (prevItem.retentionClass === 'ephemeral') {
+      retired.push(k);
+      const defaultEphemeralAction = prevItem.kind === 'container' ? 'queue-maintain-remove' : 'drain-and-delete';
+      nextOrphaned[k] = {
+        ...prevItem,
+        state: 'retired',
+        orphanedAt: nowIso,
+        orphanedFromRevision: prevItem.revision || null,
+        retirementAction: explicitRet?.action || defaultEphemeralAction,
+      };
+    } else {
+      orphaned.push(k);
+      nextOrphaned[k] = {
+        ...prevItem,
+        state: 'orphaned',
+        orphanedAt: nowIso,
+        orphanedFromRevision: prevItem.revision || null,
+        retirementAction: explicitRet?.action || (prevItem.retentionClass === 'durable' ? 'preserve' : 'sweep-after-keepSlots'),
+      };
+    }
+  }
+
+  for (const [k, ret] of Object.entries(declaredRetirements)) {
+    if (Object.hasOwn(nextActive, k)) continue;
+    if (nextOrphaned[k]) {
+      nextOrphaned[k] = { ...nextOrphaned[k], retirementAction: ret.action };
+    } else if (!nextCompletedRetirements[k]) {
+      const legacyClass = ret.kind === 'stateDir' && ret.action === 'drain-and-delete' ? 'cache' : 'durable';
+      const legacyScope = ret.scope || defaultScopeForStateDirClass(legacyClass);
+      nextOrphaned[k] = {
+        key: k, suiteId: ret.suiteId, kind: ret.kind, id: ret.id,
+        retentionClass: legacyClass, suiteDir: ret.suiteDir, revision: ret.revision,
+        orphanedAt: nowIso, orphanedFromRevision: null,
+        state: 'orphaned', retirementAction: ret.action,
+        spec: ret.target ? { id: ret.id, path: ret.target, class: legacyClass, scope: legacyScope } : { id: ret.id },
+      };
+      orphaned.push(k);
+    }
+  }
+
+  // Cross-suite refcounting for Class C systemDeps + pendingMaintenance (preserving nested N+1 fields).
+  const prevMaintById = new Map();
+  for (const m of prev.pendingMaintenance || []) {
+    if (m && typeof m.id === 'string') prevMaintById.set(m.id, m);
+  }
+  const nextRefcounts = {};
+  const allDepIds = new Set([...Object.keys(prev.systemDepRefcounts || {}), ...systemDepOwners.keys()]);
+  const pendingMaintenance = [];
+
+  for (const depId of [...allDepIds].sort()) {
+    const prevRef = isPlainObj(prev.systemDepRefcounts?.[depId]) ? prev.systemDepRefcounts[depId] : {};
+    const owners = systemDepOwners.has(depId) ? [...systemDepOwners.get(depId)].sort() : [];
+    const count = owners.length;
+    if (count > 0) {
+      const nextEntry = { ...prevRef, owners, count, updatedAt: nowIso };
+      delete nextEntry.zeroedAt;
+      nextRefcounts[depId] = nextEntry;
+    } else {
+      const zeroedAt = prevRef.zeroedAt || nowIso;
+      nextRefcounts[depId] = { ...prevRef, owners: [], count: 0, zeroedAt, updatedAt: nowIso };
+      const mId = `remove-systemDep:${depId}`;
+      pendingMaintenance.push(deepMergePreservingUnknown(prevMaintById.get(mId) || {}, {
+        id: mId, kind: 'systemDep', resourceId: depId,
+        action: 'queue-maintain-remove', reason: 'refcount-zero', since: zeroedAt,
+      }));
+    }
+  }
+
+  for (const [k, item] of Object.entries(nextOrphaned)) {
+    if (item.retirementAction === 'queue-maintain-remove' || item.retirementAction === 'queue-maintain-purge') {
+      if (item.kind === 'systemDep' && ((nextRefcounts[item.id]?.count || 0) > 0 || pendingMaintenance.some(m => m.resourceId === item.id))) {
+        continue;
+      }
+      const mId = `${item.retirementAction}:${k}`;
+      pendingMaintenance.push(deepMergePreservingUnknown(prevMaintById.get(mId) || {}, {
+        id: mId, suiteId: item.suiteId, kind: item.kind, resourceId: item.id,
+        action: item.retirementAction, reason: item.kind === 'container' ? 'container-retired' : 'declared-retirement',
+        since: item.orphanedAt || nowIso,
+      }));
+    }
+  }
+
+  writeAppliedLedger(root, prev, {
+    updatedAt: nowIso,
+    active: nextActive,
+    orphaned: nextOrphaned,
+    systemDepRefcounts: nextRefcounts,
+    pendingMaintenance,
+    completedRetirements: nextCompletedRetirements,
+  });
+
+  return {
+    schemaVersion: LEDGER_SCHEMA_VERSION,
+    activeCount: Object.keys(nextActive).length,
+    orphanedCount: Object.keys(nextOrphaned).length,
+    ...(unreadableSuites.size ? { unreadableSuites: [...unreadableSuites].sort() } : {}),
+    added, updated, restored, retired, orphaned,
+    pendingMaintenanceCount: pendingMaintenance.length,
+    pendingMaintenance,
+    systemDepRefcounts: nextRefcounts,
+  };
+}
+
+function safeRemoveDirStrict(anchorDir, target, deferred) {
+  const check = inspectContainedNoSymlinkPath(anchorDir, target);
+  if (!check.safe) {
+    if (deferred) deferred.push({ path: target, reason: check.reason || 'unsafe-symlink' });
+    return false;
+  }
+  if (!check.exists) return true;
+  try {
+    rmSync(target, { recursive: true, force: true });
+    return true;
+  } catch (err) {
+    if (deferred) deferred.push({ path: target, reason: err.code || err.message });
+    return false;
+  }
+}
+
+function removeObsoleteSuiteBinStubs(suiteDir, commands, activeSuiteCommands, deferred) {
+  const binDir = join(suiteDir, 'bin');
+  const binSt = lstatSync(binDir, { throwIfNoEntry: false });
+  if (!binSt || binSt.isSymbolicLink() || !binSt.isDirectory()) return true;
+  let allRemoved = true;
+  for (const cmd of commands || []) {
+    if (activeSuiteCommands.has(cmd)) continue;
+    for (const ext of ['', '.cmd', '.ps1']) {
+      const stubPath = join(binDir, `${cmd}${ext}`);
+      const st = lstatSync(stubPath, { throwIfNoEntry: false });
+      if (!st) continue;
+      if (st.isSymbolicLink()) { allRemoved = false; continue; }
+      try { rmSync(stubPath, { force: true }); }
+      catch (err) {
+        allRemoved = false;
+        if (deferred) deferred.push({ path: stubPath, reason: err.code || err.message });
+      }
+    }
+  }
+  return allRemoved;
+}
+
+/**
+ * Two-phase mark-and-sweep GC for orphaned Desired-State Ledger resources:
+ * - Derives protected paths from ALL active entries, ALL retained/live slot manifests, and ALL
+ *   preserved/queued/rollback-protected orphan entries so no sweep ever deletes or archives a
+ *   path needed by an active, live, retained-rollback, or preserved resource.
+ * - Honors `retirementAction` on Class B (`cache`/`runtime`) AND Class C (`durable`) paths:
+ *   only `sweep-after-keepSlots`/`drain-and-delete` on Class B auto-deletes; `archive` archives
+ *   safely into `<suiteDir>/state/archive/`; `preserve`/`queue-maintain-*` never auto-deletes.
+ * - Cleans up removed per-app `<suiteDir>/bin` stubs before reaping Class A `command` orphans.
+ */
+export function sweepOrphanedLedgerResources(root, {
+  protectedRevisionsBySuite = new Map(),
+  protectedSlotDirsBySuite = new Map(),
+  liveSuiteKeys = new Set(),
+  deferred = [],
+  nowIso = new Date().toISOString(),
+} = {}) {
+  const path = appliedLedgerPath(root);
+  if (!existsSync(path)) {
+    return { sweptStateDirs: [], archivedStateDirs: [], reapedEphemeral: [] };
+  }
+  const ledger = readAppliedLedger(root);
+  const nextOrphaned = { ...ledger.orphaned };
+  const nextCompleted = { ...ledger.completedRetirements };
+  const sweptStateDirs = [];
+  const archivedStateDirs = [];
+  const reapedEphemeral = [];
+  let changed = false;
+
+  const suiteHasLivePeer = suiteId => {
+    for (const k of liveSuiteKeys) {
+      if (k.startsWith(`${suiteId}/`)) return true;
+    }
+    return false;
+  };
+
+  // 1. Collect active stateDir paths AND active per-suite commands.
+  const activeStateDirPaths = [];
+  const activeCommandsBySuite = new Map();
+  for (const act of Object.values(ledger.active || {})) {
+    if (act?.kind === 'stateDir' && act.suiteDir && act.spec?.path) {
+      try { activeStateDirPaths.push(resolveStateDirPath(act.suiteDir, act.spec)); } catch {}
+    }
+    if (act?.kind === 'command' && Array.isArray(act.spec?.commands)) {
+      if (!activeCommandsBySuite.has(act.suiteId)) activeCommandsBySuite.set(act.suiteId, new Set());
+      for (const c of act.spec.commands) activeCommandsBySuite.get(act.suiteId).add(c);
+    }
+  }
+
+  // 2. Collect stateDir paths declared by EVERY retained/live slot manifest on disk!
+  const retainedSlotStateDirPaths = [];
+  for (const [, slotDirs] of protectedSlotDirsBySuite.entries()) {
+    for (const info of slotDirs || []) {
+      const slotDir = typeof info === 'string' ? info : info.slotDir;
+      const suiteDir = typeof info === 'string' ? dirname(dirname(slotDir)) : info.suiteDir;
+      const sj = join(slotDir, 'suite.json');
+      if (!existsSync(sj)) continue;
+      try {
+        const raw = JSON.parse(readFileSync(sj, 'utf8'));
+        const { resources } = decodeSuiteResourcesAndRetirements(raw);
+        for (const sd of resources.stateDirs || []) {
+          retainedSlotStateDirPaths.push(resolveStateDirPath(suiteDir, sd));
+        }
+      } catch { /* Ignore unreadable slot manifest. */ }
+    }
+  }
+
+  const isOrphanRollbackProtected = item => {
+    const protectedSet = protectedRevisionsBySuite.get(item.suiteId);
+    const rev = item.orphanedFromRevision;
+    if (rev) {
+      return Boolean(protectedSet && (protectedSet.has(rev) || protectedSet.has(rev.slice(0, 16))));
+    }
+    // Legacy pre-ledger retirement (orphanedFromRevision === null): defer while any live peer exists in the suite.
+    return suiteHasLivePeer(item.suiteId);
+  };
+
+  // 3. Collect protected paths from OTHER orphans that are preserved, queued for maintenance, or rollback-protected!
+  const protectedOrphanPathsByKey = new Map();
+  for (const [k, item] of Object.entries(ledger.orphaned)) {
+    if (item?.kind !== 'stateDir' || !item.suiteDir || !item.spec?.path) continue;
+    const preservedOrQueued = item.retirementAction === 'preserve'
+      || item.retirementAction === 'queue-maintain-purge'
+      || item.retirementAction === 'queue-maintain-remove';
+    if (preservedOrQueued || isOrphanRollbackProtected(item)) {
+      try { protectedOrphanPathsByKey.set(k, resolveStateDirPath(item.suiteDir, item.spec)); } catch {}
+    }
+  }
+
+  const overlapsActive = p => activeStateDirPaths.some(a => pathsOverlap(p, a));
+  const overlapsProtected = (selfKey, p) => {
+    if (retainedSlotStateDirPaths.some(r => pathsOverlap(p, r))) return true;
+    for (const [ok, op] of protectedOrphanPathsByKey.entries()) {
+      if (ok !== selfKey && pathsOverlap(p, op)) return true;
+    }
+    return false;
+  };
+
+  for (const [k, item] of Object.entries(ledger.orphaned)) {
+    // 1. Class A ephemeral entries: perform kind-specific cleanup before reaping ownership!
+    if (item.retentionClass === 'ephemeral') {
+      if (item.kind === 'container' && item.retirementAction === 'queue-maintain-remove') {
+        // Container Manager owns container removal; keep ownership record until reconciled/cleared!
+        continue;
+      }
+      const appLiveKey = `${item.suiteId}/${item.id}`;
+      if (liveSuiteKeys.has(appLiveKey)) continue;
+      if (item.kind === 'command' && item.suiteDir && Array.isArray(item.spec?.commands) && item.spec.commands.length) {
+        const cleaned = removeObsoleteSuiteBinStubs(
+          item.suiteDir, item.spec.commands, activeCommandsBySuite.get(item.suiteId) || new Set(), deferred,
+        );
+        if (!cleaned) continue;
+      }
+      delete nextOrphaned[k];
+      reapedEphemeral.push(k);
+      changed = true;
+      continue;
+    }
+
+    if (item.kind !== 'stateDir') continue;
+    const action = item.retirementAction || (item.retentionClass === 'durable' ? 'preserve' : 'sweep-after-keepSlots');
+
+    // Never auto-delete or archive preserved or operator-queued items!
+    if (action === 'preserve' || action === 'queue-maintain-purge' || action === 'queue-maintain-remove') {
+      continue;
+    }
+    if (isOrphanRollbackProtected(item)) continue;
+
+    // 2. Archive branch (honored for BOTH Class B and Class C when action === 'archive')!
+    if (action === 'archive') {
+      if (item.suiteDir && item.spec?.path) {
+        let targetPath;
+        let anchorDir;
+        try {
+          anchorDir = resolveStateDirBase(item.suiteDir, item.spec);
+          targetPath = resolveStateDirPath(item.suiteDir, item.spec);
+        } catch { continue; }
+        if (overlapsActive(targetPath)) {
+          delete nextOrphaned[k];
+          nextCompleted[k] = { action: 'reassigned-to-active-path', completedAt: nowIso, path: targetPath };
+          reapedEphemeral.push(k);
+          changed = true;
+          continue;
+        }
+        if (overlapsProtected(k, targetPath)) continue;
+        const check = inspectContainedNoSymlinkPath(anchorDir, targetPath);
+        if (!check.safe) {
+          deferred.push({ path: targetPath, reason: check.reason || 'unsafe-symlink' });
+          continue;
+        }
+        if (!check.exists) {
+          delete nextOrphaned[k];
+          nextCompleted[k] = { action: 'archived-absent', completedAt: nowIso };
+          archivedStateDirs.push(k);
+          changed = true;
+          continue;
+        }
+        const stamp = nowIso.replaceAll(/[:.]/gu, '-');
+        const archiveBase = resolveContainedPath(join(item.suiteDir, 'state'), 'archive');
+        const archiveDest = resolveContainedPath(archiveBase, `${item.id}-${stamp}`);
+        const archiveCheck = inspectContainedNoSymlinkPath(item.suiteDir, archiveBase);
+        if (!archiveCheck.safe) {
+          deferred.push({ path: archiveBase, reason: archiveCheck.reason || 'unsafe-archive-symlink' });
+          continue;
+        }
+        try {
+          mkdirSync(dirname(archiveDest), { recursive: true });
+          renameSync(targetPath, archiveDest);
+          delete nextOrphaned[k];
+          nextCompleted[k] = { action: 'archived', completedAt: nowIso, archivePath: archiveDest };
+          archivedStateDirs.push(k);
+          changed = true;
+        } catch (err) {
+          deferred.push({ path: targetPath, reason: err.code || err.message });
+        }
+      }
+      continue;
+    }
+
+    // 3. Automatic sweep branch: STRICTLY Class B (`cache` / `runtime`) with sweep/delete action, never user-home!
+    if ((item.retentionClass === 'cache' || item.retentionClass === 'runtime')
+      && (action === 'sweep-after-keepSlots' || action === 'drain-and-delete')) {
+      if (item.spec?.scope === 'user-home') continue;
+      if (item.suiteDir && item.spec?.path) {
+        let targetPath;
+        let anchorDir;
+        try {
+          anchorDir = resolveStateDirBase(item.suiteDir, item.spec);
+          targetPath = resolveStateDirPath(item.suiteDir, item.spec);
+        } catch { continue; }
+        if (overlapsActive(targetPath)) {
+          delete nextOrphaned[k];
+          nextCompleted[k] = { action: 'reassigned-to-active-path', completedAt: nowIso, path: targetPath };
+          reapedEphemeral.push(k);
+          changed = true;
+          continue;
+        }
+        if (overlapsProtected(k, targetPath)) continue;
+        if (safeRemoveDirStrict(anchorDir, targetPath, deferred)) {
+          delete nextOrphaned[k];
+          nextCompleted[k] = { action: 'swept', completedAt: nowIso, path: targetPath };
+          sweptStateDirs.push(k);
+          changed = true;
+        }
+      } else {
+        delete nextOrphaned[k];
+        sweptStateDirs.push(k);
+        changed = true;
+      }
+    }
+  }
+
+  if (changed) {
+    writeAppliedLedger(root, ledger, {
+      updatedAt: nowIso,
+      orphaned: nextOrphaned,
+      completedRetirements: nextCompleted,
+    });
+  }
+
+  return { sweptStateDirs, archivedStateDirs, reapedEphemeral };
+}
+
 

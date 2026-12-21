@@ -5,15 +5,12 @@ import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
-import {
-  appliedLedgerPath, readAppliedLedger, reconcileDesiredStateLedger,
-  resolveStateDirPath, sweepOrphanedLedgerResources,
-} from './ledger.mjs';
 import { RUNTIME_FILES, buildWindowsTaskXml, ledger as readLedgerFromManager, shouldAllowCommittedServiceLaunch, syncSharedPeerBin, validateConfig } from './manager.mjs';
 import {
-  assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, decodeLocalOverrides,
-  decodeSuiteManifest, decodeTrackedLoadout, digest, mergeVersionedState, readJson,
-  readVersionedState, resolveContainedPath, resolveEffectiveLoadout, sharedBinDir, writeJson,
+  appliedLedgerPath, assertLedgerCompatible, assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv,
+  decodeLocalOverrides, decodeSuiteManifest, decodeTrackedLoadout, digest, mergeVersionedState,
+  readAppliedLedger, readJson, readVersionedState, reconcileDesiredStateLedger, resolveContainedPath,
+  resolveEffectiveLoadout, resolveStateDirPath, sharedBinDir, sweepOrphanedLedgerResources, writeJson,
 } from './store.mjs';
 import { runSuiteCommand } from './suite-app.mjs';
 
@@ -561,6 +558,24 @@ describe('switchframe pure unit contracts', () => {
     const finalLedger = readAppliedLedger(sfRoot);
     const archivePath = finalLedger.completedRetirements['suite-a:stateDir:user-db']?.archivePath;
     assert.ok(archivePath && existsSync(join(archivePath, 'important.json')), 'Durable user data must survive intact in archive');
+  });
+
+  test('Desired-State Ledger: rename/move safety, Class B retirement actions, preserved-child veto, stub cleanup, and fault isolation', () => {
+    const installMockSlot = (sDir, suiteId, suiteDoc, gen = 1) => {
+      const entryBytes = Buffer.from('console.log("ok");\n');
+      const filesBytes = Buffer.from(JSON.stringify({ files: { 'cli.mjs': digest(entryBytes) } }));
+      const suiteBytes = Buffer.from(JSON.stringify({ schemaVersion: 1, suiteId, manifestDir: 'manifest', ...suiteDoc }));
+      const decoded = decodeSuiteManifest(suiteBytes, rel => (rel === 'manifest/files.json' ? filesBytes : null));
+      const slotDir = join(sDir, 'v', decoded.shortSlotId);
+      mkdirSync(join(slotDir, 'manifest'), { recursive: true });
+      writeFileSync(join(slotDir, 'manifest', 'files.json'), filesBytes);
+      writeFileSync(join(slotDir, 'suite.json'), suiteBytes);
+      writeFileSync(join(slotDir, 'cli.mjs'), entryBytes);
+      writeFileSync(join(sDir, 'current.json'), JSON.stringify({
+        format: 'suite-v1', slotLayout: 'v', suiteId, generation: gen, slotId: decoded.shortSlotId, revision: decoded.revision,
+      }));
+      return decoded;
+    };
 
     // 7. Renamed stateDir ID at the same path NEVER deletes live state; explicit systemDep retirement honors refcount; unreadable suite fault-isolates!
     const rRoot = join(workDir, 'ledger-edge-cases');
@@ -608,10 +623,72 @@ describe('switchframe pure unit contracts', () => {
     sweepOrphanedLedgerResources(rRoot, { protectedRevisionsBySuite: new Map([['suite-a', new Set([aV2.revision, aV2.shortSlotId])]]) });
     assert.ok(existsSync(join(renamedCachePath, 'live.dat')), 'Renamed stateDir at same path must never be deleted');
 
-    // Transiently unreadable suite-b (corrupt current.json) must carry forward suite-b resources & refcount!
+    // Transiently unreadable OR missing current.json on enrolled suite-b must carry forward suite-b resources & refcount!
     writeFileSync(join(sBDir, 'current.json'), '{not-valid-json');
     const rFault = reconcileDesiredStateLedger(rRoot, edgeCfg);
     assert.ok(rFault.unreadableSuites.includes('suite-b'));
     assert.equal(rFault.systemDepRefcounts.podman.count, 1, 'Unreadable suite must not zero shared systemDep refcount');
+    rmSync(join(sBDir, 'current.json'));
+    const rMissing = reconcileDesiredStateLedger(rRoot, edgeCfg);
+    assert.ok(rMissing.unreadableSuites.includes('suite-b'));
+    assert.equal(rMissing.systemDepRefcounts.podman.count, 1, 'Missing selection on enrolled suite must not zero refcount');
+
+    // 8. Additional review regressions: Class B archive/queue-maintain-purge honored, moved stateDir path retained as orphan,
+    //    preserved orphan child vetoes parent cache sweep, and obsolete <suiteDir>/bin stubs removed before reaping command!
+    const advRoot = join(workDir, 'ledger-adv');
+    mkdirSync(advRoot, { recursive: true });
+    const sAdv = join(advRoot, 'suite-adv');
+    const advCfg = validateConfig({ suites: { 'suite-adv': { mode: 'git-main', repo: 'https://github.com/example/adv', installRoot: sAdv } } });
+    installMockSlot(sAdv, 'suite-adv', {
+      apps: [{ id: 'old-cli', kind: 'command', runtime: 'node', entrypoint: 'cli.mjs', commands: ['old-tool'] }],
+      resources: {
+        stateDirs: [
+          { id: 'b-archive', path: 'b-arch', class: 'cache' },
+          { id: 'b-purge', path: 'b-purge', class: 'cache' },
+          { id: 'movable', path: 'loc-a', class: 'cache' },
+          { id: 'parent-cache', path: 'shared-root', class: 'cache', scope: 'suite-state' },
+          { id: 'child-durable', path: 'shared-root/keep', class: 'durable', scope: 'suite-state' },
+        ],
+      },
+    }, 1);
+    mkdirSync(join(sAdv, 'bin'), { recursive: true });
+    writeFileSync(join(sAdv, 'bin', 'old-tool.cmd'), '@echo old\r\n');
+    reconcileDesiredStateLedger(advRoot, advCfg);
+    const bArchPath = resolveStateDirPath(sAdv, { path: 'b-arch', class: 'cache' });
+    const bPurgePath = resolveStateDirPath(sAdv, { path: 'b-purge', class: 'cache' });
+    const locAPath = resolveStateDirPath(sAdv, { path: 'loc-a', class: 'cache' });
+    const childKeepPath = resolveStateDirPath(sAdv, { path: 'shared-root/keep', class: 'durable', scope: 'suite-state' });
+    assert.ok(existsSync(bArchPath) && existsSync(locAPath) && existsSync(childKeepPath), 'Managed suite stateDirs materialized on add');
+    writeFileSync(join(bArchPath, 'keep.txt'), 'archive-me');
+    writeFileSync(join(bPurgePath, 'wait.txt'), 'wait-for-operator');
+    writeFileSync(join(childKeepPath, 'precious.json'), '{"ok":true}');
+
+    // Move `movable` from loc-a -> loc-b; retire b-archive (archive) & b-purge (queue-maintain-purge); drop old-cli & parent/child.
+    const advV2 = installMockSlot(sAdv, 'suite-adv', {
+      apps: [],
+      resources: { stateDirs: [{ id: 'movable', path: 'loc-b', class: 'cache' }] },
+      retirements: [
+        { id: 'b-archive', kind: 'stateDir', action: 'archive' },
+        { id: 'b-purge', kind: 'stateDir', action: 'queue-maintain-purge' },
+      ],
+    }, 2);
+    const advDiff = reconcileDesiredStateLedger(advRoot, advCfg);
+    assert.ok(advDiff.orphaned.some(k => k.startsWith('suite-adv:stateDir:movable@prev:')), 'Replaced stateDir path must enter orphaned');
+
+    const advSweep = sweepOrphanedLedgerResources(advRoot, {
+      protectedRevisionsBySuite: new Map([['suite-adv', new Set([advV2.revision, advV2.shortSlotId])]]),
+      liveSuiteKeys: new Set(),
+    });
+    assert.ok(advSweep.archivedStateDirs.includes('suite-adv:stateDir:b-archive'), 'Class B with action=archive must be archived, not deleted');
+    assert.ok(existsSync(join(bPurgePath, 'wait.txt')), 'Class B with action=queue-maintain-purge must not be auto-deleted');
+    assert.equal(existsSync(locAPath), false, 'Old moved stateDir path reclaimed after keepSlots eviction');
+    assert.ok(existsSync(join(childKeepPath, 'precious.json')), 'Preserved durable child orphan must veto parent cache sweep');
+    assert.equal(existsSync(join(sAdv, 'bin', 'old-tool.cmd')), false, 'Removed command stub cleaned before reaping');
+
+    // v2 ledger compatibility gate rejects before activation.
+    const v2CheckRoot = join(workDir, 'ledger-v2-gate');
+    mkdirSync(v2CheckRoot, { recursive: true });
+    copyFileSync(join(COMPAT_FIXTURES, 'breaking-v2-ledger.json'), appliedLedgerPath(v2CheckRoot));
+    assert.throws(() => assertLedgerCompatible(v2CheckRoot), /Unsupported schemaVersion 2/);
   });
 });
