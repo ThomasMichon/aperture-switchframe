@@ -13,8 +13,9 @@ import {
   FILE_LIMIT, MANIFEST_LIMIT, activeSuitePolicies, assertSafeRelPath, buildMinimalEnv,
   currentPlatform, decodeSuiteManifest, digest, ensureDir, followSlot, isProcessAlive,
   loadoutDir, loadoutPointerPath, publishNewFolder, readEffectiveLoadout,
-  readInstalledSuiteSlot, readJson, readRegular, resolveCachePaths, resolveContainedPath,
-  resolveSuiteDir, setBelowNormalPriority, writeJson,
+  readInstalledSuiteSlot, readJson, readRegular, reconcileDesiredStateLedger,
+  resolveCachePaths, resolveContainedPath, resolveSuiteDir, setBelowNormalPriority,
+  sweepOrphanedLedgerResources, writeJson,
 } from './store.mjs';
 
 const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
@@ -464,7 +465,12 @@ export function runGarbageCollection(root, cfg) {
   const cachePaths = resolveCachePaths(root, cfg);
   const protectedEnvs = new Set();
   const protectedBlobs = new Set();
-  const removed = { managerSlots: [], suiteSlots: [], envs: [], blobs: [], peerFiles: [], orphanTemps: [], orphanSources: [] };
+  const protectedRevisionsBySuite = new Map();
+  const protectedSlotDirsBySuite = new Map();
+  const liveSuiteAppKeys = new Set();
+  const removed = { managerSlots: [], suiteSlots: [], envs: [], blobs: [], peerFiles: [], orphanTemps: [], orphanSources: [], ledgerStateDirs: [] };
+  const archivedLedgerStateDirs = [];
+  const reapedLedgerEphemeral = [];
   const compactedSources = [];
   const deferred = [];
   let reclaimedBytes = 0;
@@ -653,6 +659,7 @@ export function runGarbageCollection(root, cfg) {
         try {
           const peer = readJson(fullPeer, 16384);
           if (peer && isProcessAlive(peer.pid)) {
+            if (peer.appId) liveSuiteAppKeys.add(`${id}/${peer.appId}`);
             if (entryMeta.retiredKey) retiredRootsWithLivePeers.add(entryMeta.retiredKey);
             let identified = false;
             if (peer.slotId) { keepSlotNames.add(peer.slotId); identified = true; }
@@ -713,6 +720,10 @@ export function runGarbageCollection(root, cfg) {
       }
       for (const s of slots) {
         if (keepSlotNames.has(s.name)) {
+          if (!protectedRevisionsBySuite.has(id)) protectedRevisionsBySuite.set(id, new Set());
+          protectedRevisionsBySuite.get(id).add(s.name);
+          if (!protectedSlotDirsBySuite.has(id)) protectedSlotDirsBySuite.set(id, []);
+          protectedSlotDirsBySuite.get(id).push({ slotDir: s.full, suiteDir });
           // Record referenced shared environments and blobs from this protected slot.
           const metaPath = join(s.full, 'metadata.json');
           if (existsSync(metaPath)) {
@@ -926,10 +937,31 @@ export function runGarbageCollection(root, cfg) {
     }
   }
 
+  // 8. Reconcile Desired-State Ledger against current selections FIRST (so gate releases / rollbacks
+  // never leave a stale orphan), then run two-phase mark-and-sweep GC for orphaned Class A/B/C resources!
+  try {
+    if (existsSync(join(root, 'applied-ledger.json'))) {
+      reconcileDesiredStateLedger(root, cfg, { appliedState: effectiveLoadout?.snapshot || appliedLoadout });
+    }
+    const ledgerSweep = sweepOrphanedLedgerResources(root, {
+      protectedRevisionsBySuite,
+      protectedSlotDirsBySuite,
+      liveSuiteKeys: liveSuiteAppKeys,
+      deferred,
+    });
+    removed.ledgerStateDirs.push(...ledgerSweep.sweptStateDirs);
+    archivedLedgerStateDirs.push(...ledgerSweep.archivedStateDirs);
+    reapedLedgerEphemeral.push(...ledgerSweep.reapedEphemeral);
+  } catch (err) {
+    deferred.push({ path: join(root, 'applied-ledger.json'), reason: err.message });
+  }
+
   return {
     event: 'gc-complete',
     ranAt: new Date().toISOString(),
     removed,
+    ...(archivedLedgerStateDirs.length ? { archivedLedgerStateDirs } : {}),
+    ...(reapedLedgerEphemeral.length ? { reapedLedgerEphemeral } : {}),
     compactedSources,
     deferred,
     reclaimedBytes,

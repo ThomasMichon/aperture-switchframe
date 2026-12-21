@@ -13,11 +13,12 @@ import {
 } from './git.mjs';
 import {
   CATALOG_LIMIT, DEFAULT_CONFIG_POLL_MS, FILE_LIMIT, MANAGER_FEATURES, MANIFEST_LIMIT, STAGE_BUDGETS,
-  activeSuitePolicies, assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, checkCatalogNames, currentPlatform,
+  activeSuitePolicies, assertLedgerCompatible, assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, checkCatalogNames, currentPlatform,
   decodeCatalog, decodeFootprint, decodeLocalOverrides, decodeSuiteManifest, decodeTrackedLoadout,
   defaultRoot, defaultSuiteInstallRoot, digest, ensureDir, installImmutableSlot, isProcessAlive,
   loadoutDir, loadoutPointerPath, localOverridesPath, mergeVersionedState, normalizeLocalPath, publishEffectiveLoadout,
-  readEffectiveLoadout, readInstalledSuiteSlot, readJson, readRegular, readVersionedState, replaceFile,
+  readAppliedLedger, readEffectiveLoadout, readInstalledSuiteSlot, readJson, readRegular, readVersionedState,
+  reconcileDesiredStateLedger, replaceFile,
   resolveCachePaths, resolveContainedPath, resolveEffectiveLoadout, resolveSuiteDir,
   setBelowNormalPriority, sharedBinDir, supervisorPipePath, verifyManagerSlot, withSingleFlightLock,
   withSingleFlightLockSync, writeJson,
@@ -1126,8 +1127,16 @@ function resolveProductCandidate(root, productPolicy, currentManager, { attended
     const dir = existsSync(join(productPolicy.folder, 'runtime', 'cli.mjs'))
       ? join(productPolicy.folder, 'runtime')
       : productPolicy.folder;
+    let moduleNames = RUNTIME_FILES;
+    const rfPath = join(dir, 'runtime-files.json');
+    if (existsSync(rfPath)) {
+      const parsed = JSON.parse(readRegular(rfPath, 8192).toString('utf8'));
+      if (Array.isArray(parsed) && parsed.every(n => typeof n === 'string' && /^[a-z0-9._-]+\.mjs$/u.test(n))) {
+        moduleNames = parsed;
+      }
+    }
     const filesMap = {};
-    for (const name of RUNTIME_FILES) filesMap[name] = readRegular(join(dir, name), FILE_LIMIT);
+    for (const name of moduleNames) filesMap[name] = readRegular(join(dir, name), FILE_LIMIT);
     const version = buildVersionId(filesMap);
     return { version, commit: null, filesMap, source: dir };
   }
@@ -1522,6 +1531,8 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
     const totalStart = performance.now();
     const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     recoverPendingReleases(root, cfg);
+    // Validate Desired-State Ledger schema compatibility BEFORE flipping any suite selection!
+    assertLedgerCompatible(root);
     const currentManager = readJson(join(root, 'current-manager.json'), 8192);
     const activeVersion = context?.managerVersion ?? currentManager.version;
     const now = new Date().toISOString();
@@ -1951,6 +1962,15 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       peerBinResult = { ok: false, error: err.message };
     }
 
+    // Step 2.7: Reconcile level-triggered Desired-State Ledger (`applied-ledger.json`).
+    let ledgerResult = null;
+    try {
+      ledgerResult = reconcileDesiredStateLedger(root, cfg, { appliedState, nowIso: now });
+    } catch (err) {
+      if (/Unsupported schemaVersion/u.test(err?.message || '')) throw err;
+      ledgerResult = { event: 'ledger-error', reason: err.message };
+    }
+
     // Step 3: Automatic safe cache & slot purging as auto-updates progress.
     let gcResult = null;
     if (cfg.cache?.autoGc !== false) {
@@ -1967,6 +1987,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       ...(loadoutResult ? { loadout: loadoutResult } : {}),
       ...(effectiveLoadoutResult ? { effectiveLoadout: effectiveLoadoutResult } : {}),
       ...(peerBinResult ? { peerBin: peerBinResult } : {}),
+      ...(ledgerResult ? { ledger: ledgerResult } : {}),
       suites: suiteResults,
       gc: gcResult,
     };
@@ -1991,6 +2012,11 @@ export function gc(rootInput) {
     recoverPendingReleases(root, cfg);
     return runGarbageCollection(root, cfg);
   });
+}
+
+export function ledger(rootInput) {
+  const root = normalizeLocalPath(rootInput);
+  return readAppliedLedger(root);
 }
 
 export async function gcAsync(rootInput, { timeoutMs = 2000 } = {}) {
@@ -2057,6 +2083,7 @@ export function releaseGates(rootInput, {
   const root = normalizeLocalPath(rootInput);
   return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
     const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
+    assertLedgerCompatible(root);
     recoverPendingReleases(root, cfg);
     const ledger = readGateLedger(root);
     const appliedState = readAppliedLoadoutState(root);
@@ -2255,6 +2282,7 @@ export function releaseGates(rootInput, {
 
       writeAppliedLoadoutState(root, nextAppliedState);
       const pub = publishCurrentLoadoutSnapshot(root, cfg, nextAppliedState);
+      reconcileDesiredStateLedger(root, cfg, { appliedState: nextAppliedState, nowIso: now });
 
       ledger.pendingLoadout = null;
       ledger.completedLoadouts.push({
@@ -2452,6 +2480,7 @@ export function releaseGates(rootInput, {
 
     if (anyChanged) {
       try { publishCurrentLoadoutSnapshot(root, cfg, appliedState); } catch { /* Best-effort snapshot refresh. */ }
+      reconcileDesiredStateLedger(root, cfg, { appliedState, nowIso: now });
     }
 
     const summary = {
@@ -2476,6 +2505,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
     const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     recoverPendingReleases(root, cfg);
     const appliedState = readAppliedLoadoutState(root);
+    assertLedgerCompatible(root);
     const enrolled = activeSuitePolicies(cfg, appliedState);
     const policy = enrolled[suiteId];
     if (!policy) throw new Error(`Unknown or withdrawn suite: ${suiteId}`);
@@ -2582,6 +2612,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
     const verified = readInstalledSuiteSlot(suiteDir);
     if (!verified || verified.revision !== revision) throw new Error(`Rollback verification failed for ${suiteId}`);
     const pub = publishCurrentLoadoutSnapshot(root, cfg, appliedState);
+    reconcileDesiredStateLedger(root, cfg, { appliedState });
     return {
       event: 'rolled-back',
       suiteId,
@@ -2754,6 +2785,18 @@ export function status(rootInput) {
   try { gateLedger = readGateLedger(root); } catch { /* Report null if unreadable. */ }
   let effectiveLoadout = null;
   try { effectiveLoadout = readEffectiveLoadout(root)?.pointer ?? null; } catch { /* Report null if unreadable. */ }
+  let appliedLedger = null;
+  try {
+    const l = readAppliedLedger(root);
+    appliedLedger = {
+      schemaVersion: l.schemaVersion,
+      updatedAt: l.updatedAt,
+      activeCount: Object.keys(l.active || {}).length,
+      orphanedCount: Object.keys(l.orphaned || {}).length,
+      pendingMaintenanceCount: Array.isArray(l.pendingMaintenance) ? l.pendingMaintenance.length : 0,
+      systemDepRefcounts: l.systemDepRefcounts || {},
+    };
+  } catch { /* Report null if unreadable. */ }
 
   return {
     observedAt: new Date().toISOString(),
@@ -2772,6 +2815,7 @@ export function status(rootInput) {
       lastReconcile: lastState?.manager ?? null,
     },
     loadout: effectiveLoadout,
+    ledger: appliedLedger,
     pendingGates: gateLedger ? gateLedger.pending : null,
     pendingLoadout: gateLedger ? gateLedger.pendingLoadout : null,
     lastGc: lastState?.gc ?? null,

@@ -1,0 +1,7 @@
+[
+  "cli.mjs",
+  "git.mjs",
+  "manager.mjs",
+  "store.mjs",
+  "suite-app.mjs"
+]

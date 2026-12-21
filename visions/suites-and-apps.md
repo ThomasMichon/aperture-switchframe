@@ -45,3 +45,20 @@ Suites name their desired user-level resources: public commands, recurring jobs,
 The incoming release owns migration of its application data. A lock, damaged old state or slow migration cannot veto installing verified bytes and selecting the new generation for new calls. Selection is not a claim that the new worker is ready to write. An app that cannot safely open its state reports migration or readiness failure and does not corrupt or recreate data. The app or its service owner reports readiness for the selected version through the separate switchover utility. The bootstrap and updater never invoke the app to obtain a health result; failed health never silently rolls back binaries or data.
 
 Retain a recovery window of recent versions as well as known-good and genuinely in-use slots. A background service or a resource owner can attest which installation, generation and physical slot it uses and when it released them. An unknown lifetime is reason to defer collection, not a license to kill a process. For applications that need uninterrupted service, the installer makes old and new slots available together; the app or its service owner handles readiness, state-writer handover, traffic and drain. A simple scheduled app should not need a handover protocol to install.
+
+## Desired-State Ledger and cruft-free evolution
+
+As suites evolve across months and years—adding and removing commands, resident daemons, recurring jobs, state directories, replaceable containers, and host prerequisites—imperative `v1 → v2 → v3` migration scripts become brittle whenever an offline host jumps across many releases, rolls back, or recovers from an interrupted update.
+
+Instead, Switchframe uses **level-triggered desired-state reconciliation backed by an Owned-Resource Ledger (`applied-ledger.json`)**:
+
+1. **Complete per-generation declaration:** Each release's `suite.json` declares the complete resource set that generation owns—`apps` (commands, services, jobs), `rootCommand`/`aliases`, optional `resources` (`stateDirs`, `systemDeps`, `containers`), and optional `retirements[]` strictly for pre-ledger legacy artifacts or explicit durable state transitions.
+2. **Single pure diff on every transition:** Switchframe persists `applied-ledger.json` (`schemaVersion: 1`, `N-1`/`N+1` compatible) recording every resource it has created, keyed by `(suiteId, kind, id)` with its `retentionClass`. Upgrades, arbitrary multi-version jumps, rollbacks, and suite withdrawals all run the same pure diff `diff(Desired(G_new), OwnedLedger)`:
+   - In `Desired`, absent from `Ledger` → create/start.
+   - In both, hash changed → reconcile/switchover.
+   - In `Ledger`, absent from `Desired` → retire/reclaim strictly according to retention class.
+3. **Three explicit retention classes:**
+   - **Class A — Ephemeral / Derived (`command`, `service`, `job`, `stub`, managed `container`):** Retired and removed automatically once absent from `Desired` and its retiring peer drains. Removing a daemon from `suite.json` requires zero migration code.
+   - **Class B — Reproducible Cache / Runtime (`stateDirs` with `class: "cache"` or `"runtime"`):** Two-phase **mark-and-sweep**. Marked `orphanedAt` with `orphanedFromRevision` when absent from `Desired`; preserved while that revision remains in the `keepSlots` rollback window (so rollback restores it cleanly), then automatically swept by GC once evicted and no live process references it.
+   - **Class C — Durable User State & System Dependencies (`stateDirs` with `class: "durable"`, `systemDeps`):** Never silently deleted on activation. Shared `systemDeps` are **reference-counted across all enrolled suites** in `applied-ledger.json`; when a dependency's refcount reaches `0`, Switchframe records a reviewable removal item in `pendingMaintenance` for the batched maintenance runner (`aperture maintain`). Durable `stateDirs` stay preserved by default unless an explicit `retirements[]` entry declares `archive` (moved safely into `<suiteDir>/state/archive/` once `keepSlots` ages out) or `queue-maintain-purge` (surfaced to the operator in `pendingMaintenance`).
+

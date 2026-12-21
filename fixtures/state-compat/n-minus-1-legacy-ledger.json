@@ -1,0 +1,17 @@
+{
+  "updatedAt": "2026-12-10T00:00:00.000Z",
+  "active": {
+    "demo-suite:command:demo": {
+      "key": "demo-suite:command:demo",
+      "suiteId": "demo-suite",
+      "kind": "command",
+      "id": "demo",
+      "retentionClass": "ephemeral",
+      "specHash": "0123456789abcdef"
+    }
+  },
+  "orphaned": {},
+  "systemDepRefcounts": {},
+  "pendingMaintenance": [],
+  "completedRetirements": {}
+}

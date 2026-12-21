@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-21T00:00:00.000Z",
+  "active": {
+    "aperture-harness:stateDir:gateway-cache": {
+      "key": "aperture-harness:stateDir:gateway-cache",
+      "suiteId": "aperture-harness",
+      "kind": "stateDir",
+      "id": "gateway-cache",
+      "retentionClass": "cache",
+      "specHash": "abcdef0123456789",
+      "futureResourceHint": { "compression": "zstd" }
+    }
+  },
+  "orphaned": {},
+  "systemDepRefcounts": {
+    "win32-openssh": {
+      "owners": ["aperture-harness"],
+      "count": 1
+    }
+  },
+  "pendingMaintenance": [],
+  "completedRetirements": {},
+  "futureTopLevelLedgerMeta": {
+    "reconcilerEpoch": 9
+  }
+}
