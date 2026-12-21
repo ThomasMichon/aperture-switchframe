@@ -2101,7 +2101,10 @@ export function sweepOrphanedLedgerResources(root, {
       }
       const appLiveKey = `${item.suiteId}/${item.id}`;
       if (liveSuiteKeys.has(appLiveKey)) continue;
-      if (item.kind === 'command' && item.suiteDir && Array.isArray(item.spec?.commands) && item.spec.commands.length) {
+      // Prune removed per-app stubs under `<suiteDir>/bin` when an enrolled suite drops a command;
+      // withdrawn suites retain their fail-closed stubs under `<suiteDir>/bin` while shared peer bin is pruned.
+      const suiteStillEnrolled = Object.values(ledger.active || {}).some(a => a.suiteId === item.suiteId);
+      if (item.kind === 'command' && suiteStillEnrolled && item.suiteDir && Array.isArray(item.spec?.commands) && item.spec.commands.length) {
         const cleaned = removeObsoleteSuiteBinStubs(
           item.suiteDir, item.spec.commands, activeCommandsBySuite.get(item.suiteId) || new Set(), deferred,
         );
