@@ -11,6 +11,7 @@ import {
   fetchBranch, fetchCommit, hasCommittedFile, listCommittedTree,
   readCommittedFile, resolveLocalCheckoutRef, validateBranch, validateRepoUrl,
 } from './git.mjs';
+import { readAppliedLedger, reconcileDesiredStateLedger } from './ledger.mjs';
 import {
   CATALOG_LIMIT, DEFAULT_CONFIG_POLL_MS, FILE_LIMIT, MANAGER_FEATURES, MANIFEST_LIMIT, STAGE_BUDGETS,
   activeSuitePolicies, assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, checkCatalogNames, currentPlatform,
@@ -26,7 +27,7 @@ import {
   findHostExecutable, linkSlotEnvironments, provisionSuiteEnvironments, resolveAppLaunch, runGarbageCollection,
 } from './suite-app.mjs';
 
-export const RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'manager.mjs', 'store.mjs', 'suite-app.mjs'];
+export const RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'ledger.mjs', 'manager.mjs', 'store.mjs', 'suite-app.mjs'];
 const SUITE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const TASK_NAME_RE = /^[A-Za-z0-9._-]{1,80}$/u;
 const OID_RE = /^[0-9a-f]{40}$/u;
@@ -1951,6 +1952,14 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       peerBinResult = { ok: false, error: err.message };
     }
 
+    // Step 2.7: Reconcile level-triggered Desired-State Ledger (`applied-ledger.json`).
+    let ledgerResult = null;
+    try {
+      ledgerResult = reconcileDesiredStateLedger(root, cfg, { appliedState, nowIso: now });
+    } catch (err) {
+      ledgerResult = { event: 'ledger-error', reason: err.message };
+    }
+
     // Step 3: Automatic safe cache & slot purging as auto-updates progress.
     let gcResult = null;
     if (cfg.cache?.autoGc !== false) {
@@ -1967,6 +1976,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       ...(loadoutResult ? { loadout: loadoutResult } : {}),
       ...(effectiveLoadoutResult ? { effectiveLoadout: effectiveLoadoutResult } : {}),
       ...(peerBinResult ? { peerBin: peerBinResult } : {}),
+      ...(ledgerResult ? { ledger: ledgerResult } : {}),
       suites: suiteResults,
       gc: gcResult,
     };
@@ -1991,6 +2001,11 @@ export function gc(rootInput) {
     recoverPendingReleases(root, cfg);
     return runGarbageCollection(root, cfg);
   });
+}
+
+export function ledger(rootInput) {
+  const root = normalizeLocalPath(rootInput);
+  return readAppliedLedger(root);
 }
 
 export async function gcAsync(rootInput, { timeoutMs = 2000 } = {}) {
@@ -2255,6 +2270,7 @@ export function releaseGates(rootInput, {
 
       writeAppliedLoadoutState(root, nextAppliedState);
       const pub = publishCurrentLoadoutSnapshot(root, cfg, nextAppliedState);
+      try { reconcileDesiredStateLedger(root, cfg, { appliedState: nextAppliedState, nowIso: now }); } catch { /* Best-effort ledger sync. */ }
 
       ledger.pendingLoadout = null;
       ledger.completedLoadouts.push({
@@ -2452,6 +2468,7 @@ export function releaseGates(rootInput, {
 
     if (anyChanged) {
       try { publishCurrentLoadoutSnapshot(root, cfg, appliedState); } catch { /* Best-effort snapshot refresh. */ }
+      try { reconcileDesiredStateLedger(root, cfg, { appliedState, nowIso: now }); } catch { /* Best-effort ledger sync. */ }
     }
 
     const summary = {
@@ -2582,6 +2599,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
     const verified = readInstalledSuiteSlot(suiteDir);
     if (!verified || verified.revision !== revision) throw new Error(`Rollback verification failed for ${suiteId}`);
     const pub = publishCurrentLoadoutSnapshot(root, cfg, appliedState);
+    try { reconcileDesiredStateLedger(root, cfg, { appliedState }); } catch { /* Best-effort ledger sync. */ }
     return {
       event: 'rolled-back',
       suiteId,
@@ -2754,6 +2772,18 @@ export function status(rootInput) {
   try { gateLedger = readGateLedger(root); } catch { /* Report null if unreadable. */ }
   let effectiveLoadout = null;
   try { effectiveLoadout = readEffectiveLoadout(root)?.pointer ?? null; } catch { /* Report null if unreadable. */ }
+  let appliedLedger = null;
+  try {
+    const l = readAppliedLedger(root);
+    appliedLedger = {
+      schemaVersion: l.schemaVersion,
+      updatedAt: l.updatedAt,
+      activeCount: Object.keys(l.active || {}).length,
+      orphanedCount: Object.keys(l.orphaned || {}).length,
+      pendingMaintenanceCount: Array.isArray(l.pendingMaintenance) ? l.pendingMaintenance.length : 0,
+      systemDepRefcounts: l.systemDepRefcounts || {},
+    };
+  } catch { /* Report null if unreadable. */ }
 
   return {
     observedAt: new Date().toISOString(),
@@ -2772,6 +2802,7 @@ export function status(rootInput) {
       lastReconcile: lastState?.manager ?? null,
     },
     loadout: effectiveLoadout,
+    ledger: appliedLedger,
     pendingGates: gateLedger ? gateLedger.pending : null,
     pendingLoadout: gateLedger ? gateLedger.pendingLoadout : null,
     lastGc: lastState?.gc ?? null,

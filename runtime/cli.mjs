@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  bootstrap, doctor, gc, listGates, promote, reconcile, reconcileUnlocked, releaseGates,
+  bootstrap, doctor, gc, ledger, listGates, promote, reconcile, reconcileUnlocked, releaseGates,
   resolveBootstrapParams, rollbackSuite, runSupervisor, selfCheck, sendSupervisorCommand,
   startResidentApp, startSupervisor, status, uninstall, validateConfig,
 } from './manager.mjs';
@@ -98,6 +98,11 @@ export async function main(argv, context = {}) {
 
   if (command === 'gc') {
     console.log(JSON.stringify(gc(root)));
+    return;
+  }
+
+  if (command === 'ledger') {
+    console.log(JSON.stringify(ledger(root), null, 2));
     return;
   }
 

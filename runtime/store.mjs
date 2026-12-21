@@ -586,6 +586,151 @@ function validateSuiteAppConfigMap(raw, label) {
   return out;
 }
 
+export const VALID_STATE_DIR_CLASSES = new Set(['cache', 'runtime', 'durable']);
+export const VALID_STATE_DIR_SCOPES = new Set(['suite-state', 'suite-runtime', 'suite-cache', 'user-home']);
+export const VALID_SYSTEM_DEP_KINDS = new Set(['package', 'service', 'tool', 'config']);
+export const VALID_RETIREMENT_KINDS = new Set(['stateDir', 'service', 'job', 'stub', 'systemDep', 'container']);
+export const VALID_RETIREMENT_ACTIONS = new Set(['drain-and-delete', 'archive', 'queue-maintain-remove', 'queue-maintain-purge']);
+
+function defaultScopeForStateDirClass(cls) {
+  if (cls === 'cache') return 'suite-cache';
+  if (cls === 'runtime') return 'suite-runtime';
+  return 'suite-state';
+}
+
+export function decodeSuiteResourcesAndRetirements(suite) {
+  const resources = { stateDirs: [], systemDeps: [], containers: [] };
+  if (suite.resources !== undefined) {
+    if (!suite.resources || typeof suite.resources !== 'object' || Array.isArray(suite.resources)) {
+      throw new Error('suite.json "resources" must be an object when present');
+    }
+    if (suite.resources.stateDirs !== undefined) {
+      if (!Array.isArray(suite.resources.stateDirs)) {
+        throw new Error('suite.json "resources.stateDirs" must be an array');
+      }
+      const seen = new Set();
+      for (const sd of suite.resources.stateDirs) {
+        if (!sd || typeof sd !== 'object' || Array.isArray(sd)) {
+          throw new Error('Invalid stateDir entry in suite.json resources.stateDirs');
+        }
+        if (typeof sd.id !== 'string' || FORBIDDEN_KEYS.has(sd.id) || !SAFE_ID_RE.test(sd.id)) {
+          throw new Error(`Invalid resources.stateDirs[].id: "${String(sd.id)}"`);
+        }
+        if (seen.has(sd.id)) throw new Error(`Duplicate stateDir id "${sd.id}" in suite.json resources.stateDirs`);
+        seen.add(sd.id);
+        const cls = sd.class || 'durable';
+        if (!VALID_STATE_DIR_CLASSES.has(cls)) {
+          throw new Error(`Invalid stateDir class "${String(cls)}" for "${sd.id}" (expected: cache | runtime | durable)`);
+        }
+        const scope = sd.scope || defaultScopeForStateDirClass(cls);
+        if (!VALID_STATE_DIR_SCOPES.has(scope)) {
+          throw new Error(`Invalid stateDir scope "${String(scope)}" for "${sd.id}"`);
+        }
+        if (scope === 'user-home' && cls !== 'durable') {
+          throw new Error(`stateDir "${sd.id}" with scope "user-home" must use class "durable" (never auto-deleted by Switchframe GC)`);
+        }
+        const relPath = assertSafeRelPath(sd.path);
+        resources.stateDirs.push({
+          id: sd.id,
+          path: relPath,
+          class: cls,
+          scope,
+          ...(typeof sd.description === 'string' && sd.description.trim() ? { description: sd.description.trim() } : {}),
+        });
+      }
+    }
+    if (suite.resources.systemDeps !== undefined) {
+      if (!Array.isArray(suite.resources.systemDeps)) {
+        throw new Error('suite.json "resources.systemDeps" must be an array');
+      }
+      const seen = new Set();
+      for (const dep of suite.resources.systemDeps) {
+        if (!dep || typeof dep !== 'object' || Array.isArray(dep)) {
+          throw new Error('Invalid systemDep entry in suite.json resources.systemDeps');
+        }
+        if (typeof dep.id !== 'string' || FORBIDDEN_KEYS.has(dep.id) || !SAFE_ID_RE.test(dep.id)) {
+          throw new Error(`Invalid resources.systemDeps[].id: "${String(dep.id)}"`);
+        }
+        if (seen.has(dep.id)) throw new Error(`Duplicate systemDep id "${dep.id}" in suite.json resources.systemDeps`);
+        seen.add(dep.id);
+        const kind = dep.kind || 'package';
+        if (!VALID_SYSTEM_DEP_KINDS.has(kind)) {
+          throw new Error(`Invalid systemDep kind "${String(kind)}" for "${dep.id}"`);
+        }
+        resources.systemDeps.push({
+          id: dep.id,
+          kind,
+          ...(typeof dep.description === 'string' && dep.description.trim() ? { description: dep.description.trim() } : {}),
+        });
+      }
+    }
+    if (suite.resources.containers !== undefined) {
+      if (!Array.isArray(suite.resources.containers)) {
+        throw new Error('suite.json "resources.containers" must be an array');
+      }
+      const seen = new Set();
+      for (const ctr of suite.resources.containers) {
+        if (!ctr || typeof ctr !== 'object' || Array.isArray(ctr)) {
+          throw new Error('Invalid container entry in suite.json resources.containers');
+        }
+        if (typeof ctr.id !== 'string' || FORBIDDEN_KEYS.has(ctr.id) || !SAFE_ID_RE.test(ctr.id)) {
+          throw new Error(`Invalid resources.containers[].id: "${String(ctr.id)}"`);
+        }
+        if (seen.has(ctr.id)) throw new Error(`Duplicate container id "${ctr.id}" in suite.json resources.containers`);
+        seen.add(ctr.id);
+        const name = typeof ctr.name === 'string' && SAFE_ID_RE.test(ctr.name) ? ctr.name : ctr.id;
+        resources.containers.push({
+          id: ctr.id,
+          name,
+          ...(typeof ctr.image === 'string' && ctr.image.trim() ? { image: ctr.image.trim() } : {}),
+          ...(typeof ctr.description === 'string' && ctr.description.trim() ? { description: ctr.description.trim() } : {}),
+        });
+      }
+    }
+  }
+
+  const retirements = [];
+  if (suite.retirements !== undefined) {
+    if (!Array.isArray(suite.retirements)) {
+      throw new Error('suite.json "retirements" must be an array when present');
+    }
+    const seen = new Set();
+    for (const r of suite.retirements) {
+      if (!r || typeof r !== 'object' || Array.isArray(r)) {
+        throw new Error('Invalid entry in suite.json retirements');
+      }
+      if (typeof r.id !== 'string' || FORBIDDEN_KEYS.has(r.id) || !SAFE_ID_RE.test(r.id)) {
+        throw new Error(`Invalid retirements[].id: "${String(r.id)}"`);
+      }
+      if (!VALID_RETIREMENT_KINDS.has(r.kind)) {
+        throw new Error(`Invalid retirement kind "${String(r.kind)}" for "${r.id}"`);
+      }
+      if (!VALID_RETIREMENT_ACTIONS.has(r.action)) {
+        throw new Error(`Invalid retirement action "${String(r.action)}" for "${r.id}"`);
+      }
+      if (r.scope !== undefined && !VALID_STATE_DIR_SCOPES.has(r.scope)) {
+        throw new Error(`Invalid retirement scope "${String(r.scope)}" for "${r.id}"`);
+      }
+      if (r.scope === 'user-home' && r.action === 'drain-and-delete') {
+        throw new Error(`Retirement "${r.id}" with scope "user-home" cannot use action "drain-and-delete" (use "archive" or "queue-maintain-purge")`);
+      }
+      const key = `${r.kind}:${r.id}`;
+      if (seen.has(key)) throw new Error(`Duplicate retirement "${key}" in suite.json`);
+      seen.add(key);
+      retirements.push({
+        id: r.id,
+        kind: r.kind,
+        action: r.action,
+        ...(typeof r.target === 'string' && r.target.trim() ? { target: assertSafeRelPath(r.target.trim()) } : {}),
+        ...(r.scope !== undefined ? { scope: r.scope } : {}),
+        ...(typeof r.sinceVersion === 'string' && r.sinceVersion.trim() ? { sinceVersion: r.sinceVersion.trim() } : {}),
+        ...(typeof r.description === 'string' && r.description.trim() ? { description: r.description.trim() } : {}),
+      });
+    }
+  }
+  return { resources, retirements };
+}
+
 export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentPlatform()) {
   const suite = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(suiteBytes));
   if (!suite || typeof suite !== 'object' || Array.isArray(suite) || suite.schemaVersion !== 1) {
@@ -827,6 +972,7 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
     }
   }
   const configOverlays = validateSuiteAppConfigMap(suite.configOverlays, 'suite.json configOverlays');
+  const { resources, retirements } = decodeSuiteResourcesAndRetirements(suite);
 
   return {
     format: 'suite-v1',
@@ -845,6 +991,8 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
     slotFiles,
     apps,
     gates,
+    resources,
+    retirements,
     configDefaults,
     configOverlays,
     items: Object.freeze(apps.map(a => `${a.kind}:${a.id}`)),
@@ -890,6 +1038,8 @@ export function readInstalledSuiteSlot(suiteDir) {
       aliases: decoded.aliases,
       release: decoded.release,
       apps: decoded.apps,
+      resources: decoded.resources,
+      retirements: decoded.retirements,
       configDefaults: decoded.configDefaults,
       configOverlays: decoded.configOverlays,
       runtimes: decoded.runtimes,

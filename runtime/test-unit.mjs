@@ -5,7 +5,11 @@ import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
-import { buildWindowsTaskXml, shouldAllowCommittedServiceLaunch, syncSharedPeerBin, validateConfig } from './manager.mjs';
+import {
+  appliedLedgerPath, readAppliedLedger, reconcileDesiredStateLedger,
+  resolveStateDirPath, sweepOrphanedLedgerResources,
+} from './ledger.mjs';
+import { RUNTIME_FILES, buildWindowsTaskXml, ledger as readLedgerFromManager, shouldAllowCommittedServiceLaunch, syncSharedPeerBin, validateConfig } from './manager.mjs';
 import {
   assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, decodeLocalOverrides,
   decodeSuiteManifest, decodeTrackedLoadout, digest, mergeVersionedState, readJson,
@@ -365,5 +369,249 @@ describe('switchframe pure unit contracts', () => {
       }),
       /Invalid loadout\.machineId/u,
     );
+  });
+
+  test('Desired-State Ledger: N-1/N+1/v2 state contract and suite.json resources/retirements validation', () => {
+    const legRoot = join(workDir, 'ledger-n-1');
+    mkdirSync(legRoot, { recursive: true });
+    copyFileSync(join(COMPAT_FIXTURES, 'n-minus-1-legacy-ledger.json'), appliedLedgerPath(legRoot));
+    const legacy = readAppliedLedger(legRoot);
+    assert.equal(legacy.schemaVersion, 1);
+    assert.ok(legacy.active['demo-suite:command:demo']);
+
+    const futRoot = join(workDir, 'ledger-n-plus-1');
+    mkdirSync(futRoot, { recursive: true });
+    copyFileSync(join(COMPAT_FIXTURES, 'n-plus-1-future-ledger.json'), appliedLedgerPath(futRoot));
+    const future = readAppliedLedger(futRoot);
+    assert.deepEqual(future.futureTopLevelLedgerMeta, { reconcilerEpoch: 9 });
+    // Reconciling over an N+1 ledger must preserve unknown top-level N+1 fields!
+    const dummyCfg = validateConfig({ suites: { 'demo-suite': { mode: 'git-main', repo: 'https://github.com/example/d' } } });
+    reconcileDesiredStateLedger(futRoot, dummyCfg);
+    const afterWrite = readJson(appliedLedgerPath(futRoot));
+    assert.deepEqual(afterWrite.futureTopLevelLedgerMeta, { reconcilerEpoch: 9 });
+
+    const v2Root = join(workDir, 'ledger-v2');
+    mkdirSync(v2Root, { recursive: true });
+    copyFileSync(join(COMPAT_FIXTURES, 'breaking-v2-ledger.json'), appliedLedgerPath(v2Root));
+    assert.throws(() => readLedgerFromManager(v2Root), /Unsupported schemaVersion 2/);
+
+    // suite.json resources/retirements validation guards against traversal and unsafe user-home non-durable dirs.
+    const makeBytes = obj => Buffer.from(JSON.stringify({
+      schemaVersion: 1, suiteId: 'demo', manifestDir: 'manifest', apps: [], ...obj,
+    }));
+    const filesJson = Buffer.from(JSON.stringify({ files: {} }));
+    assert.throws(
+      () => decodeSuiteManifest(makeBytes({ resources: { stateDirs: [{ id: 'bad', path: '../escape', class: 'cache' }] } }), () => filesJson),
+      /escape|relative|Invalid/i,
+    );
+    assert.throws(
+      () => decodeSuiteManifest(makeBytes({ resources: { stateDirs: [{ id: 'bad-home', path: 'tmp', class: 'cache', scope: 'user-home' }] } }), () => filesJson),
+      /user-home.*durable/i,
+    );
+    assert.throws(
+      () => decodeSuiteManifest(makeBytes({ retirements: [{ id: 'bad-ret', kind: 'stateDir', action: 'drain-and-delete', scope: 'user-home', target: 'x' }] }), () => filesJson),
+      /user-home.*drain-and-delete/i,
+    );
+    assert.throws(
+      () => decodeSuiteManifest(makeBytes({ retirements: [{ id: 'bad-scope', kind: 'stateDir', action: 'archive', scope: 'typo-scope', target: 'x' }] }), () => filesJson),
+      /Invalid retirement scope/i,
+    );
+    // runtime/runtime-files.json MUST match RUNTIME_FILES so existing hosts self-update with ledger.mjs!
+    const runtimeFilesJson = JSON.parse(readFileSync(join(REPO_ROOT, 'runtime', 'runtime-files.json'), 'utf8'));
+    assert.deepEqual(runtimeFilesJson, RUNTIME_FILES);
+    const validDecoded = decodeSuiteManifest(makeBytes({
+      resources: {
+        stateDirs: [{ id: 'gw-cache', path: 'gw-cache', class: 'cache' }],
+        systemDeps: [{ id: 'win32-openssh', kind: 'service' }],
+        containers: [{ id: 'gateway', name: 'aperture-gateway' }],
+      },
+      retirements: [{ id: 'old-db', kind: 'stateDir', action: 'archive', target: 'old-db' }],
+    }), () => filesJson);
+    assert.equal(validDecoded.resources.stateDirs.length, 1);
+    assert.equal(validDecoded.resources.systemDeps[0].id, 'win32-openssh');
+    assert.equal(validDecoded.retirements[0].action, 'archive');
+  });
+
+  test('Desired-State Ledger: multi-version jump, rollback restore, cross-suite systemDep refcount, and 2-phase GC', () => {
+    const sfRoot = join(workDir, 'ledger-e2e');
+    mkdirSync(sfRoot, { recursive: true });
+    const suiteADir = join(sfRoot, 'suite-a');
+    const suiteBDir = join(sfRoot, 'suite-b');
+
+    const installMockSlot = (sDir, suiteId, suiteDoc, gen = 1) => {
+      const entryBytes = Buffer.from('console.log("ok");\n');
+      const filesBytes = Buffer.from(JSON.stringify({ files: { 'cli.mjs': digest(entryBytes) } }));
+      const suiteBytes = Buffer.from(JSON.stringify({ schemaVersion: 1, suiteId, manifestDir: 'manifest', ...suiteDoc }));
+      const decoded = decodeSuiteManifest(suiteBytes, rel => (rel === 'manifest/files.json' ? filesBytes : null));
+      const slotDir = join(sDir, 'v', decoded.shortSlotId);
+      mkdirSync(join(slotDir, 'manifest'), { recursive: true });
+      writeFileSync(join(slotDir, 'manifest', 'files.json'), filesBytes);
+      writeFileSync(join(slotDir, 'suite.json'), suiteBytes);
+      writeFileSync(join(slotDir, 'cli.mjs'), entryBytes);
+      writeFileSync(join(sDir, 'current.json'), JSON.stringify({
+        format: 'suite-v1', slotLayout: 'v', suiteId, generation: gen, slotId: decoded.shortSlotId, revision: decoded.revision,
+      }));
+      return decoded;
+    };
+
+    const aV1Doc = {
+      rootCommand: 'alpha',
+      apps: [
+        { id: 'svc-old', kind: 'service', runtime: 'node', entrypoint: 'cli.mjs' },
+      ],
+      resources: {
+        stateDirs: [
+          { id: 'old-cache', path: 'old-cache', class: 'cache' },
+          { id: 'user-db', path: 'user-db', class: 'durable' },
+        ],
+        systemDeps: [{ id: 'win32-openssh', kind: 'service' }],
+      },
+    };
+    const aV3Doc = {
+      rootCommand: 'alpha',
+      apps: [
+        { id: 'svc-new', kind: 'service', runtime: 'node', entrypoint: 'cli.mjs' },
+      ],
+      resources: {
+        stateDirs: [],
+        systemDeps: [],
+      },
+      retirements: [
+        { id: 'user-db', kind: 'stateDir', action: 'archive' },
+      ],
+    };
+    const bV1Doc = {
+      rootCommand: 'beta',
+      apps: [],
+      resources: {
+        systemDeps: [{ id: 'win32-openssh', kind: 'service' }],
+      },
+    };
+
+    const aV1 = installMockSlot(suiteADir, 'suite-a', aV1Doc, 1);
+    installMockSlot(suiteBDir, 'suite-b', bV1Doc, 1);
+    const cacheDirPath = resolveStateDirPath(suiteADir, { path: 'old-cache', class: 'cache' });
+    const durableDirPath = resolveStateDirPath(suiteADir, { path: 'user-db', class: 'durable' });
+    mkdirSync(cacheDirPath, { recursive: true });
+    mkdirSync(durableDirPath, { recursive: true });
+    writeFileSync(join(cacheDirPath, 'tmp.bin'), 'cache-bytes');
+    writeFileSync(join(durableDirPath, 'important.json'), '{"keep":true}');
+
+    const cfgBoth = validateConfig({
+      suites: {
+        'suite-a': { mode: 'git-main', repo: 'https://github.com/example/a', installRoot: suiteADir },
+        'suite-b': { mode: 'git-main', repo: 'https://github.com/example/b', installRoot: suiteBDir },
+      },
+    });
+
+    // 1. Initial reconcile: win32-openssh refcount = 2 across suite-a & suite-b.
+    const r1 = reconcileDesiredStateLedger(sfRoot, cfgBoth);
+    assert.equal(r1.systemDepRefcounts['win32-openssh'].count, 2);
+    assert.equal(r1.pendingMaintenanceCount, 0);
+
+    // 2. Jump suite-a v1 -> v3: svc-old retired, old-cache & user-db orphaned, refcount drops 2 -> 1.
+    const aV3 = installMockSlot(suiteADir, 'suite-a', aV3Doc, 3);
+    const r2 = reconcileDesiredStateLedger(sfRoot, cfgBoth);
+    assert.ok(r2.retired.includes('suite-a:service:svc-old'));
+    assert.ok(r2.orphaned.includes('suite-a:stateDir:old-cache'));
+    assert.ok(r2.orphaned.includes('suite-a:stateDir:user-db'));
+    assert.equal(r2.systemDepRefcounts['win32-openssh'].count, 1);
+    assert.equal(r2.pendingMaintenanceCount, 0, 'Still owned by suite-b, must not queue removal');
+
+    // 3. Two-phase GC while v1 is still protected in keepSlots: disk dirs MUST remain intact for rollback!
+    const protectedStill = new Map([['suite-a', new Set([aV1.revision, aV1.shortSlotId, aV3.revision, aV3.shortSlotId])]]);
+    const sw1 = sweepOrphanedLedgerResources(sfRoot, {
+      protectedRevisionsBySuite: protectedStill,
+      liveSuiteKeys: new Set(['suite-a/svc-old']),
+    });
+    assert.equal(sw1.sweptStateDirs.length, 0);
+    assert.equal(sw1.archivedStateDirs.length, 0);
+    assert.equal(sw1.reapedEphemeral.length, 0, 'Live svc-old peer must not be reaped yet');
+    assert.ok(existsSync(cacheDirPath) && existsSync(durableDirPath));
+
+    // 4. Rollback suite-a v3 -> v1 restores previously orphaned resources cleanly!
+    installMockSlot(suiteADir, 'suite-a', aV1Doc, 4);
+    const rRollback = reconcileDesiredStateLedger(sfRoot, cfgBoth);
+    assert.ok(rRollback.restored.includes('suite-a:stateDir:old-cache'));
+    assert.ok(rRollback.restored.includes('suite-a:stateDir:user-db'));
+    assert.equal(rRollback.systemDepRefcounts['win32-openssh'].count, 2);
+
+    // 5. Re-advance to v3 & withdraw suite-b -> win32-openssh refcount drops to 0 (pendingMaintenance)!
+    installMockSlot(suiteADir, 'suite-a', aV3Doc, 5);
+    const cfgOnlyA = validateConfig({
+      suites: {
+        'suite-a': { mode: 'git-main', repo: 'https://github.com/example/a', installRoot: suiteADir },
+      },
+    });
+    const r3 = reconcileDesiredStateLedger(sfRoot, cfgOnlyA);
+    assert.equal(r3.systemDepRefcounts['win32-openssh'].count, 0);
+    assert.ok(r3.pendingMaintenance.some(m => m.resourceId === 'win32-openssh' && m.action === 'queue-maintain-remove'));
+
+    // 6. Once v1 ages out of keepSlots and svc-old exits: old-cache swept, user-db safely archived, svc-old reaped!
+    const protectedAfterEvict = new Map([['suite-a', new Set([aV3.revision, aV3.shortSlotId])]]);
+    const sw2 = sweepOrphanedLedgerResources(sfRoot, {
+      protectedRevisionsBySuite: protectedAfterEvict,
+      liveSuiteKeys: new Set(),
+    });
+    assert.ok(sw2.sweptStateDirs.includes('suite-a:stateDir:old-cache'));
+    assert.ok(sw2.archivedStateDirs.includes('suite-a:stateDir:user-db'));
+    assert.ok(sw2.reapedEphemeral.includes('suite-a:service:svc-old'));
+    assert.equal(existsSync(cacheDirPath), false, 'Orphaned Class B cache dir must be swept after keepSlots eviction');
+    assert.equal(existsSync(durableDirPath), false, 'Archived Class C durable dir moved out of active state path');
+    const finalLedger = readAppliedLedger(sfRoot);
+    const archivePath = finalLedger.completedRetirements['suite-a:stateDir:user-db']?.archivePath;
+    assert.ok(archivePath && existsSync(join(archivePath, 'important.json')), 'Durable user data must survive intact in archive');
+
+    // 7. Renamed stateDir ID at the same path NEVER deletes live state; explicit systemDep retirement honors refcount; unreadable suite fault-isolates!
+    const rRoot = join(workDir, 'ledger-edge-cases');
+    mkdirSync(rRoot, { recursive: true });
+    const sADir = join(rRoot, 'suite-a');
+    const sBDir = join(rRoot, 'suite-b');
+    installMockSlot(sADir, 'suite-a', {
+      apps: [],
+      resources: {
+        stateDirs: [{ id: 'cache-v1', path: 'shared-cache', class: 'cache' }],
+        systemDeps: [{ id: 'podman', kind: 'tool' }],
+      },
+    }, 1);
+    installMockSlot(sBDir, 'suite-b', {
+      apps: [],
+      resources: { systemDeps: [{ id: 'podman', kind: 'tool' }] },
+    }, 1);
+    const renamedCachePath = resolveStateDirPath(sADir, { path: 'shared-cache', class: 'cache' });
+    mkdirSync(renamedCachePath, { recursive: true });
+    writeFileSync(join(renamedCachePath, 'live.dat'), 'active-bytes');
+    const edgeCfg = validateConfig({
+      suites: {
+        'suite-a': { mode: 'git-main', repo: 'https://github.com/example/a', installRoot: sADir },
+        'suite-b': { mode: 'git-main', repo: 'https://github.com/example/b', installRoot: sBDir },
+      },
+    });
+    reconcileDesiredStateLedger(rRoot, edgeCfg);
+    // Inject a nested N+1 field on active entry and verify it survives suite-a revision bump!
+    const seededLedger = readAppliedLedger(rRoot);
+    seededLedger.active['suite-b:systemDep:podman'].futureHint = 'keep-me';
+    writeJson(appliedLedgerPath(rRoot), seededLedger);
+
+    // Rename stateDir ID cache-v1 -> cache-v2 at SAME path, and explicitly retire podman while suite-b still owns it!
+    const aV2 = installMockSlot(sADir, 'suite-a', {
+      apps: [],
+      resources: { stateDirs: [{ id: 'cache-v2', path: 'shared-cache', class: 'cache' }] },
+      retirements: [{ id: 'podman', kind: 'systemDep', action: 'queue-maintain-remove' }],
+    }, 2);
+    const rEdge = reconcileDesiredStateLedger(rRoot, edgeCfg);
+    assert.equal(rEdge.systemDepRefcounts.podman.count, 1);
+    assert.equal(rEdge.pendingMaintenance.some(m => m.resourceId === 'podman'), false, 'Explicit systemDep retirement must not queue while another suite still owns it');
+    assert.equal(readAppliedLedger(rRoot).active['suite-b:systemDep:podman'].futureHint, 'keep-me', 'Nested N+1 field preserved');
+
+    // Sweep after v1 ages out: live.dat at shared-cache MUST survive because cache-v2 owns that path!
+    sweepOrphanedLedgerResources(rRoot, { protectedRevisionsBySuite: new Map([['suite-a', new Set([aV2.revision, aV2.shortSlotId])]]) });
+    assert.ok(existsSync(join(renamedCachePath, 'live.dat')), 'Renamed stateDir at same path must never be deleted');
+
+    // Transiently unreadable suite-b (corrupt current.json) must carry forward suite-b resources & refcount!
+    writeFileSync(join(sBDir, 'current.json'), '{not-valid-json');
+    const rFault = reconcileDesiredStateLedger(rRoot, edgeCfg);
+    assert.ok(rFault.unreadableSuites.includes('suite-b'));
+    assert.equal(rFault.systemDepRefcounts.podman.count, 1, 'Unreadable suite must not zero shared systemDep refcount');
   });
 });
