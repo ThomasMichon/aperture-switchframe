@@ -26,8 +26,14 @@ import {
 import {
   findHostExecutable, linkSlotEnvironments, provisionSuiteEnvironments, resolveAppLaunch, runGarbageCollection,
 } from './suite-app.mjs';
+import {
+  queryLaunchdAgent, querySystemdUserService, registerLaunchdAgent, registerSystemdUserService,
+  resolveSyncRoot, triggerLaunchdAgent, triggerSystemdUserService,
+  unregisterLaunchdAgent, unregisterSystemdUserService,
+} from './os-supervisor.mjs';
 
-export const RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'manager.mjs', 'store.mjs', 'suite-app.mjs'];
+export const CORE_RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'manager.mjs', 'store.mjs', 'suite-app.mjs'];
+export const RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'manager.mjs', 'os-supervisor.mjs', 'store.mjs', 'suite-app.mjs'];
 const SUITE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const TASK_NAME_RE = /^[A-Za-z0-9._-]{1,80}$/u;
 const OID_RE = /^[0-9a-f]{40}$/u;
@@ -148,8 +154,13 @@ function writeAppliedLoadoutState(root, state) {
   replaceFile(appliedLoadoutPath(root), bytes);
 }
 
-function loadoutSourceDigest(source) {
-  return source ? digest(Buffer.from(JSON.stringify(source), 'utf8')) : null;
+function loadoutSourceDigest(source, cfg = null) {
+  if (!source) return null;
+  if (source.mode === 'sync-folder') {
+    const sr = resolveSyncRoot({ configuredSyncRoot: source.syncRoot || cfg?.syncRoot || null });
+    return digest(Buffer.from(JSON.stringify({ ...source, effectiveSyncRoot: sr.path || null }), 'utf8'));
+  }
+  return digest(Buffer.from(JSON.stringify(source), 'utf8'));
 }
 
 function stageTrackedSourceDoc(root, decoded) {
@@ -536,8 +547,14 @@ export function validateConfig(raw) {
       validatedSource = { mode: 'git-main', repo: validateRepoUrl(src.repo), branch: validateBranch(src.branch ?? 'main'), file };
     } else if (src.mode === 'local-folder') {
       validatedSource = { mode: 'local-folder', folder: normalizeLocalPath(src.folder), file };
+    } else if (src.mode === 'sync-folder') {
+      validatedSource = {
+        mode: 'sync-folder',
+        ...(src.syncRoot ? { syncRoot: normalizeLocalPath(src.syncRoot) } : {}),
+        file,
+      };
     } else {
-      throw new Error(`Unsupported loadout.source.mode "${src.mode}" (expected git-main or local-folder)`);
+      throw new Error(`Unsupported loadout.source.mode "${src.mode}" (expected git-main, local-folder, or sync-folder)`);
     }
     const allowedSuites = {};
     if (lo.allowedSuites !== undefined) {
@@ -635,6 +652,9 @@ export function validateConfig(raw) {
     }
   }
   const registerPath = raw.registerPath === undefined ? undefined : Boolean(raw.registerPath);
+  const syncRoot = typeof raw.syncRoot === 'string' && raw.syncRoot.trim()
+    ? normalizeLocalPath(raw.syncRoot.trim())
+    : undefined;
 
   return {
     format: 1,
@@ -644,12 +664,17 @@ export function validateConfig(raw) {
     harnessOverlays,
     ...(Object.keys(commandNamespaces).length > 0 ? { commandNamespaces } : {}),
     ...(registerPath !== undefined ? { registerPath } : {}),
+    ...(syncRoot !== undefined ? { syncRoot } : {}),
     cadenceMinutes,
     configPollMinutes,
     taskName,
     taskMode,
     cache,
   };
+}
+
+function posixShellQuote(arg) {
+  return `'${String(arg).replaceAll("'", "'\\''")}'`;
 }
 
 function writeStableEntryStubs(root, nodeExe) {
@@ -675,6 +700,14 @@ function writeStableEntryStubs(root, nodeExe) {
   if (!existsSync(cmdPath)) {
     const cmd = `@echo off\r\n"${nodeExe}" "%~dp0dispatch.mjs" %*\r\n`;
     replaceFile(cmdPath, Buffer.from(cmd, 'utf8'));
+  }
+  if (process.platform !== 'win32') {
+    const shPath = join(binDir, 'switchframe');
+    if (!existsSync(shPath)) {
+      const sh = `#!/bin/sh\nexec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatchPath)} "$@"\n`;
+      replaceFile(shPath, Buffer.from(sh, 'utf8'));
+      try { chmodSync(shPath, 0o755); } catch {}
+    }
   }
 }
 
@@ -702,6 +735,16 @@ function writeSuiteCommandStub(root, suiteDir, suiteId, cmdName, nodeExe, mode =
       ? `"${nodeExe}" "${dispatch}" run-app --suite "${suiteId}" --app "${cmdName}" -- %*`
       : `"${nodeExe}" "${dispatch}" suite-cmd --suite "${suiteId}" -- %*`;
     replaceFile(cmdPath, Buffer.from(`@echo off\r\n${invoke}\r\n`, 'utf8'));
+  }
+  if (process.platform !== 'win32') {
+    const shPath = join(binDir, cmdName);
+    if (!existsSync(shPath)) {
+      const shInvoke = mode === 'run-app'
+        ? `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatch)} run-app --suite ${posixShellQuote(suiteId)} --app ${posixShellQuote(cmdName)} -- "$@"`
+        : `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatch)} suite-cmd --suite ${posixShellQuote(suiteId)} -- "$@"`;
+      replaceFile(shPath, Buffer.from(`#!/bin/sh\n${shInvoke}\n`, 'utf8'));
+      try { chmodSync(shPath, 0o755); } catch {}
+    }
   }
 }
 
@@ -734,8 +777,8 @@ function writeManagedPeerStub(binDir, cmdName, nodeExe, dispatchPath, suiteId = 
   } else {
     const shPath = join(binDir, cmdName);
     const shInvoke = suiteId
-      ? `exec "${nodeExe}" "${dispatchPath}" suite-cmd --suite "${suiteId}" -- "$@"`
-      : `exec "${nodeExe}" "${dispatchPath}" "$@"`;
+      ? `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatchPath)} suite-cmd --suite ${posixShellQuote(suiteId)} -- "$@"`
+      : `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatchPath)} "$@"`;
     const sh = `#!/bin/sh\n# ${PEER_STUB_MARKER} suite=${suiteId || 'switchframe'}\n${shInvoke}\n`;
     replaceFile(shPath, Buffer.from(sh, 'utf8'));
     try { chmodSync(shPath, 0o755); } catch {}
@@ -889,7 +932,9 @@ function writeSuiteStubs(root, suiteId, policy, nodeExe) {
 
 function stageManagerFiles(root, versionId, commit, filesMap) {
   const names = Object.keys(filesMap).sort();
-  for (const required of RUNTIME_FILES) {
+  // Require only the universal core runtime files so switching back to an older
+  // compatible release (whose own runtime-files.json omits newer optional modules) succeeds.
+  for (const required of CORE_RUNTIME_FILES) {
     if (!filesMap[required]) throw new Error(`Missing required manager file: ${required}`);
   }
   const hashes = {};
@@ -1508,9 +1553,18 @@ export async function bootstrap(configPath, rootInput, { registerSchedule = true
   }
 
   const initialReconcile = await reconcile(root, { managerVersion: versionId, managerSlot: slotDir }, { attended, remediate });
-  const schedule = registerSchedule
-    ? registerWindowsTask(root, cfg.taskName, cfg.cadenceMinutes, nodeExe, { taskMode: cfg.taskMode, allowUac, attended })
-    : { registered: false, skipped: true };
+  let schedule;
+  if (!registerSchedule) {
+    schedule = { registered: false, skipped: true };
+  } else if (process.platform === 'win32') {
+    schedule = registerWindowsTask(root, cfg.taskName, cfg.cadenceMinutes, nodeExe, { taskMode: cfg.taskMode, allowUac, attended });
+  } else if (process.platform === 'darwin') {
+    schedule = registerLaunchdAgent(root, cfg.taskName, cfg.cadenceMinutes, nodeExe, { taskMode: cfg.taskMode });
+  } else if (process.platform === 'linux') {
+    schedule = registerSystemdUserService(root, cfg.taskName, cfg.cadenceMinutes, nodeExe, { taskMode: cfg.taskMode });
+  } else {
+    schedule = { registered: false, unsupportedPlatform: process.platform };
+  }
 
   return {
     event: 'bootstrapped',
@@ -1637,7 +1691,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
         }
         if (bindingMismatch) {
           loadoutResult = { event: 'rejected', reason: bindingMismatch, checkedAt: now };
-        } else if (!localOnly || cfg.loadout.source.mode === 'local-folder') {
+        } else if (!localOnly || cfg.loadout.source.mode === 'local-folder' || cfg.loadout.source.mode === 'sync-folder') {
           try {
             const src = cfg.loadout.source;
             let rawBytes;
@@ -1647,6 +1701,15 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
               const commit = fetchBranch(store, src.repo, src.branch, { attended, remediate });
               rawBytes = readCommittedFile(store, commit, src.file, FILE_LIMIT);
               sourceMeta = { mode: 'git-main', repo: src.repo, branch: src.branch, file: src.file, commit };
+            } else if (src.mode === 'sync-folder') {
+              const sr = resolveSyncRoot({ configuredSyncRoot: src.syncRoot || cfg.syncRoot || null });
+              if (!sr.path || !sr.found) {
+                throw new Error(`Sync-folder loadout root is unavailable (source: ${sr.source || 'none'}, path: ${sr.path || 'unresolved'})`);
+              }
+              const full = resolveContainedPath(sr.path, src.file);
+              if (!existsSync(full)) throw new Error(`Tracked loadout file not found in sync root: ${full}`);
+              rawBytes = readRegular(full, FILE_LIMIT);
+              sourceMeta = { mode: 'sync-folder', folder: sr.path, syncSource: sr.source, file: src.file, commit: null };
             } else {
               const full = resolveContainedPath(src.folder, src.file);
               if (!existsSync(full)) throw new Error(`Tracked loadout file not found: ${full}`);
@@ -1704,7 +1767,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
             } else {
               // Membership change (add or remove): stage added suites behind an explicit loadout gate!
               const bindingsHash = computeLoadoutBindingsHash(cfg, decoded.suites);
-              const sourceHash = loadoutSourceDigest(cfg.loadout.source);
+              const sourceHash = loadoutSourceDigest(cfg.loadout.source, cfg);
               const loadoutRevision = digest(Buffer.from(JSON.stringify({
                 machineId: cfg.loadout.machineId,
                 epoch: appliedState.epoch,
@@ -2049,10 +2112,189 @@ export function listGates(rootInput, { suiteId = null } = {}) {
   };
 }
 
+// Machine-readable gate handoff contract for unified sync-backed maintenance runners
+// (`aperture maintain`). Produces a canonical ordered item list and a SHA-256 `planHash`
+// so an elevation batch can review once and fail closed if pending gates drift before drain.
+export function exportGates(rootInput, { suiteId = null, includeLoadout = true } = {}) {
+  const root = normalizeLocalPath(rootInput);
+  const ledger = readGateLedger(root);
+  const items = [];
+
+  const suiteIds = suiteId
+    ? (ledger.pending[suiteId] ? [suiteId] : [])
+    : Object.keys(ledger.pending).sort();
+
+  for (const sid of suiteIds) {
+    const rec = ledger.pending[sid];
+    if (!rec) continue;
+    const unmet = unmetGatesForSuite(ledger, sid, rec.gates || []);
+    for (const g of unmet) {
+      items.push({
+        kind: 'suite-gate',
+        suiteId: sid,
+        gateId: g.id,
+        gateKind: g.kind || 'disruptive',
+        title: g.title || `${sid}: ${g.id}`,
+        requiresElevation: g.kind === 'elevated',
+        revision: rec.revision || null,
+        slotId: rec.slotId || null,
+        releaseArgs: [
+          'gate', 'release', '--suite', sid, '--gate', g.id,
+          ...(rec.revision ? ['--revision', rec.revision] : []),
+        ],
+      });
+    }
+  }
+
+  if (includeLoadout && !suiteId && ledger.pendingLoadout) {
+    const pl = ledger.pendingLoadout;
+    items.push({
+      kind: 'loadout-gate',
+      suiteId: null,
+      gateId: 'loadout-membership',
+      gateKind: 'loadout',
+      title: `Loadout membership change (add: ${(pl.add || []).join(', ') || 'none'}; remove: ${(pl.remove || []).join(', ') || 'none'})`,
+      requiresElevation: false,
+      revision: pl.revision,
+      slotId: null,
+      add: pl.add || [],
+      remove: pl.remove || [],
+      releaseArgs: ['gate', 'release', '--loadout', '--revision', pl.revision],
+    });
+  }
+
+  const canonical = items.map(it => ({
+    kind: it.kind,
+    suiteId: it.suiteId,
+    gateId: it.gateId,
+    gateKind: it.gateKind,
+    revision: it.revision,
+  }));
+  const planHash = digest(Buffer.from(JSON.stringify(canonical), 'utf8'));
+  const requiresElevation = items.some(it => it.requiresElevation);
+
+  return {
+    schemaVersion: 1,
+    root,
+    exportedAt: new Date().toISOString(),
+    pendingCount: items.length,
+    requiresElevation,
+    planHash,
+    items,
+  };
+}
+
+// Fail-closed batch drain for `exportGates()`. Verifies `planHash` (when supplied) before
+// releasing all pending suite gates in declared sequence and, when `--include-loadout` is
+// explicitly requested, releasing the pending loadout membership gate once suite gates clear.
+// Supports idempotent retry via `dedupeKey` (returns `already-drained` for identical retries
+// and fails closed if reused with different arguments).
+export function drainGates(rootInput, {
+  planHash = null,
+  includeLoadout = false,
+  dedupeKey = null,
+  releasedBy = 'maintain',
+} = {}) {
+  if (dedupeKey !== null && (typeof dedupeKey !== 'string' || !DEDUPE_KEY_RE.test(dedupeKey))) {
+    throw new Error(`Invalid dedupeKey: "${dedupeKey}"`);
+  }
+  const root = normalizeLocalPath(rootInput);
+  const batchDedupeKey = dedupeKey ? `drain:${digest(Buffer.from(dedupeKey, 'utf8')).slice(0, 48)}` : null;
+  const batchSig = JSON.stringify({ drain: true, planHash: planHash || null, includeLoadout: Boolean(includeLoadout) });
+
+  // Hold the single-flight reconcile lock across plan verification, all suite/loadout gate releases,
+  // and batch dedupe persistence so concurrent reconciliation cannot mutate pending gates mid-drain.
+  return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+    if (batchDedupeKey) {
+      const preLedger = readGateLedger(root);
+      const prior = preLedger.dedupe?.[batchDedupeKey];
+      if (prior) {
+        if (prior.requestSig !== batchSig) {
+          throw new Error(`dedupeKey "${dedupeKey}" was already used with different drain arguments`);
+        }
+        return { ...prior.result, event: 'already-drained', dedupeKey };
+      }
+    }
+
+    const currentPlan = exportGates(root, { includeLoadout });
+    if (planHash && currentPlan.planHash !== planHash) {
+      throw new Error(`Gate plan drift detected: expected planHash ${planHash}, current pending planHash is ${currentPlan.planHash}`);
+    }
+    if (currentPlan.items.length === 0) {
+      const emptyRes = {
+        event: 'unchanged',
+        schemaVersion: 1,
+        root,
+        planHash: currentPlan.planHash,
+        releasedCount: 0,
+        results: [],
+        ...(dedupeKey ? { dedupeKey } : {}),
+      };
+      if (batchDedupeKey) {
+        const l = readGateLedger(root);
+        l.dedupe[batchDedupeKey] = { requestSig: batchSig, recordedAt: new Date().toISOString(), result: emptyRes };
+        writeGateLedger(root, l);
+      }
+      return emptyRes;
+    }
+
+    const results = [];
+    const suiteItems = currentPlan.items.filter(it => it.kind === 'suite-gate');
+    const seenSuites = [];
+    for (const it of suiteItems) {
+      if (!seenSuites.includes(it.suiteId)) seenSuites.push(it.suiteId);
+    }
+    for (const sid of seenSuites) {
+      const rev = suiteItems.find(it => it.suiteId === sid)?.revision || null;
+      const dk = dedupeKey ? `d-${digest(Buffer.from(`${dedupeKey}:suite:${sid}`, 'utf8')).slice(0, 48)}` : null;
+      const res = releaseGatesLocked(root, {
+        suiteId: sid,
+        expectedRevision: rev,
+        dedupeKey: dk,
+        releasedBy,
+      });
+      results.push({ kind: 'suite-gate', suiteId: sid, revision: rev, result: res });
+    }
+
+    const loadoutItem = includeLoadout ? currentPlan.items.find(it => it.kind === 'loadout-gate') : null;
+    if (loadoutItem) {
+      const dk = dedupeKey ? `d-${digest(Buffer.from(`${dedupeKey}:loadout`, 'utf8')).slice(0, 48)}` : null;
+      const res = releaseGatesLocked(root, {
+        loadout: true,
+        expectedRevision: loadoutItem.revision,
+        dedupeKey: dk,
+        releasedBy,
+      });
+      results.push({ kind: 'loadout-gate', revision: loadoutItem.revision, result: res });
+    }
+
+    const summary = {
+      event: 'drained',
+      schemaVersion: 1,
+      root,
+      planHash: currentPlan.planHash,
+      releasedCount: currentPlan.items.length,
+      results,
+      ...(dedupeKey ? { dedupeKey } : {}),
+    };
+    if (batchDedupeKey) {
+      const l = readGateLedger(root);
+      l.dedupe[batchDedupeKey] = { requestSig: batchSig, recordedAt: new Date().toISOString(), result: summary };
+      writeGateLedger(root, l);
+    }
+    return summary;
+  });
+}
+
 // Releases one sequenced gate (or all pending suite gates for an explicit suite / --all), OR
 // releases an explicit loadout membership gate (`--loadout --revision <digest>`).
 // `--all` intentionally NEVER releases a loadout membership gate.
-export function releaseGates(rootInput, {
+export function releaseGates(rootInput, opts = {}) {
+  const root = normalizeLocalPath(rootInput);
+  return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => releaseGatesLocked(root, opts));
+}
+
+function releaseGatesLocked(root, {
   suiteId = null,
   gateId = null,
   all = false,
@@ -2080,8 +2322,7 @@ export function releaseGates(rootInput, {
     throw new Error(`Invalid dedupeKey: "${dedupeKey}"`);
   }
 
-  const root = normalizeLocalPath(rootInput);
-  return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+  {
     const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     assertLedgerCompatible(root);
     recoverPendingReleases(root, cfg);
@@ -2130,7 +2371,7 @@ export function releaseGates(rootInput, {
       if (curBindingsHash !== pend.bindingsHash) {
         throw new Error('Local loadout.allowedSuites bindings changed since this loadout candidate was staged; run check again');
       }
-      const curSourceHash = loadoutSourceDigest(cfg.loadout.source);
+      const curSourceHash = loadoutSourceDigest(cfg.loadout.source, cfg);
       if (pend.sourceHash && curSourceHash !== pend.sourceHash) {
         throw new Error('Configured loadout.source changed since this loadout candidate was staged; run check again');
       }
@@ -2493,7 +2734,7 @@ export function releaseGates(rootInput, {
       writeGateLedger(root, ledger);
     }
     return summary;
-  });
+  }
 }
 
 // Roll back a suite to a retained verified slot. Per vision, the rolled-back release
@@ -2630,14 +2871,22 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
 export async function doctor(rootInput) {
   const root = normalizeLocalPath(rootInput);
   const findings = [];
-  const gitExe = 'C:\\Program Files\\Git\\cmd\\git.exe';
+  const gitExe = process.platform === 'win32'
+    ? (existsSync('C:\\Program Files\\Git\\cmd\\git.exe') ? 'C:\\Program Files\\Git\\cmd\\git.exe' : findHostExecutable('git'))
+    : findHostExecutable('git');
   const ghExe = findHostExecutable('gh');
   const tools = {
     node: { ok: true, path: process.execPath, version: process.versions.node },
-    git: { ok: existsSync(gitExe), path: existsSync(gitExe) ? gitExe : null },
+    git: { ok: Boolean(gitExe && existsSync(gitExe)), path: gitExe || null },
     gh: { ok: Boolean(ghExe), path: ghExe, optional: true },
   };
-  if (!tools.git.ok) findings.push({ severity: 'error', code: 'git-missing', hint: 'winget install --id Git.Git -e' });
+  if (!tools.git.ok) {
+    findings.push({
+      severity: 'error',
+      code: 'git-missing',
+      hint: process.platform === 'win32' ? 'winget install --id Git.Git -e' : 'Install git via your OS package manager',
+    });
+  }
 
   const cfgPath = join(root, 'config.json');
   if (!existsSync(cfgPath)) {
@@ -2664,7 +2913,11 @@ export async function doctor(rootInput) {
       env: buildMinimalEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, shell: false, encoding: 'utf8', timeout: 10_000,
     });
     const statusMatch = /^Status:\s+(.+)$/mu.exec(q.stdout || '');
-    taskInfo = { checked: true, name: cfg.taskName, registered: !q.error && q.status === 0, state: statusMatch ? statusMatch[1].trim() : null };
+    taskInfo = { checked: true, backend: 'schtasks', name: cfg.taskName, registered: !q.error && q.status === 0, state: statusMatch ? statusMatch[1].trim() : null };
+  } else if (process.platform === 'darwin') {
+    taskInfo = queryLaunchdAgent(cfg.taskName);
+  } else if (process.platform === 'linux') {
+    taskInfo = querySystemdUserService(cfg.taskName, { taskMode: cfg.taskMode });
   }
 
   const cachePaths = resolveCachePaths(root, cfg);
@@ -2806,6 +3059,7 @@ export function status(rootInput) {
     taskMode: cfg.taskMode,
     cadenceMinutes: cfg.cadenceMinutes,
     configPollMinutes: cfg.configPollMinutes,
+    syncRoot: resolveSyncRoot({ configuredSyncRoot: cfg.syncRoot || null }),
     supervisor,
     manager: {
       activeVersion: currentManager.version,
@@ -3624,7 +3878,15 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   function refreshSourceWatchers(cfg, policies) {
     const watchDirs = new Set();
     if (cfg.loadout?.source?.mode === 'local-folder') {
-      watchDirs.add(cfg.loadout.source.folder);
+      const fDir = cfg.loadout.source.folder;
+      watchDirs.add(fDir);
+      try { watchDirs.add(dirname(resolveContainedPath(fDir, cfg.loadout.source.file))); } catch {}
+    } else if (cfg.loadout?.source?.mode === 'sync-folder') {
+      const sr = resolveSyncRoot({ configuredSyncRoot: cfg.loadout.source.syncRoot || cfg.syncRoot || null });
+      if (sr.found && sr.path) {
+        watchDirs.add(sr.path);
+        try { watchDirs.add(dirname(resolveContainedPath(sr.path, cfg.loadout.source.file))); } catch {}
+      }
     }
     for (const [id, policy] of Object.entries(policies)) {
       const suiteDir = ensureDir(resolveSuiteDir(root, id, policy));
@@ -3811,7 +4073,8 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         const nextCfg = validateConfig(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBytes)));
         const overlaysOrLoadoutChanged =
           JSON.stringify(nextCfg.harnessOverlays || {}) !== JSON.stringify(activeCfg.harnessOverlays || {})
-          || JSON.stringify(nextCfg.loadout || null) !== JSON.stringify(activeCfg.loadout || null);
+          || JSON.stringify(nextCfg.loadout || null) !== JSON.stringify(activeCfg.loadout || null)
+          || (nextCfg.syncRoot || null) !== (activeCfg.syncRoot || null);
         lastConfigHash = nextHash;
         applyConfig(nextCfg, true);
         if (overlaysOrLoadoutChanged) onLocalChange();
@@ -3880,9 +4143,15 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     // otherwise (legacy reconcile-mode tasks or --local-only) spawn a clean detached successor supervisor directly.
     const env = buildMinimalEnv({ extraPath: [dirname(process.execPath)] });
     let triggered = false;
-    if (process.platform === 'win32' && !localWatchOnly && activeCfg.taskName && activeCfg.taskMode === 'supervisor' && !/reconcile/iu.test(activeCfg.taskName)) {
-      const q = spawnSync('schtasks.exe', ['/Run', '/TN', activeCfg.taskName], { env, windowsHide: true, shell: false, timeout: 10_000 });
-      triggered = !q.error && q.status === 0;
+    if (!localWatchOnly && activeCfg.taskName && activeCfg.taskMode === 'supervisor') {
+      if (process.platform === 'win32' && !/reconcile/iu.test(activeCfg.taskName)) {
+        const q = spawnSync('schtasks.exe', ['/Run', '/TN', activeCfg.taskName], { env, windowsHide: true, shell: false, timeout: 10_000 });
+        triggered = !q.error && q.status === 0;
+      } else if (process.platform === 'darwin') {
+        triggered = triggerLaunchdAgent(activeCfg.taskName).ok;
+      } else if (process.platform === 'linux') {
+        triggered = triggerSystemdUserService(activeCfg.taskName).ok;
+      }
     }
     if (!triggered) {
       const child = spawn(process.execPath, [dispatch, 'supervisor', ...(localWatchOnly ? ['--local-only'] : [])], {
@@ -4035,15 +4304,37 @@ export function startSupervisor(rootInput, { localWatchOnly = false, configPollM
     }
   }
   const env = buildMinimalEnv({ extraPath: [dirname(process.execPath)] });
-  // Prefer triggering the registered RunLevel=Limited Scheduled Task so launch is born cleanly outside SSH.
-  if (process.platform === 'win32' && !localWatchOnly && !configPollMs && cfg.taskMode === 'supervisor') {
-    const q = spawnSync('schtasks.exe', ['/Query', '/TN', cfg.taskName], { env, windowsHide: true, shell: false, timeout: 10_000 });
-    if (!q.error && q.status === 0) {
-      const r = spawnSync('schtasks.exe', ['/Run', '/TN', cfg.taskName], { env, windowsHide: true, shell: false, timeout: 10_000 });
-      if (!r.error && r.status === 0) return { started: true, via: 'scheduled-task', taskName: cfg.taskName };
+  // Prefer triggering the registered OS supervisor service so launch is born cleanly outside SSH.
+  if (!localWatchOnly && !configPollMs && cfg.taskMode === 'supervisor') {
+    if (process.platform === 'win32') {
+      const q = spawnSync('schtasks.exe', ['/Query', '/TN', cfg.taskName], { env, windowsHide: true, shell: false, timeout: 10_000 });
+      if (!q.error && q.status === 0) {
+        const r = spawnSync('schtasks.exe', ['/Run', '/TN', cfg.taskName], { env, windowsHide: true, shell: false, timeout: 10_000 });
+        if (!r.error && r.status === 0) return { started: true, via: 'scheduled-task', taskName: cfg.taskName };
+      }
+    } else if (process.platform === 'darwin') {
+      const r = triggerLaunchdAgent(cfg.taskName);
+      if (r.ok) return { started: true, via: 'launchd', label: r.label };
+    } else if (process.platform === 'linux') {
+      const r = triggerSystemdUserService(cfg.taskName);
+      if (r.ok) return { started: true, via: 'systemd-user', unit: r.unit };
     }
   }
   const dispatch = join(root, 'bin', 'dispatch.mjs');
+  if (process.platform !== 'win32') {
+    const args = [dispatch, 'supervisor'];
+    if (localWatchOnly) args.push('--local-only');
+    if (configPollMs) args.push('--config-poll-ms', String(configPollMs));
+    const child = spawn(process.execPath, args, {
+      cwd: root,
+      env,
+      shell: false,
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    return { started: true, via: 'detached-posix', pid: child.pid };
+  }
   const flag = localWatchOnly ? ' --local-only' : '';
   const pollFlag = configPollMs ? ` --config-poll-ms ${configPollMs}` : '';
   const cmd = `conhost.exe --headless "${process.execPath}" "${dispatch}" supervisor${flag}${pollFlag}`;
@@ -4113,7 +4404,10 @@ export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = f
 
   if (existsSync(join(root, 'config.json'))) {
     const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
-    taskResult = unregisterWindowsTask(cfg.taskName);
+    if (process.platform === 'win32') taskResult = unregisterWindowsTask(cfg.taskName);
+    else if (process.platform === 'darwin') taskResult = unregisterLaunchdAgent(cfg.taskName);
+    else if (process.platform === 'linux') taskResult = unregisterSystemdUserService(cfg.taskName);
+    else taskResult = { removed: false, platform: process.platform };
     let applied = null;
     try { applied = readAppliedLoadoutState(root); } catch {}
     const enrolled = activeSuitePolicies(cfg, applied);
@@ -4131,10 +4425,12 @@ export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = f
     }
     for (const { id, suiteDir } of suitesToStop) {
       if (removeSuiteFiles) suiteDirsToClean.push(suiteDir);
-      try {
-        const appRes = unregisterWindowsTask(`${cfg.taskName}-App-${id}`);
-        if (appRes.removed) removedAppTasks.push(`${cfg.taskName}-App-${id}`);
-      } catch { /* App task may not exist. */ }
+      if (process.platform === 'win32') {
+        try {
+          const appRes = unregisterWindowsTask(`${cfg.taskName}-App-${id}`);
+          if (appRes.removed) removedAppTasks.push(`${cfg.taskName}-App-${id}`);
+        } catch { /* App task may not exist. */ }
+      }
       const portPath = join(suiteDir, 'runtime', 'port.json');
       if (existsSync(portPath)) {
         try {

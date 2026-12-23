@@ -2,6 +2,7 @@
   "cli.mjs",
   "git.mjs",
   "manager.mjs",
+  "os-supervisor.mjs",
   "store.mjs",
   "suite-app.mjs"
 ]

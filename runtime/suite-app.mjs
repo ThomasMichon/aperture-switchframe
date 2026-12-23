@@ -299,6 +299,15 @@ export function findHostExecutable(kind) {
   const pf = process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files';
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   if (kind === 'node') return process.execPath;
+  if (kind === 'git') {
+    const candidates = process.platform === 'win32' ? [
+      join(pf, 'Git', 'cmd', 'git.exe'),
+      join(pf86, 'Git', 'cmd', 'git.exe'),
+      join(localAppData, 'Programs', 'Git', 'cmd', 'git.exe'),
+    ] : ['/opt/homebrew/bin/git', '/usr/local/bin/git', '/usr/bin/git'];
+    for (const c of candidates) { if (c && existsSync(c)) return c; }
+    return findOnPath(process.platform === 'win32' ? ['git.exe'] : ['git']);
+  }
   if (kind === 'gh') {
     const candidates = process.platform === 'win32' ? [
       join(pf, 'GitHub CLI', 'gh.exe'),

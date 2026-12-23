@@ -8,5 +8,10 @@
     "linux": 150,
     "darwin": 150,
     "win32": 400
+  },
+  "idleBudget": {
+    "supervisorMaxRssMb": 100,
+    "supervisorMaxCpuMsPerMin": 600,
+    "heapGrowthMaxMbPer50Cycles": 1
   }
 }

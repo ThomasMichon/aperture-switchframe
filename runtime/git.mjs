@@ -4,8 +4,35 @@ import { existsSync, lstatSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { dirname, join } from 'node:path';
 import { FILE_LIMIT, buildMinimalEnv, ensureDir, publishNewFolder, readJson } from './store.mjs';
 
-const GIT_EXE = 'C:\\Program Files\\Git\\cmd\\git.exe';
 const OID_RE = /^[0-9a-f]{40}$/u;
+
+export function resolveGitExecutable() {
+  if (process.platform === 'win32') {
+    const pf = process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const localAppData = process.env.LOCALAPPDATA || '';
+    for (const c of [
+      join(pf, 'Git', 'cmd', 'git.exe'),
+      join(pf86, 'Git', 'cmd', 'git.exe'),
+      localAppData ? join(localAppData, 'Programs', 'Git', 'cmd', 'git.exe') : '',
+    ]) {
+      if (c && existsSync(c)) return c;
+    }
+    for (const dir of (process.env.PATH || '').split(';').filter(Boolean)) {
+      const cand = join(dir, 'git.exe');
+      if (existsSync(cand)) return cand;
+    }
+    return null;
+  }
+  for (const c of ['/opt/homebrew/bin/git', '/usr/local/bin/git', '/usr/bin/git']) {
+    if (existsSync(c)) return c;
+  }
+  for (const dir of (process.env.PATH || '').split(':').filter(Boolean)) {
+    const cand = join(dir, 'git');
+    if (existsSync(cand)) return cand;
+  }
+  return null;
+}
 
 export function validateBranch(name) {
   if (typeof name !== 'string' || !name || name.length > 200 || name.includes('..') ||
@@ -53,7 +80,10 @@ export function detectMissingTools(hostKind, probe = candidates => candidates.so
   const pf = process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files';
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   const missing = [];
-  if (!probe([GIT_EXE])) missing.push('git');
+  const gitCandidates = process.platform === 'win32'
+    ? [join(pf, 'Git', 'cmd', 'git.exe'), join(pf86, 'Git', 'cmd', 'git.exe')]
+    : ['/opt/homebrew/bin/git', '/usr/local/bin/git', '/usr/bin/git'];
+  if (!probe(gitCandidates)) missing.push('git');
   if (hostKind === 'github') {
     if (!probe([join(pf, 'GitHub CLI', 'gh.exe'), join(pf86, 'GitHub CLI', 'gh.exe')])) missing.push('gh');
     if (!probe([join(pf, 'Git', 'mingw64', 'bin', 'git-credential-manager.exe'), join(pf, 'Git', 'cmd', 'git-credential-manager.exe')])) missing.push('gcm');
@@ -93,15 +123,18 @@ function isAuthError(stderr) {
 }
 
 function runGit(cwd, args, { attended = false, url = null, timeoutMs = 60000, maxBuffer = 4 * 1024 * 1024, binary = false } = {}) {
-  if (!existsSync(GIT_EXE)) {
-    const err = new Error(`Git executable not found at ${GIT_EXE}`);
+  const gitExe = resolveGitExecutable();
+  if (!gitExe) {
+    const err = new Error('Git executable not found on host');
     if (url) err.remediation = buildAuthRemediation(url, cwd, 'git executable missing');
     throw err;
   }
-  const extraPath = [dirname(GIT_EXE)];
-  const pf = process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files';
-  const ghDir = join(pf, 'GitHub CLI');
-  if (existsSync(ghDir)) extraPath.push(ghDir);
+  const extraPath = [dirname(gitExe)];
+  if (process.platform === 'win32') {
+    const pf = process.env.ProgramW6432 || process.env.ProgramFiles || 'C:\\Program Files';
+    const ghDir = join(pf, 'GitHub CLI');
+    if (existsSync(ghDir)) extraPath.push(ghDir);
+  }
   const extraEnv = attended ? {} : {
     GIT_TERMINAL_PROMPT: '0',
     GCM_INTERACTIVE: 'Never',
@@ -112,7 +145,7 @@ function runGit(cwd, args, { attended = false, url = null, timeoutMs = 60000, ma
   const opts = [
     '--no-pager',
     '-c', 'core.longpaths=true',
-    '-c', 'core.hooksPath=NUL',
+    '-c', `core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`,
     '-c', 'core.fsmonitor=false',
     '-c', 'pack.windowMemory=128m',
     '-c', 'core.packedGitLimit=128m',
@@ -128,7 +161,7 @@ function runGit(cwd, args, { attended = false, url = null, timeoutMs = 60000, ma
     if (url && /^https?:/iu.test(url)) opts.push('-c', `credential.${url}.interactive=false`);
   }
   const useTTY = attended && process.stdin.isTTY && process.stderr.isTTY;
-  const r = spawnSync(GIT_EXE, [...opts, ...args], {
+  const r = spawnSync(gitExe, [...opts, ...args], {
     cwd,
     env,
     shell: false,
