@@ -284,14 +284,16 @@ export function renderSystemdUserService({
   const subcmd = taskMode === 'supervisor' ? 'supervisor' : 'reconcile';
   const minPath = `${dirname(nodeExe)}:/usr/local/bin:/usr/bin:/bin`;
   const execParts = [
-    '/usr/bin/env', '-i',
-    `HOME=${homeDir}`,
-    `PATH=${minPath}`,
+    systemdQuote('/usr/bin/env'),
+    '-i',
+    systemdQuote(`HOME=${homeDir}`),
+    systemdQuote(`PATH=${minPath}`),
+    'XDG_RUNTIME_DIR=%t',
     'LANG=C.UTF-8',
-    nodeExe,
-    dispatch,
-    subcmd,
-  ].map(systemdQuote).join(' ');
+    systemdQuote(nodeExe),
+    systemdQuote(dispatch),
+    systemdQuote(subcmd),
+  ].join(' ');
   const lines = [
     '[Unit]',
     `Description=Aperture Switchframe ${taskMode === 'supervisor' ? 'Supervisor' : 'Reconciler'} (${taskName})`,

@@ -2202,94 +2202,99 @@ export function drainGates(rootInput, {
   const batchDedupeKey = dedupeKey ? `drain:${digest(Buffer.from(dedupeKey, 'utf8')).slice(0, 48)}` : null;
   const batchSig = JSON.stringify({ drain: true, planHash: planHash || null, includeLoadout: Boolean(includeLoadout) });
 
-  if (batchDedupeKey) {
-    const preLedger = readGateLedger(root);
-    const prior = preLedger.dedupe?.[batchDedupeKey];
-    if (prior) {
-      if (prior.requestSig !== batchSig) {
-        throw new Error(`dedupeKey "${dedupeKey}" was already used with different drain arguments`);
-      }
-      return { ...prior.result, event: 'already-drained', dedupeKey };
-    }
-  }
-
-  const currentPlan = exportGates(root, { includeLoadout });
-  if (planHash && currentPlan.planHash !== planHash) {
-    throw new Error(`Gate plan drift detected: expected planHash ${planHash}, current pending planHash is ${currentPlan.planHash}`);
-  }
-  if (currentPlan.items.length === 0) {
-    const emptyRes = {
-      event: 'unchanged',
-      schemaVersion: 1,
-      root,
-      planHash: currentPlan.planHash,
-      releasedCount: 0,
-      results: [],
-      ...(dedupeKey ? { dedupeKey } : {}),
-    };
+  // Hold the single-flight reconcile lock across plan verification, all suite/loadout gate releases,
+  // and batch dedupe persistence so concurrent reconciliation cannot mutate pending gates mid-drain.
+  return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
     if (batchDedupeKey) {
-      withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+      const preLedger = readGateLedger(root);
+      const prior = preLedger.dedupe?.[batchDedupeKey];
+      if (prior) {
+        if (prior.requestSig !== batchSig) {
+          throw new Error(`dedupeKey "${dedupeKey}" was already used with different drain arguments`);
+        }
+        return { ...prior.result, event: 'already-drained', dedupeKey };
+      }
+    }
+
+    const currentPlan = exportGates(root, { includeLoadout });
+    if (planHash && currentPlan.planHash !== planHash) {
+      throw new Error(`Gate plan drift detected: expected planHash ${planHash}, current pending planHash is ${currentPlan.planHash}`);
+    }
+    if (currentPlan.items.length === 0) {
+      const emptyRes = {
+        event: 'unchanged',
+        schemaVersion: 1,
+        root,
+        planHash: currentPlan.planHash,
+        releasedCount: 0,
+        results: [],
+        ...(dedupeKey ? { dedupeKey } : {}),
+      };
+      if (batchDedupeKey) {
         const l = readGateLedger(root);
         l.dedupe[batchDedupeKey] = { requestSig: batchSig, recordedAt: new Date().toISOString(), result: emptyRes };
         writeGateLedger(root, l);
-      });
+      }
+      return emptyRes;
     }
-    return emptyRes;
-  }
 
-  const results = [];
-  const suiteItems = currentPlan.items.filter(it => it.kind === 'suite-gate');
-  const seenSuites = [];
-  for (const it of suiteItems) {
-    if (!seenSuites.includes(it.suiteId)) seenSuites.push(it.suiteId);
-  }
-  for (const sid of seenSuites) {
-    const rev = suiteItems.find(it => it.suiteId === sid)?.revision || null;
-    const dk = dedupeKey ? `d-${digest(Buffer.from(`${dedupeKey}:suite:${sid}`, 'utf8')).slice(0, 48)}` : null;
-    const res = releaseGates(root, {
-      suiteId: sid,
-      expectedRevision: rev,
-      dedupeKey: dk,
-      releasedBy,
-    });
-    results.push({ kind: 'suite-gate', suiteId: sid, revision: rev, result: res });
-  }
+    const results = [];
+    const suiteItems = currentPlan.items.filter(it => it.kind === 'suite-gate');
+    const seenSuites = [];
+    for (const it of suiteItems) {
+      if (!seenSuites.includes(it.suiteId)) seenSuites.push(it.suiteId);
+    }
+    for (const sid of seenSuites) {
+      const rev = suiteItems.find(it => it.suiteId === sid)?.revision || null;
+      const dk = dedupeKey ? `d-${digest(Buffer.from(`${dedupeKey}:suite:${sid}`, 'utf8')).slice(0, 48)}` : null;
+      const res = releaseGatesLocked(root, {
+        suiteId: sid,
+        expectedRevision: rev,
+        dedupeKey: dk,
+        releasedBy,
+      });
+      results.push({ kind: 'suite-gate', suiteId: sid, revision: rev, result: res });
+    }
 
-  const loadoutItem = includeLoadout ? currentPlan.items.find(it => it.kind === 'loadout-gate') : null;
-  if (loadoutItem) {
-    const dk = dedupeKey ? `d-${digest(Buffer.from(`${dedupeKey}:loadout`, 'utf8')).slice(0, 48)}` : null;
-    const res = releaseGates(root, {
-      loadout: true,
-      expectedRevision: loadoutItem.revision,
-      dedupeKey: dk,
-      releasedBy,
-    });
-    results.push({ kind: 'loadout-gate', revision: loadoutItem.revision, result: res });
-  }
+    const loadoutItem = includeLoadout ? currentPlan.items.find(it => it.kind === 'loadout-gate') : null;
+    if (loadoutItem) {
+      const dk = dedupeKey ? `d-${digest(Buffer.from(`${dedupeKey}:loadout`, 'utf8')).slice(0, 48)}` : null;
+      const res = releaseGatesLocked(root, {
+        loadout: true,
+        expectedRevision: loadoutItem.revision,
+        dedupeKey: dk,
+        releasedBy,
+      });
+      results.push({ kind: 'loadout-gate', revision: loadoutItem.revision, result: res });
+    }
 
-  const summary = {
-    event: 'drained',
-    schemaVersion: 1,
-    root,
-    planHash: currentPlan.planHash,
-    releasedCount: currentPlan.items.length,
-    results,
-    ...(dedupeKey ? { dedupeKey } : {}),
-  };
-  if (batchDedupeKey) {
-    withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+    const summary = {
+      event: 'drained',
+      schemaVersion: 1,
+      root,
+      planHash: currentPlan.planHash,
+      releasedCount: currentPlan.items.length,
+      results,
+      ...(dedupeKey ? { dedupeKey } : {}),
+    };
+    if (batchDedupeKey) {
       const l = readGateLedger(root);
       l.dedupe[batchDedupeKey] = { requestSig: batchSig, recordedAt: new Date().toISOString(), result: summary };
       writeGateLedger(root, l);
-    });
-  }
-  return summary;
+    }
+    return summary;
+  });
 }
 
 // Releases one sequenced gate (or all pending suite gates for an explicit suite / --all), OR
 // releases an explicit loadout membership gate (`--loadout --revision <digest>`).
 // `--all` intentionally NEVER releases a loadout membership gate.
-export function releaseGates(rootInput, {
+export function releaseGates(rootInput, opts = {}) {
+  const root = normalizeLocalPath(rootInput);
+  return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => releaseGatesLocked(root, opts));
+}
+
+function releaseGatesLocked(root, {
   suiteId = null,
   gateId = null,
   all = false,
@@ -2317,8 +2322,7 @@ export function releaseGates(rootInput, {
     throw new Error(`Invalid dedupeKey: "${dedupeKey}"`);
   }
 
-  const root = normalizeLocalPath(rootInput);
-  return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+  {
     const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     assertLedgerCompatible(root);
     recoverPendingReleases(root, cfg);
@@ -2730,7 +2734,7 @@ export function releaseGates(rootInput, {
       writeGateLedger(root, ledger);
     }
     return summary;
-  });
+  }
 }
 
 // Roll back a suite to a retained verified slot. Per vision, the rolled-back release
