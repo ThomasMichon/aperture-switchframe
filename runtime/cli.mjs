@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  bootstrap, doctor, gc, ledger, listGates, promote, reconcile, reconcileUnlocked, releaseGates,
+  bootstrap, doctor, drainGates, exportGates, gc, ledger, listGates, promote, reconcile, reconcileUnlocked, releaseGates,
   resolveBootstrapParams, rollbackSuite, runSupervisor, selfCheck, sendSupervisorCommand,
   startResidentApp, startSupervisor, status, uninstall, validateConfig,
 } from './manager.mjs';
@@ -135,6 +135,25 @@ export async function main(argv, context = {}) {
       })));
       return;
     }
+    if (sub === 'export') {
+      console.log(JSON.stringify(exportGates(root, {
+        suiteId: requireStringFlag('suite'),
+        includeLoadout: !flags['no-loadout'],
+      })));
+      return;
+    }
+    if (sub === 'drain') {
+      if (flags['include-loadout'] !== undefined && flags['include-loadout'] !== true) {
+        throw new Error('Flag --include-loadout does not accept a value (pass bare --include-loadout)');
+      }
+      console.log(JSON.stringify(drainGates(root, {
+        planHash: requireStringFlag('plan-hash'),
+        includeLoadout: flags['include-loadout'] === true,
+        dedupeKey: requireStringFlag('dedupe-key'),
+        releasedBy: requireStringFlag('by') || 'maintain',
+      })));
+      return;
+    }
     if (sub === 'release') {
       if (flags.all !== undefined && flags.all !== true) {
         throw new Error('Flag --all does not accept a value (pass bare --all)');
@@ -153,7 +172,7 @@ export async function main(argv, context = {}) {
       })));
       return;
     }
-    throw new Error('Usage: gate <list|release> [--suite <id> | --all | --loadout --revision <digest>] [--gate <id>] [--revision <sha>] [--dedupe-key <key>]');
+    throw new Error('Usage: gate <list|export|drain|release> [--suite <id> | --all | --loadout --revision <digest>] [--gate <id>] [--plan-hash <sha256>] [--include-loadout] [--revision <sha>] [--dedupe-key <key>]');
   }
 
   if (command === 'status') {

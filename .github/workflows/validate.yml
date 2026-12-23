@@ -18,6 +18,8 @@ jobs:
           node-version: '22'
       - name: Run timed unit suite, hygiene lint, syntax & startup checks
         run: node tools/run-tests.mjs --tier unit --ci
+      - name: Run Tier 2 Linux OS-boundary Supervisor & gate handoff qualification
+        run: node runtime/test-linux-qualification.mjs "${{ runner.temp }}"
 
   windows-qualification:
     runs-on: windows-latest

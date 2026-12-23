@@ -4,8 +4,19 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
-import { RUNTIME_FILES, buildWindowsTaskXml, ledger as readLedgerFromManager, shouldAllowCommittedServiceLaunch, syncSharedPeerBin, validateConfig } from './manager.mjs';
+import {
+  RUNTIME_FILES, buildWindowsTaskXml, drainGates, exportGates, ledger as readLedgerFromManager,
+  promote, reconcile, shouldAllowCommittedServiceLaunch, status, syncSharedPeerBin, validateConfig,
+} from './manager.mjs';
+import {
+  launchdLabel, launchdPlistPath, queryLaunchdAgent, querySystemdUserService,
+  registerLaunchdAgent, registerSystemdUserService, renderLaunchdPlist, renderSystemdUserService,
+  renderSystemdUserTimer, resolveSyncRoot, systemdUnitBase, triggerLaunchdAgent,
+  triggerSystemdUserService, unregisterLaunchdAgent, unregisterSystemdUserService,
+} from './os-supervisor.mjs';
 import {
   appliedLedgerPath, assertLedgerCompatible, assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv,
   decodeLocalOverrides, decodeSuiteManifest, decodeTrackedLoadout, digest, mergeVersionedState,
@@ -690,5 +701,250 @@ describe('switchframe pure unit contracts', () => {
     mkdirSync(v2CheckRoot, { recursive: true });
     copyFileSync(join(COMPAT_FIXTURES, 'breaking-v2-ledger.json'), appliedLedgerPath(v2CheckRoot));
     assert.throws(() => assertLedgerCompatible(v2CheckRoot), /Unsupported schemaVersion 2/);
+  });
+
+  test('Unified gate handoff (exportGates / drainGates) enforces planHash drift guard and ordered drain', () => {
+    const gRoot = join(workDir, 'gate-handoff-root');
+    const sDir = join(workDir, 'gate-handoff-suite');
+    const draft = join(workDir, 'gate-handoff-draft');
+    const stage = join(workDir, 'gate-handoff-stage');
+    mkdirSync(join(gRoot, 'bin'), { recursive: true });
+    mkdirSync(join(draft, 'apps'), { recursive: true });
+    writeFileSync(join(draft, 'apps', 'cli.mjs'), 'console.log("hi");\n');
+    writeFileSync(join(draft, 'suite.json'), JSON.stringify({
+      schemaVersion: 1,
+      suiteId: 'demo',
+      rootCommand: 'demo',
+      manifestDir: 'manifest',
+      release: { version: '2.0.0' },
+      gates: [
+        { id: 'host-uac', kind: 'elevated', title: 'Install system prerequisite' },
+        { id: 'restart-svc', kind: 'disruptive', title: 'Restart worker' },
+      ],
+      apps: [{ id: 'cli', kind: 'command', runtime: 'node', entrypoint: 'apps/cli.mjs', commands: ['demo'] }],
+    }, null, 2));
+    const prom = promote(draft, stage);
+
+    // Stage immutable slot directly (pure Tier 1 unit, zero subprocess overhead).
+    const slotDir = join(sDir, 'v', prom.shortSlotId);
+    mkdirSync(join(slotDir, 'apps'), { recursive: true });
+    mkdirSync(join(slotDir, 'manifest'), { recursive: true });
+    copyFileSync(join(stage, 'suite.json'), join(slotDir, 'suite.json'));
+    copyFileSync(join(stage, 'apps', 'cli.mjs'), join(slotDir, 'apps', 'cli.mjs'));
+    copyFileSync(join(stage, 'manifest', 'files.json'), join(slotDir, 'manifest', 'files.json'));
+    writeJson(join(slotDir, 'metadata.json'), { schemaVersion: 1, revision: prom.revision, envDirs: {} });
+    writeJson(join(gRoot, 'config.json'), {
+      schemaVersion: 1,
+      registerPath: false,
+      suites: { demo: { mode: 'local-folder', folder: stage, installRoot: sDir } },
+    });
+    writeJson(join(gRoot, 'current-manager.json'), { version: 'unit-1', commit: null, slotPath: gRoot });
+    writeJson(join(gRoot, 'gates.json'), {
+      format: 1,
+      completed: {},
+      pending: {
+        demo: {
+          suiteId: 'demo',
+          slotId: prom.shortSlotId,
+          revision: prom.revision,
+          commit: null,
+          gates: [
+            { id: 'host-uac', kind: 'elevated', title: 'Install system prerequisite' },
+            { id: 'restart-svc', kind: 'disruptive', title: 'Restart worker' },
+          ],
+          queuedAt: new Date().toISOString(),
+        },
+      },
+      pendingLoadout: null,
+      completedLoadouts: [],
+      dedupe: {},
+    });
+
+    const exp1 = exportGates(gRoot);
+    const exp2 = exportGates(gRoot);
+    assert.equal(exp1.schemaVersion, 1);
+    assert.equal(exp1.pendingCount, 2);
+    assert.equal(exp1.requiresElevation, true);
+    assert.equal(exp1.planHash, exp2.planHash);
+    assert.deepEqual(exp1.items.map(i => i.gateId), ['host-uac', 'restart-svc']);
+    assert.equal(exp1.items[0].requiresElevation, true);
+    assert.equal(exp1.items[1].requiresElevation, false);
+
+    // Fail closed if planHash does not match (protects against drift between review and UAC).
+    assert.throws(() => drainGates(gRoot, { planHash: 'f'.repeat(64) }), /Gate plan drift detected/u);
+
+    const drained = drainGates(gRoot, { planHash: exp1.planHash, dedupeKey: 'batch-1', releasedBy: 'maintain' });
+    assert.equal(drained.event, 'drained');
+    assert.equal(drained.releasedCount, 2);
+    assert.equal(exportGates(gRoot).pendingCount, 0);
+    assert.equal(drainGates(gRoot).event, 'unchanged');
+  });
+
+  test('Sync-root resolution and sync-folder loadout config contract', () => {
+    const fakeHome = join(workDir, 'sync-home');
+    const odDir = join(fakeHome, 'OneDrive - Contoso', 'Apps', 'Aperture');
+    mkdirSync(odDir, { recursive: true });
+
+    const explicit = resolveSyncRoot({ configuredSyncRoot: odDir });
+    assert.equal(explicit.found, true);
+    assert.equal(explicit.source, 'config');
+    assert.equal(explicit.path, odDir);
+
+    const fromEnv = resolveSyncRoot({
+      platform: 'win32',
+      env: { OneDriveCommercial: join(fakeHome, 'OneDrive - Contoso') },
+      homeDir: fakeHome,
+    });
+    assert.equal(fromEnv.found, true);
+    assert.equal(fromEnv.source, 'env:OneDriveCommercial');
+    assert.equal(fromEnv.path, odDir);
+
+    const fromHome = resolveSyncRoot({ platform: 'win32', env: {}, homeDir: fakeHome });
+    assert.equal(fromHome.found, true);
+    assert.equal(fromHome.source, 'homedir:onedrive');
+
+    const macHome = join(workDir, 'mac-home');
+    const macOd = join(macHome, 'Library', 'CloudStorage', 'OneDrive-Personal', 'Apps', 'Aperture');
+    mkdirSync(macOd, { recursive: true });
+    const fromMac = resolveSyncRoot({ platform: 'darwin', env: {}, homeDir: macHome });
+    assert.equal(fromMac.found, true);
+    assert.equal(fromMac.source, 'darwin:cloudstorage');
+
+    const cfg = validateConfig({
+      syncRoot: odDir,
+      suites: { core: { mode: 'git-main', repo: 'https://github.com/example/core.git' } },
+      loadout: {
+        machineId: 'host-a',
+        source: { mode: 'sync-folder', file: 'loadout.json' },
+      },
+    });
+    assert.equal(cfg.syncRoot, odDir);
+    assert.equal(cfg.loadout.source.mode, 'sync-folder');
+    assert.equal(cfg.loadout.source.file, 'loadout.json');
+  });
+
+  test('Native macOS launchd and Linux systemd --user Supervisor rendering and lifecycle', () => {
+    const posixHome = join(workDir, 'posix-sup-home');
+    const sfRoot = join(posixHome, '.aperture', 'switchframe');
+    mkdirSync(sfRoot, { recursive: true });
+
+    // macOS launchd plist (supervisor + reconcile modes, minimal clean env, XML escaping).
+    const label = launchdLabel('Aperture-Switchframe-Supervisor');
+    assert.equal(label, 'io.aperture.switchframe.aperture-switchframe-supervisor');
+    const plist = renderLaunchdPlist({
+      root: sfRoot,
+      taskName: 'Aperture-Switchframe-Supervisor',
+      nodeExe: '/usr/local/bin/node',
+      taskMode: 'supervisor',
+      homeDir: posixHome,
+    });
+    assert.match(plist, /<key>KeepAlive<\/key>/u);
+    assert.match(plist, /<key>ProcessType<\/key>\s*<string>Background<\/string>/u);
+    assert.match(plist, /<key>EnvironmentVariables<\/key>/u);
+    assert.doesNotMatch(plist, /SSH_CONNECTION|COPILOT_/u);
+
+    const recPlist = renderLaunchdPlist({
+      root: sfRoot,
+      taskName: 'Aperture-Switchframe-Reconcile',
+      nodeExe: '/usr/local/bin/node',
+      taskMode: 'reconcile',
+      cadenceMinutes: 120,
+      homeDir: posixHome,
+    });
+    assert.match(recPlist, /<key>StartInterval<\/key>\s*<integer>7200<\/integer>/u);
+
+    const lcCalls = [];
+    const mockLaunchctl = (cmd, args) => {
+      lcCalls.push([cmd, ...args]);
+      if (args[0] === 'print') return { status: 0, stdout: 'state = running\n', stderr: '' };
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const regMac = registerLaunchdAgent(sfRoot, 'SfMacTest', 240, '/usr/local/bin/node', {
+      homeDir: posixHome, runner: mockLaunchctl,
+    });
+    assert.equal(regMac.registered, true);
+    assert.equal(existsSync(launchdPlistPath('SfMacTest', posixHome)), true);
+    const qMac = queryLaunchdAgent('SfMacTest', { homeDir: posixHome, runner: mockLaunchctl });
+    assert.equal(qMac.registered, true);
+    assert.equal(qMac.state, 'running');
+    assert.equal(triggerLaunchdAgent('SfMacTest', { runner: mockLaunchctl }).ok, true);
+    const unMac = unregisterLaunchdAgent('SfMacTest', { homeDir: posixHome, runner: mockLaunchctl });
+    assert.equal(unMac.removed, true);
+    assert.equal(existsSync(launchdPlistPath('SfMacTest', posixHome)), false);
+
+    // Linux systemd --user service + timer rendering, success path, and no-systemd container fallback.
+    assert.equal(systemdUnitBase('SfLinuxTest'), 'aperture-switchframe-sflinuxtest');
+    const svc = renderSystemdUserService({
+      root: sfRoot, taskName: 'SfLinuxTest', nodeExe: '/usr/bin/node', taskMode: 'supervisor', homeDir: posixHome,
+    });
+    assert.match(svc, /Type=simple/u);
+    assert.match(svc, /Restart=on-failure/u);
+    assert.match(svc, /Nice=10/u);
+    const tmr = renderSystemdUserTimer({ taskName: 'SfLinuxTest', cadenceMinutes: 180 });
+    assert.match(tmr, /OnUnitActiveSec=180min/u);
+
+    const xdg = join(posixHome, '.config');
+    const regLinNoBus = registerSystemdUserService(sfRoot, 'SfLinuxTest', 240, '/usr/bin/node', {
+      homeDir: posixHome,
+      xdgConfigHome: xdg,
+      runner: () => ({ status: 1, stdout: '', stderr: 'Failed to connect to bus' }),
+    });
+    assert.equal(regLinNoBus.registered, false);
+    assert.equal(regLinNoBus.wroteUnit, true);
+    assert.equal(regLinNoBus.systemdAvailable, false);
+    assert.equal(existsSync(regLinNoBus.servicePath), true);
+
+    const mockSystemctl = (_cmd, args) => {
+      if (args.includes('is-active')) return { status: 0, stdout: 'active\n', stderr: '' };
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const regLin = registerSystemdUserService(sfRoot, 'SfLinuxTest', 240, '/usr/bin/node', {
+      homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl,
+    });
+    assert.equal(regLin.registered, true);
+    const qLin = querySystemdUserService('SfLinuxTest', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
+    assert.equal(qLin.active, true);
+    assert.equal(triggerSystemdUserService('SfLinuxTest', { runner: mockSystemctl }).ok, true);
+    const unLin = unregisterSystemdUserService('SfLinuxTest', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
+    assert.equal(unLin.removed, true);
+    assert.equal(existsSync(regLin.servicePath), false);
+  });
+
+  test('Idle-footprint regression check enforces budgets.json RSS and 50-cycle retained heap limits', () => {
+    const budgets = JSON.parse(readFileSync(join(REPO_ROOT, 'budgets.json'), 'utf8'));
+    assert.ok(budgets.idleBudget, 'budgets.json must declare idleBudget');
+    const maxRssBytes = budgets.idleBudget.supervisorMaxRssMb * 1024 * 1024;
+    const maxHeapDeltaBytes = budgets.idleBudget.heapGrowthMaxMbPer50Cycles * 1024 * 1024;
+
+    const idleRoot = join(workDir, 'idle-budget-root');
+    mkdirSync(idleRoot, { recursive: true });
+    writeJson(join(idleRoot, 'config.json'), {
+      schemaVersion: 1,
+      registerPath: false,
+      syncRoot: idleRoot,
+      suites: { core: { mode: 'git-main', repo: 'https://github.com/example/core.git' } },
+    });
+    writeJson(join(idleRoot, 'current-manager.json'), { version: 'unit-idle', commit: null, slotPath: idleRoot });
+
+    v8.setFlagsFromString('--expose_gc');
+    const gcFn = vm.runInNewContext('gc');
+    for (let i = 0; i < 10; i++) { status(idleRoot); exportGates(idleRoot); }
+    gcFn();
+    const before = process.memoryUsage();
+    for (let i = 0; i < 50; i++) { status(idleRoot); exportGates(idleRoot); }
+    gcFn();
+    const after = process.memoryUsage();
+    const metrics = {
+      rssBytes: after.rss,
+      heapDeltaBytes: after.heapUsed - before.heapUsed,
+    };
+    assert.ok(
+      metrics.rssBytes <= maxRssBytes,
+      `RSS ${(metrics.rssBytes / 1048576).toFixed(2)} MiB exceeded budget ${budgets.idleBudget.supervisorMaxRssMb} MiB`,
+    );
+    assert.ok(
+      metrics.heapDeltaBytes <= maxHeapDeltaBytes,
+      `50-cycle retained heap growth ${(metrics.heapDeltaBytes / 1048576).toFixed(2)} MiB exceeded budget ${budgets.idleBudget.heapGrowthMaxMbPer50Cycles} MiB`,
+    );
   });
 });
