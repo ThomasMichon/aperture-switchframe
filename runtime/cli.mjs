@@ -146,8 +146,12 @@ export async function main(argv, context = {}) {
       if (flags['include-loadout'] !== undefined && flags['include-loadout'] !== true) {
         throw new Error('Flag --include-loadout does not accept a value (pass bare --include-loadout)');
       }
+      const planHash = requireStringFlag('plan-hash');
+      if (!planHash) {
+        throw new Error('Flag --plan-hash <sha256> is required for `gate drain` (run `gate export` first)');
+      }
       console.log(JSON.stringify(drainGates(root, {
-        planHash: requireStringFlag('plan-hash'),
+        planHash,
         includeLoadout: flags['include-loadout'] === true,
         dedupeKey: requireStringFlag('dedupe-key'),
         releasedBy: requireStringFlag('by') || 'maintain',

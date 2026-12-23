@@ -32,6 +32,7 @@ import {
   unregisterLaunchdAgent, unregisterSystemdUserService,
 } from './os-supervisor.mjs';
 
+export const CORE_RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'manager.mjs', 'store.mjs', 'suite-app.mjs'];
 export const RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'manager.mjs', 'os-supervisor.mjs', 'store.mjs', 'suite-app.mjs'];
 const SUITE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const TASK_NAME_RE = /^[A-Za-z0-9._-]{1,80}$/u;
@@ -153,8 +154,13 @@ function writeAppliedLoadoutState(root, state) {
   replaceFile(appliedLoadoutPath(root), bytes);
 }
 
-function loadoutSourceDigest(source) {
-  return source ? digest(Buffer.from(JSON.stringify(source), 'utf8')) : null;
+function loadoutSourceDigest(source, cfg = null) {
+  if (!source) return null;
+  if (source.mode === 'sync-folder') {
+    const sr = resolveSyncRoot({ configuredSyncRoot: source.syncRoot || cfg?.syncRoot || null });
+    return digest(Buffer.from(JSON.stringify({ ...source, effectiveSyncRoot: sr.path || null }), 'utf8'));
+  }
+  return digest(Buffer.from(JSON.stringify(source), 'utf8'));
 }
 
 function stageTrackedSourceDoc(root, decoded) {
@@ -667,6 +673,10 @@ export function validateConfig(raw) {
   };
 }
 
+function posixShellQuote(arg) {
+  return `'${String(arg).replaceAll("'", "'\\''")}'`;
+}
+
 function writeStableEntryStubs(root, nodeExe) {
   const binDir = ensureDir(join(root, 'bin'));
   const dispatchPath = join(binDir, 'dispatch.mjs');
@@ -694,7 +704,7 @@ function writeStableEntryStubs(root, nodeExe) {
   if (process.platform !== 'win32') {
     const shPath = join(binDir, 'switchframe');
     if (!existsSync(shPath)) {
-      const sh = `#!/bin/sh\nexec "${nodeExe}" "${dispatchPath}" "$@"\n`;
+      const sh = `#!/bin/sh\nexec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatchPath)} "$@"\n`;
       replaceFile(shPath, Buffer.from(sh, 'utf8'));
       try { chmodSync(shPath, 0o755); } catch {}
     }
@@ -730,8 +740,8 @@ function writeSuiteCommandStub(root, suiteDir, suiteId, cmdName, nodeExe, mode =
     const shPath = join(binDir, cmdName);
     if (!existsSync(shPath)) {
       const shInvoke = mode === 'run-app'
-        ? `exec "${nodeExe}" "${dispatch}" run-app --suite "${suiteId}" --app "${cmdName}" -- "$@"`
-        : `exec "${nodeExe}" "${dispatch}" suite-cmd --suite "${suiteId}" -- "$@"`;
+        ? `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatch)} run-app --suite ${posixShellQuote(suiteId)} --app ${posixShellQuote(cmdName)} -- "$@"`
+        : `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatch)} suite-cmd --suite ${posixShellQuote(suiteId)} -- "$@"`;
       replaceFile(shPath, Buffer.from(`#!/bin/sh\n${shInvoke}\n`, 'utf8'));
       try { chmodSync(shPath, 0o755); } catch {}
     }
@@ -767,8 +777,8 @@ function writeManagedPeerStub(binDir, cmdName, nodeExe, dispatchPath, suiteId = 
   } else {
     const shPath = join(binDir, cmdName);
     const shInvoke = suiteId
-      ? `exec "${nodeExe}" "${dispatchPath}" suite-cmd --suite "${suiteId}" -- "$@"`
-      : `exec "${nodeExe}" "${dispatchPath}" "$@"`;
+      ? `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatchPath)} suite-cmd --suite ${posixShellQuote(suiteId)} -- "$@"`
+      : `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatchPath)} "$@"`;
     const sh = `#!/bin/sh\n# ${PEER_STUB_MARKER} suite=${suiteId || 'switchframe'}\n${shInvoke}\n`;
     replaceFile(shPath, Buffer.from(sh, 'utf8'));
     try { chmodSync(shPath, 0o755); } catch {}
@@ -922,7 +932,9 @@ function writeSuiteStubs(root, suiteId, policy, nodeExe) {
 
 function stageManagerFiles(root, versionId, commit, filesMap) {
   const names = Object.keys(filesMap).sort();
-  for (const required of RUNTIME_FILES) {
+  // Require only the universal core runtime files so switching back to an older
+  // compatible release (whose own runtime-files.json omits newer optional modules) succeeds.
+  for (const required of CORE_RUNTIME_FILES) {
     if (!filesMap[required]) throw new Error(`Missing required manager file: ${required}`);
   }
   const hashes = {};
@@ -1755,7 +1767,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
             } else {
               // Membership change (add or remove): stage added suites behind an explicit loadout gate!
               const bindingsHash = computeLoadoutBindingsHash(cfg, decoded.suites);
-              const sourceHash = loadoutSourceDigest(cfg.loadout.source);
+              const sourceHash = loadoutSourceDigest(cfg.loadout.source, cfg);
               const loadoutRevision = digest(Buffer.from(JSON.stringify({
                 machineId: cfg.loadout.machineId,
                 epoch: appliedState.epoch,
@@ -2175,26 +2187,54 @@ export function exportGates(rootInput, { suiteId = null, includeLoadout = true }
 // Fail-closed batch drain for `exportGates()`. Verifies `planHash` (when supplied) before
 // releasing all pending suite gates in declared sequence and, when `--include-loadout` is
 // explicitly requested, releasing the pending loadout membership gate once suite gates clear.
+// Supports idempotent retry via `dedupeKey` (returns `already-drained` for identical retries
+// and fails closed if reused with different arguments).
 export function drainGates(rootInput, {
   planHash = null,
   includeLoadout = false,
   dedupeKey = null,
   releasedBy = 'maintain',
 } = {}) {
+  if (dedupeKey !== null && (typeof dedupeKey !== 'string' || !DEDUPE_KEY_RE.test(dedupeKey))) {
+    throw new Error(`Invalid dedupeKey: "${dedupeKey}"`);
+  }
   const root = normalizeLocalPath(rootInput);
+  const batchDedupeKey = dedupeKey ? `drain:${digest(Buffer.from(dedupeKey, 'utf8')).slice(0, 48)}` : null;
+  const batchSig = JSON.stringify({ drain: true, planHash: planHash || null, includeLoadout: Boolean(includeLoadout) });
+
+  if (batchDedupeKey) {
+    const preLedger = readGateLedger(root);
+    const prior = preLedger.dedupe?.[batchDedupeKey];
+    if (prior) {
+      if (prior.requestSig !== batchSig) {
+        throw new Error(`dedupeKey "${dedupeKey}" was already used with different drain arguments`);
+      }
+      return { ...prior.result, event: 'already-drained', dedupeKey };
+    }
+  }
+
   const currentPlan = exportGates(root, { includeLoadout });
   if (planHash && currentPlan.planHash !== planHash) {
     throw new Error(`Gate plan drift detected: expected planHash ${planHash}, current pending planHash is ${currentPlan.planHash}`);
   }
   if (currentPlan.items.length === 0) {
-    return {
+    const emptyRes = {
       event: 'unchanged',
       schemaVersion: 1,
       root,
       planHash: currentPlan.planHash,
       releasedCount: 0,
       results: [],
+      ...(dedupeKey ? { dedupeKey } : {}),
     };
+    if (batchDedupeKey) {
+      withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+        const l = readGateLedger(root);
+        l.dedupe[batchDedupeKey] = { requestSig: batchSig, recordedAt: new Date().toISOString(), result: emptyRes };
+        writeGateLedger(root, l);
+      });
+    }
+    return emptyRes;
   }
 
   const results = [];
@@ -2205,7 +2245,7 @@ export function drainGates(rootInput, {
   }
   for (const sid of seenSuites) {
     const rev = suiteItems.find(it => it.suiteId === sid)?.revision || null;
-    const dk = dedupeKey ? `${dedupeKey}:s:${sid}`.slice(0, 128) : null;
+    const dk = dedupeKey ? `d-${digest(Buffer.from(`${dedupeKey}:suite:${sid}`, 'utf8')).slice(0, 48)}` : null;
     const res = releaseGates(root, {
       suiteId: sid,
       expectedRevision: rev,
@@ -2217,7 +2257,7 @@ export function drainGates(rootInput, {
 
   const loadoutItem = includeLoadout ? currentPlan.items.find(it => it.kind === 'loadout-gate') : null;
   if (loadoutItem) {
-    const dk = dedupeKey ? `${dedupeKey}:loadout`.slice(0, 128) : null;
+    const dk = dedupeKey ? `d-${digest(Buffer.from(`${dedupeKey}:loadout`, 'utf8')).slice(0, 48)}` : null;
     const res = releaseGates(root, {
       loadout: true,
       expectedRevision: loadoutItem.revision,
@@ -2227,14 +2267,23 @@ export function drainGates(rootInput, {
     results.push({ kind: 'loadout-gate', revision: loadoutItem.revision, result: res });
   }
 
-  return {
+  const summary = {
     event: 'drained',
     schemaVersion: 1,
     root,
     planHash: currentPlan.planHash,
     releasedCount: currentPlan.items.length,
     results,
+    ...(dedupeKey ? { dedupeKey } : {}),
   };
+  if (batchDedupeKey) {
+    withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+      const l = readGateLedger(root);
+      l.dedupe[batchDedupeKey] = { requestSig: batchSig, recordedAt: new Date().toISOString(), result: summary };
+      writeGateLedger(root, l);
+    });
+  }
+  return summary;
 }
 
 // Releases one sequenced gate (or all pending suite gates for an explicit suite / --all), OR
@@ -2318,7 +2367,7 @@ export function releaseGates(rootInput, {
       if (curBindingsHash !== pend.bindingsHash) {
         throw new Error('Local loadout.allowedSuites bindings changed since this loadout candidate was staged; run check again');
       }
-      const curSourceHash = loadoutSourceDigest(cfg.loadout.source);
+      const curSourceHash = loadoutSourceDigest(cfg.loadout.source, cfg);
       if (pend.sourceHash && curSourceHash !== pend.sourceHash) {
         throw new Error('Configured loadout.source changed since this loadout candidate was staged; run check again');
       }
@@ -3825,10 +3874,15 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   function refreshSourceWatchers(cfg, policies) {
     const watchDirs = new Set();
     if (cfg.loadout?.source?.mode === 'local-folder') {
-      watchDirs.add(cfg.loadout.source.folder);
+      const fDir = cfg.loadout.source.folder;
+      watchDirs.add(fDir);
+      try { watchDirs.add(dirname(resolveContainedPath(fDir, cfg.loadout.source.file))); } catch {}
     } else if (cfg.loadout?.source?.mode === 'sync-folder') {
       const sr = resolveSyncRoot({ configuredSyncRoot: cfg.loadout.source.syncRoot || cfg.syncRoot || null });
-      if (sr.found && sr.path) watchDirs.add(sr.path);
+      if (sr.found && sr.path) {
+        watchDirs.add(sr.path);
+        try { watchDirs.add(dirname(resolveContainedPath(sr.path, cfg.loadout.source.file))); } catch {}
+      }
     }
     for (const [id, policy] of Object.entries(policies)) {
       const suiteDir = ensureDir(resolveSuiteDir(root, id, policy));
@@ -4015,7 +4069,8 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         const nextCfg = validateConfig(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBytes)));
         const overlaysOrLoadoutChanged =
           JSON.stringify(nextCfg.harnessOverlays || {}) !== JSON.stringify(activeCfg.harnessOverlays || {})
-          || JSON.stringify(nextCfg.loadout || null) !== JSON.stringify(activeCfg.loadout || null);
+          || JSON.stringify(nextCfg.loadout || null) !== JSON.stringify(activeCfg.loadout || null)
+          || (nextCfg.syncRoot || null) !== (activeCfg.syncRoot || null);
         lastConfigHash = nextHash;
         applyConfig(nextCfg, true);
         if (overlaysOrLoadoutChanged) onLocalChange();

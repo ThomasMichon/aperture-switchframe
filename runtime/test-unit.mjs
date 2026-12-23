@@ -773,9 +773,17 @@ describe('switchframe pure unit contracts', () => {
     // Fail closed if planHash does not match (protects against drift between review and UAC).
     assert.throws(() => drainGates(gRoot, { planHash: 'f'.repeat(64) }), /Gate plan drift detected/u);
 
-    const drained = drainGates(gRoot, { planHash: exp1.planHash, dedupeKey: 'batch-1', releasedBy: 'maintain' });
+    // 128-char dedupeKey must derive collision-free per-suite keys and support idempotent retry!
+    const longDedupe = 'k'.repeat(128);
+    const drained = drainGates(gRoot, { planHash: exp1.planHash, dedupeKey: longDedupe, releasedBy: 'maintain' });
     assert.equal(drained.event, 'drained');
     assert.equal(drained.releasedCount, 2);
+    const retryDrained = drainGates(gRoot, { planHash: exp1.planHash, dedupeKey: longDedupe, releasedBy: 'maintain' });
+    assert.equal(retryDrained.event, 'already-drained');
+    assert.throws(
+      () => drainGates(gRoot, { planHash: '0'.repeat(64), dedupeKey: longDedupe }),
+      /different drain arguments/u,
+    );
     assert.equal(exportGates(gRoot).pendingCount, 0);
     assert.equal(drainGates(gRoot).event, 'unchanged');
   });
@@ -840,7 +848,8 @@ describe('switchframe pure unit contracts', () => {
     });
     assert.match(plist, /<key>KeepAlive<\/key>/u);
     assert.match(plist, /<key>ProcessType<\/key>\s*<string>Background<\/string>/u);
-    assert.match(plist, /<key>EnvironmentVariables<\/key>/u);
+    assert.match(plist, /<string>\/usr\/bin\/env<\/string>\s*<string>-i<\/string>/u);
+    assert.match(plist, /<key>StandardOutPath<\/key>\s*<string>\/dev\/null<\/string>/u);
     assert.doesNotMatch(plist, /SSH_CONNECTION|COPILOT_/u);
 
     const recPlist = renderLaunchdPlist({
@@ -878,6 +887,8 @@ describe('switchframe pure unit contracts', () => {
       root: sfRoot, taskName: 'SfLinuxTest', nodeExe: '/usr/bin/node', taskMode: 'supervisor', homeDir: posixHome,
     });
     assert.match(svc, /Type=simple/u);
+    assert.match(svc, /KillMode=process/u);
+    assert.match(svc, /ExecStart=\/usr\/bin\/env -i /u);
     assert.match(svc, /Restart=on-failure/u);
     assert.match(svc, /Nice=10/u);
     const tmr = renderSystemdUserTimer({ taskName: 'SfLinuxTest', cadenceMinutes: 180 });
@@ -894,7 +905,9 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(regLinNoBus.systemdAvailable, false);
     assert.equal(existsSync(regLinNoBus.servicePath), true);
 
+    const scCalls = [];
     const mockSystemctl = (_cmd, args) => {
+      scCalls.push(args);
       if (args.includes('is-active')) return { status: 0, stdout: 'active\n', stderr: '' };
       return { status: 0, stdout: '', stderr: '' };
     };
@@ -902,9 +915,11 @@ describe('switchframe pure unit contracts', () => {
       homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl,
     });
     assert.equal(regLin.registered, true);
+    assert.ok(scCalls.some(a => a.includes('disable') && a.some(x => x.endsWith('.timer'))), 'Must disable obsolete timer when registering supervisor');
     const qLin = querySystemdUserService('SfLinuxTest', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
     assert.equal(qLin.active, true);
     assert.equal(triggerSystemdUserService('SfLinuxTest', { runner: mockSystemctl }).ok, true);
+    assert.ok(scCalls.some(a => a.includes('--no-block')), 'systemd restart trigger must pass --no-block to avoid self-deadlock');
     const unLin = unregisterSystemdUserService('SfLinuxTest', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
     assert.equal(unLin.removed, true);
     assert.equal(existsSync(regLin.servicePath), false);

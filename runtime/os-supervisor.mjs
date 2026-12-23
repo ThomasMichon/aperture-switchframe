@@ -137,6 +137,11 @@ export function renderLaunchdPlist({
     `  <string>${xmlEscape(label)}</string>`,
     '  <key>ProgramArguments</key>',
     '  <array>',
+    '    <string>/usr/bin/env</string>',
+    '    <string>-i</string>',
+    `    <string>HOME=${xmlEscape(homeDir)}</string>`,
+    `    <string>PATH=${xmlEscape(minPath)}</string>`,
+    '    <string>LANG=en_US.UTF-8</string>',
     `    <string>${xmlEscape(nodeExe)}</string>`,
     `    <string>${xmlEscape(dispatch)}</string>`,
     `    <string>${xmlEscape(subcmd)}</string>`,
@@ -152,19 +157,10 @@ export function renderLaunchdPlist({
     '  <true/>',
     '  <key>Nice</key>',
     '  <integer>10</integer>',
-    '  <key>EnvironmentVariables</key>',
-    '  <dict>',
-    '    <key>HOME</key>',
-    `    <string>${xmlEscape(homeDir)}</string>`,
-    '    <key>PATH</key>',
-    `    <string>${xmlEscape(minPath)}</string>`,
-    '    <key>LANG</key>',
-    '    <string>en_US.UTF-8</string>',
-    '  </dict>',
     '  <key>StandardOutPath</key>',
-    `  <string>${xmlEscape(join(runtimeDir, 'launchd-stdout.log'))}</string>`,
+    '  <string>/dev/null</string>',
     '  <key>StandardErrorPath</key>',
-    `  <string>${xmlEscape(join(runtimeDir, 'launchd-stderr.log'))}</string>`,
+    '  <string>/dev/null</string>',
     '</dict>',
     '</plist>',
     '',
@@ -287,6 +283,15 @@ export function renderSystemdUserService({
   const dispatch = join(root, 'bin', 'dispatch.mjs');
   const subcmd = taskMode === 'supervisor' ? 'supervisor' : 'reconcile';
   const minPath = `${dirname(nodeExe)}:/usr/local/bin:/usr/bin:/bin`;
+  const execParts = [
+    '/usr/bin/env', '-i',
+    `HOME=${homeDir}`,
+    `PATH=${minPath}`,
+    'LANG=C.UTF-8',
+    nodeExe,
+    dispatch,
+    subcmd,
+  ].map(systemdQuote).join(' ');
   const lines = [
     '[Unit]',
     `Description=Aperture Switchframe ${taskMode === 'supervisor' ? 'Supervisor' : 'Reconciler'} (${taskName})`,
@@ -295,11 +300,10 @@ export function renderSystemdUserService({
     '[Service]',
     `Type=${taskMode === 'supervisor' ? 'simple' : 'oneshot'}`,
     `WorkingDirectory=${systemdQuote(root)}`,
-    `ExecStart=${systemdQuote(nodeExe)} ${systemdQuote(dispatch)} ${subcmd}`,
-    ...(taskMode === 'supervisor' ? ['Restart=on-failure', 'RestartSec=5'] : []),
+    `ExecStart=${execParts}`,
+    // KillMode=process ensures Supervisor restarts/upgrades never kill detached suite peers awaiting adoption.
+    ...(taskMode === 'supervisor' ? ['KillMode=process', 'Restart=on-failure', 'RestartSec=5'] : []),
     'Nice=10',
-    `Environment="HOME=${String(homeDir).replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`,
-    `Environment="PATH=${String(minPath).replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`,
     '',
   ];
   if (taskMode === 'supervisor') {
@@ -370,6 +374,10 @@ export function registerSystemdUserService(root, taskName, cadenceMinutes, nodeE
       error: (reload.stderr || reload.stdout || reload.error?.message || '').trim(),
     };
   }
+  // Stop and disable any obsolete mode unit before enabling the replacement mode!
+  const obsoleteUnit = taskMode === 'supervisor' ? timerName : serviceName;
+  exec('systemctl', ['--user', 'disable', '--now', obsoleteUnit]);
+
   const targetUnit = taskMode === 'supervisor' ? serviceName : timerName;
   const en = exec('systemctl', ['--user', 'enable', '--now', targetUnit]);
   if (en.error || en.status !== 0) {
@@ -453,7 +461,7 @@ export function querySystemdUserService(taskName, {
   };
 }
 
-export function triggerSystemdUserService(taskName, { runner = null } = {}) {
+export function triggerSystemdUserService(taskName, { runner = null, noBlock = true } = {}) {
   const unit = `${systemdUnitBase(taskName)}.service`;
   const exec = runner || ((cmd, args) => spawnSync(cmd, args, {
     env: buildMinimalEnv(),
@@ -462,6 +470,7 @@ export function triggerSystemdUserService(taskName, { runner = null } = {}) {
     encoding: 'utf8',
     timeout: 10_000,
   }));
-  const r = exec('systemctl', ['--user', 'restart', unit]);
+  const args = noBlock ? ['--user', 'restart', '--no-block', unit] : ['--user', 'restart', unit];
+  const r = exec('systemctl', args);
   return { ok: !r.error && r.status === 0, backend: 'systemd-user', unit };
 }

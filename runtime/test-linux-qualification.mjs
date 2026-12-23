@@ -9,11 +9,31 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   bootstrap, doctor, drainGates, exportGates, promote, reconcile, sendSupervisorCommand,
   startSupervisor, status, uninstall,
 } from './manager.mjs';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+function sampleLinuxProcUsage(pid) {
+  try {
+    const statusTxt = readFileSync(`/proc/${pid}/status`, 'utf8');
+    const rssMatch = /^VmRSS:\s+(\d+)\s+kB/mu.exec(statusTxt);
+    const statTxt = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const afterComm = statTxt.slice(statTxt.lastIndexOf(')') + 2).split(' ');
+    // utime (idx 11) + stime (idx 12) in clock ticks (usually 100 Hz on Linux -> 10 ms/tick)
+    const ticks = Number(afterComm[11] || 0) + Number(afterComm[12] || 0);
+    return {
+      rssMb: rssMatch ? Number(rssMatch[1]) / 1024 : null,
+      cpuMs: ticks * 10,
+    };
+  } catch {
+    return null;
+  }
+}
 
 async function sleep(ms) {
   return new Promise(r => setTimeout(r, ms));
@@ -76,7 +96,8 @@ async function run() {
       assert.equal(boot.schedule.backend, 'systemd-user');
       assert.ok(boot.schedule.servicePath && existsSync(boot.schedule.servicePath), 'systemd --user unit file must be authored');
       const unitBody = readFileSync(boot.schedule.servicePath, 'utf8');
-      assert.match(unitBody, /ExecStart=/u);
+      assert.match(unitBody, /ExecStart=\/usr\/bin\/env -i /u);
+      assert.match(unitBody, /KillMode=process/u);
       assert.match(unitBody, /Restart=on-failure/u);
     }
 
@@ -114,9 +135,10 @@ async function run() {
     assert.equal(drained.releasedCount, 1);
     assert.equal(exportGates(root).pendingCount, 0);
 
-    // 4. Start Supervisor over Unix domain socket, ping, inspect status, and shut down cleanly.
-    const started = startSupervisor(root, { localWatchOnly: true, configPollMs: 60000 });
-    assert.equal(started.started, true);
+    // 4. Start Supervisor over Unix domain socket (accept native alreadyRunning OR detached fallback),
+    //    exercise live maintenance polls, and sample actual Supervisor RSS & CPU against budgets.json!
+    const started = startSupervisor(root, { localWatchOnly: true, configPollMs: 150 });
+    assert.equal(Boolean(started.started || started.alreadyRunning), true);
     let ping = null;
     for (let i = 0; i < 40; i++) {
       try {
@@ -126,6 +148,25 @@ async function run() {
       await sleep(100);
     }
     assert.equal(ping?.ok, true, 'POSIX Supervisor Unix-socket IPC ping must succeed');
+
+    const budgets = JSON.parse(readFileSync(join(REPO_ROOT, 'budgets.json'), 'utf8'));
+    const beforeSample = process.platform === 'linux' ? sampleLinuxProcUsage(ping.pid) : null;
+    await sleep(1000);
+    const supSt = await sendSupervisorCommand(root, { cmd: 'status' }, { timeoutMs: 2000 });
+    assert.equal(supSt.ok, true);
+    assert.ok(supSt.configPolls >= 3, `Expected live Supervisor maintenance polls >= 3, got ${supSt.configPolls}`);
+    const afterSample = process.platform === 'linux' ? sampleLinuxProcUsage(ping.pid) : null;
+    if (beforeSample && afterSample && afterSample.rssMb !== null) {
+      assert.ok(
+        afterSample.rssMb <= budgets.idleBudget.supervisorMaxRssMb,
+        `Live Supervisor RSS ${afterSample.rssMb.toFixed(1)} MiB > ${budgets.idleBudget.supervisorMaxRssMb} MiB`,
+      );
+      const cpuDeltaMs = Math.max(0, afterSample.cpuMs - beforeSample.cpuMs);
+      assert.ok(
+        cpuDeltaMs <= budgets.idleBudget.supervisorMaxCpuMsPerMin,
+        `Live Supervisor 1s idle CPU ${cpuDeltaMs} ms exceeded ceiling ${budgets.idleBudget.supervisorMaxCpuMsPerMin} ms/min`,
+      );
+    }
 
     const st = status(root);
     assert.equal(st.syncRoot.found, true);
@@ -142,7 +183,13 @@ async function run() {
       assert.equal(un.task.backend, 'systemd-user');
       assert.equal(un.task.removed, true);
     }
-    console.log(JSON.stringify({ ok: true, platform: process.platform }));
+    console.log(JSON.stringify({
+      ok: true,
+      platform: process.platform,
+      nativeSystemdAvailable: Boolean(boot.schedule.registered),
+      liveSupervisorRssMb: afterSample?.rssMb ?? null,
+      liveSupervisorPolls: supSt.configPolls,
+    }));
   } finally {
     try { uninstall(root, { removeFiles: true, removeSuiteFiles: true }); } catch {}
     if (origHome === undefined) delete process.env.HOME; else process.env.HOME = origHome;
