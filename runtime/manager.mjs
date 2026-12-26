@@ -3363,21 +3363,24 @@ export function sweepSupersededServicePeers(suiteDir, {
   const peersDir = join(suiteDir, 'runtime', 'peers');
   if (!existsSync(peersDir) || !appId || !Number.isSafeInteger(activeGen)) return result;
 
-  const prefix = `${appId}-gen`;
+  const escapedAppId = String(appId).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  const peerFileRe = new RegExp(`^${escapedAppId}-gen(\\d+)\\.(json|drain)$`, 'u');
   const activeTrackKeys = new Set();
 
   for (const file of readdirSync(peersDir)) {
-    if (!file.startsWith(prefix)) continue;
+    const m = peerFileRe.exec(file);
+    if (!m) continue;
+    const ext = m[2];
 
     // Clean up orphaned `.drain` files whose peer JSON is missing or dead.
-    if (file.endsWith('.drain')) {
+    if (ext === 'drain') {
       const jsonFile = `${file.slice(0, -'.drain'.length)}.json`;
       const jsonPath = join(peersDir, jsonFile);
       let stillAlive = false;
       if (existsSync(jsonPath)) {
         try {
           const p = readJson(jsonPath, 16384);
-          if (p && Number.isSafeInteger(p.pid) && isAliveFn(p.pid) && p.generation !== activeGen) stillAlive = true;
+          if (p && p.appId === appId && Number.isSafeInteger(p.pid) && isAliveFn(p.pid) && p.generation !== activeGen) stillAlive = true;
         } catch {}
       }
       if (!stillAlive) {
@@ -3386,10 +3389,10 @@ export function sweepSupersededServicePeers(suiteDir, {
       continue;
     }
 
-    if (!file.endsWith('.json')) continue;
     let peer;
     try { peer = readJson(join(peersDir, file), 16384); } catch { continue; }
     if (!peer || !Number.isSafeInteger(peer.pid) || !Number.isSafeInteger(peer.generation)) continue;
+    if (peer.appId && peer.appId !== appId) continue;
     if (peer.generation === activeGen || (activePid !== null && peer.pid === activePid)) continue;
     if (!isAliveFn(peer.pid)) continue;
 
@@ -3417,11 +3420,12 @@ export function sweepSupersededServicePeers(suiteDir, {
     const elapsedMs = Math.max(0, nowMs - firstSeenMs);
     const hasExplicitWork = typeof peer.activeWork === 'number' && Number.isFinite(peer.activeWork);
     const effectiveDeadlineMs = hasExplicitWork
-      ? (peer.activeWork <= 0 ? idleReapGraceMs : Math.max(drainGraceSec * 1000, maxDrainSec * 1000))
+      ? (peer.activeWork <= 0 ? idleReapGraceMs : maxDrainSec * 1000)
       : (drainGraceSec * 1000);
 
     if (elapsedMs >= effectiveDeadlineMs) {
-      killFn(peer.pid, 'SIGTERM');
+      // Graceful retirement was already requested via `.drain`; enforce the hard ceiling with SIGKILL on POSIX.
+      killFn(peer.pid, 'SIGKILL');
       result.reaped.push({
         pid: peer.pid,
         generation: peer.generation,
@@ -4402,12 +4406,14 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   // Zero-tolerance superseded-peer sweep (5s): proactively signals and reaps idle old-generation daemons.
   peerSweepTimer = setInterval(() => {
     if (shuttingDown) return;
+    const lo = readCommittedLoadoutSafe();
     const pols = currentActivePolicies();
     for (const [sid, pol] of Object.entries(pols)) {
       const sDir = resolveSuiteDir(root, sid, pol);
       let snap = null;
       try { snap = readInstalledSuiteSlot(sDir); } catch { continue; }
       if (!snap || snap.format !== 'suite-v1') continue;
+      if (!shouldAllowCommittedServiceLaunch(lo, sid, snap.revision)) continue;
       const gen = snap.generation ?? 1;
       for (const app of (snap.apps || [])) {
         if (app.kind !== 'service') continue;

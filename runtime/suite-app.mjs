@@ -1215,11 +1215,14 @@ export async function serveSuiteApp(suiteDir, { intervalMs = 10000, heartbeatMs 
 }
 
 export function canRunInProcessNodeApp(app, entrypoint) {
-  if (!app || (app.runtime && app.runtime !== 'node')) return false;
+  if (!app || (app.runtime && app.runtime !== 'node') || app.inProcess === false) return false;
   if (typeof entrypoint !== 'string' || !entrypoint.endsWith('.mjs') || !existsSync(entrypoint)) return false;
   try {
-    const src = readFileSync(entrypoint, 'utf8');
-    return /\bexport\s+(?:async\s+)?function\s+main\b/u.test(src);
+    // Strip block comments and line comments before checking for a top-level column-0 `export [async] function main(`
+    // so comment/string mentions never trigger an unsafe import followed by duplicate execution.
+    const raw = readFileSync(entrypoint, 'utf8');
+    const stripped = raw.replace(/\/\*[\s\S]*?\*\//gu, '').replace(/\/\/[^\n]*/gu, '');
+    return /^export\s+(?:async\s+)?function\s+main\s*\(/mu.test(stripped);
   } catch {
     return false;
   }
@@ -1343,17 +1346,18 @@ export async function runSuiteAppCommandAsync(suiteDir, appId, extraArgs = [], {
       const restoreEnv = applySanitizedProcessEnv(launch.env);
       try {
         const mod = await import(pathToFileURL(entrypoint).href);
-        if (typeof mod.main === 'function') {
-          await mod.main(launch.args.slice(1));
-          return {
-            status: 'executed',
-            inProcess: true,
-            appId: app.id,
-            generation: snap.generation,
-            revision: snap.revision,
-            exitCode: typeof process.exitCode === 'number' ? process.exitCode : 0,
-          };
+        if (typeof mod.main !== 'function') {
+          throw new Error(`In-process ESM entrypoint "${entrypoint}" does not export a callable main() function`);
         }
+        await mod.main(launch.args.slice(1));
+        return {
+          status: 'executed',
+          inProcess: true,
+          appId: app.id,
+          generation: snap.generation,
+          revision: snap.revision,
+          exitCode: typeof process.exitCode === 'number' ? process.exitCode : 0,
+        };
       } finally {
         if (preserveProcessEnv) restoreEnv();
       }

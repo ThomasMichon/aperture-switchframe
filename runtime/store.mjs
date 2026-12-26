@@ -838,7 +838,8 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
     const service = app.kind === 'service' ? {
       switchoverMode: app.service?.switchoverMode === 'in-process' ? 'in-process' : 'peer-restart',
       readinessTimeoutSec: Number.isSafeInteger(app.service?.readiness?.timeoutSec) ? app.service.readiness.timeoutSec : 15,
-      drainGraceSec: Number.isSafeInteger(app.service?.drainGraceSec) ? app.service.drainGraceSec : 30,
+      drainGraceSec: Number.isSafeInteger(app.service?.drainGraceSec) && app.service.drainGraceSec >= 1 ? app.service.drainGraceSec : 30,
+      maxDrainSec: Number.isSafeInteger(app.service?.maxDrainSec) && app.service.maxDrainSec >= 1 ? app.service.maxDrainSec : 120,
       forceTerminateAfterDrain: Boolean(app.service?.forceTerminateAfterDrain),
       minBackoffSec: Number.isSafeInteger(app.service?.restartPolicy?.minBackoffSec) ? app.service.restartPolicy.minBackoffSec : 2,
       maxBackoffSec: Number.isSafeInteger(app.service?.restartPolicy?.maxBackoffSec) ? app.service.restartPolicy.maxBackoffSec : 300,
