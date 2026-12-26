@@ -2,15 +2,16 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  bootstrap, doctor, drainGates, exportGates, gc, ledger, listGates, promote, reconcile, reconcileUnlocked, releaseGates,
-  resolveBootstrapParams, rollbackSuite, runSupervisor, selfCheck, sendSupervisorCommand,
-  startResidentApp, startSupervisor, status, uninstall, validateConfig,
-} from './manager.mjs';
-import {
   FILE_LIMIT, activeSuitePolicies, defaultRoot, loadoutDir, loadoutPointerPath,
   normalizeLocalPath, readEffectiveLoadout, readJson, resolveSuiteDir,
 } from './store.mjs';
-import { runSuiteAppCommand, runSuiteCommand, serveSuiteApp } from './suite-app.mjs';
+import { runSuiteAppCommandAsync, runSuiteCommandAsync, serveSuiteApp } from './suite-app.mjs';
+
+let managerModPromise = null;
+function loadManager() {
+  if (!managerModPromise) managerModPromise = import('./manager.mjs');
+  return managerModPromise;
+}
 
 function parseArgs(argv) {
   const positional = [];
@@ -45,7 +46,10 @@ function getSuiteDirFromConfig(root, suiteId) {
     }
     return resolveSuiteDir(root, suiteId, null);
   }
-  const cfg = validateConfig(readJson(cfgPath, FILE_LIMIT));
+  const cfg = readJson(cfgPath, FILE_LIMIT);
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg) || !cfg.suites || typeof cfg.suites !== 'object') {
+    throw new Error(`Invalid config.json at ${cfgPath}`);
+  }
   let applied = null;
   if (existsSync(loadoutPointerPath(root))) {
     applied = readEffectiveLoadout(root).snapshot;
@@ -67,6 +71,47 @@ export async function main(argv, context = {}) {
   const { positional, flags, passthrough } = parseArgs(argv);
   const [command, ...rest] = positional;
   const root = flags.root ? normalizeLocalPath(flags.root) : (context.root || defaultRoot());
+
+  // Ultra-fast paths: execute suite commands without eagerly importing manager/git/os-supervisor (~4,500 LOC)!
+  if (command === 'suite-cmd') {
+    const suiteId = flags.suite || rest[0];
+    if (!suiteId) throw new Error('Usage: suite-cmd --suite <suite-id> [-- <subcommand> [args...]]');
+    const subArgs = passthrough.length > 0 ? passthrough : (flags.suite ? rest : rest.slice(1));
+    const res = await runSuiteCommandAsync(getSuiteDirFromConfig(root, suiteId), subArgs, { root });
+    if (res.dispatched) {
+      if (res.exitCode !== undefined && res.exitCode !== 0) process.exitCode = res.exitCode;
+    } else {
+      console.log(JSON.stringify(res));
+    }
+    return;
+  }
+
+  if (command === 'run-app') {
+    const suiteId = flags.suite || rest[0];
+    const appId = flags.app || rest[1];
+    if (!suiteId || !appId) throw new Error('Usage: run-app --suite <suite-id> --app <app-or-cmd> [-- args...]');
+    const res = await runSuiteAppCommandAsync(getSuiteDirFromConfig(root, suiteId), appId, passthrough, { root });
+    if (res.status === 'ready' && res.legacy) console.log(JSON.stringify(res.legacy));
+    if (res.exitCode !== undefined && res.exitCode !== 0) process.exitCode = res.exitCode;
+    return;
+  }
+
+  if (command === 'serve-app') {
+    const suiteId = flags.suite || rest[0];
+    if (!suiteId) throw new Error('Usage: serve-app --suite <suite-id> [--interval-ms 10000] [--heartbeat-ms 60000] [--max-lifetime-ms 0]');
+    const intervalMs = flags['interval-ms'] ? Number(flags['interval-ms']) : 10000;
+    const heartbeatMs = flags['heartbeat-ms'] ? Number(flags['heartbeat-ms']) : 60000;
+    const maxLifetimeMs = flags['max-lifetime-ms'] ? Number(flags['max-lifetime-ms']) : 0;
+    const { port } = await serveSuiteApp(getSuiteDirFromConfig(root, suiteId), { intervalMs, heartbeatMs, maxLifetimeMs });
+    console.log(JSON.stringify({ event: 'serving', suiteId, pid: process.pid, port }));
+    return;
+  }
+
+  const {
+    bootstrap, doctor, drainGates, exportGates, gc, ledger, listGates, promote, reconcile, reconcileUnlocked, releaseGates,
+    resolveBootstrapParams, rollbackSuite, runSupervisor, selfCheck, sendSupervisorCommand,
+    startResidentApp, startSupervisor, status, uninstall,
+  } = await loadManager();
 
   if (command === 'bootstrap') {
     // Env vars may supply optional bootstrap parameters ONLY here during bootstrap execution.
@@ -198,40 +243,6 @@ export async function main(argv, context = {}) {
       releaseTag: typeof flags['release-tag'] === 'string' ? flags['release-tag'] : null,
       ...(flags['keep-releases'] ? { keepSimulatedReleases: Number(flags['keep-releases']) } : {}),
     })));
-    return;
-  }
-
-  if (command === 'suite-cmd') {
-    const suiteId = flags.suite || rest[0];
-    if (!suiteId) throw new Error('Usage: suite-cmd --suite <suite-id> [-- <subcommand> [args...]]');
-    const subArgs = passthrough.length > 0 ? passthrough : (flags.suite ? rest : rest.slice(1));
-    const res = runSuiteCommand(getSuiteDirFromConfig(root, suiteId), subArgs, { root });
-    if (res.dispatched) {
-      process.exitCode = res.exitCode ?? 0;
-    } else {
-      console.log(JSON.stringify(res));
-    }
-    return;
-  }
-
-  if (command === 'run-app') {
-    const suiteId = flags.suite || rest[0];
-    const appId = flags.app || rest[1];
-    if (!suiteId || !appId) throw new Error('Usage: run-app --suite <suite-id> --app <app-or-cmd> [-- args...]');
-    const res = runSuiteAppCommand(getSuiteDirFromConfig(root, suiteId), appId, passthrough, { root });
-    if (res.status === 'ready' && res.legacy) console.log(JSON.stringify(res.legacy));
-    process.exitCode = res.exitCode ?? 0;
-    return;
-  }
-
-  if (command === 'serve-app') {
-    const suiteId = flags.suite || rest[0];
-    if (!suiteId) throw new Error('Usage: serve-app --suite <suite-id> [--interval-ms 10000] [--heartbeat-ms 60000] [--max-lifetime-ms 0]');
-    const intervalMs = flags['interval-ms'] ? Number(flags['interval-ms']) : 10000;
-    const heartbeatMs = flags['heartbeat-ms'] ? Number(flags['heartbeat-ms']) : 60000;
-    const maxLifetimeMs = flags['max-lifetime-ms'] ? Number(flags['max-lifetime-ms']) : 0;
-    const { port } = await serveSuiteApp(getSuiteDirFromConfig(root, suiteId), { intervalMs, heartbeatMs, maxLifetimeMs });
-    console.log(JSON.stringify({ event: 'serving', suiteId, pid: process.pid, port }));
     return;
   }
 

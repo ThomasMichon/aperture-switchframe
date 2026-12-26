@@ -7,6 +7,7 @@ import {
 import { createServer, get as httpGet } from 'node:http';
 import { get as httpsGet } from 'node:https';
 import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { pruneGitStore } from './git.mjs';
 import {
@@ -1211,6 +1212,213 @@ export async function serveSuiteApp(suiteDir, { intervalMs = 10000, heartbeatMs 
   process.on('SIGINT', () => { stop().then(() => process.exit(0)); });
 
   return { port, stop, feed };
+}
+
+export function canRunInProcessNodeApp(app, entrypoint) {
+  if (!app || (app.runtime && app.runtime !== 'node')) return false;
+  if (typeof entrypoint !== 'string' || !entrypoint.endsWith('.mjs') || !existsSync(entrypoint)) return false;
+  try {
+    const src = readFileSync(entrypoint, 'utf8');
+    return /\bexport\s+(?:async\s+)?function\s+main\b/u.test(src);
+  } catch {
+    return false;
+  }
+}
+
+function applySanitizedProcessEnv(targetEnv) {
+  const previous = { ...process.env };
+  for (const key of Object.keys(process.env)) {
+    delete process.env[key];
+  }
+  for (const [k, v] of Object.entries(targetEnv)) {
+    if (v !== undefined) process.env[k] = v;
+  }
+  return () => {
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    for (const [k, v] of Object.entries(previous)) {
+      if (v !== undefined) process.env[k] = v;
+    }
+  };
+}
+
+/**
+ * Single-process async dispatcher for `suite-cmd` / `run-app`:
+ * Executes `runtime: "node"` `.mjs` apps exporting `main(argv)` directly in-process
+ * (eliminating the second Node spawn and 68 MB resident wrapper process) while keeping
+ * sanitized environment isolation and GC slot pinning intact. Falls back cleanly to
+ * `spawnSync` for non-ESM or non-`main` entrypoints.
+ */
+export async function runSuiteAppCommandAsync(suiteDir, appId, extraArgs = [], {
+  cwd = process.cwd(),
+  root = null,
+  forceSubprocess = false,
+  preserveProcessEnv = false,
+} = {}) {
+  let pinPath = null;
+  let loadoutSnapshotPath = null;
+  let snap = null;
+
+  const captureAndPin = () => {
+    let capturedLoadout = null;
+    if (root && existsSync(loadoutPointerPath(root))) {
+      capturedLoadout = readEffectiveLoadout(root);
+      loadoutSnapshotPath = capturedLoadout.snapshotPath;
+    }
+    if (capturedLoadout?.snapshot?.suites) {
+      const normDir = process.platform === 'win32' ? resolve(suiteDir).toLowerCase() : resolve(suiteDir);
+      const matched = Object.values(capturedLoadout.snapshot.suites).find(s =>
+        s?.installRoot && (process.platform === 'win32' ? resolve(s.installRoot).toLowerCase() : resolve(s.installRoot)) === normDir,
+      );
+      if (!matched) {
+        throw new Error(`Suite at "${suiteDir}" is not enrolled in committed loadout snapshot ${capturedLoadout.pointer.snapshotHash}`);
+      }
+      if (matched.format === 'suite-v1') {
+        snap = readSuiteSlotBySelection(suiteDir, matched);
+        if (!snap) {
+          throw new Error(`Committed loadout slot "${matched.slotId}" is missing for suite at "${suiteDir}"`);
+        }
+      } else {
+        snap = readInstalledSuiteSlot(suiteDir);
+      }
+    } else {
+      snap = readInstalledSuiteSlot(suiteDir);
+    }
+    if (root && (capturedLoadout || snap)) {
+      const pinsDir = ensureDir(join(loadoutDir(root), 'pins'));
+      const pinId = capturedLoadout ? capturedLoadout.pointer.snapshotHash : (snap.shortSlotId || snap.revision.slice(0, 16));
+      pinPath = join(pinsDir, `cli-${process.pid}-${pinId}.json`);
+      writeJson(pinPath, {
+        pid: process.pid,
+        snapshotHash: capturedLoadout?.pointer?.snapshotHash ?? null,
+        suiteDir,
+        slotId: snap?.shortSlotId ?? null,
+        revision: snap?.revision ?? null,
+        createdAt: new Date().toISOString(),
+      });
+    }
+  };
+
+  let deferPinCleanupToExit = false;
+  const cleanupPin = () => {
+    if (pinPath) {
+      try { rmSync(pinPath, { force: true }); } catch {}
+      pinPath = null;
+    }
+  };
+
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      cleanupPin();
+      loadoutSnapshotPath = null;
+      snap = null;
+      captureAndPin();
+      const snapStillExists = !loadoutSnapshotPath || existsSync(loadoutSnapshotPath);
+      const slotStillExists = !snap || existsSync(snap.slotDir);
+      if (snapStillExists && slotStillExists) break;
+      if (attempt === 2) {
+        throw new Error(`Captured suite selection for "${suiteDir}" was reclaimed concurrently before launch`);
+      }
+    }
+    if (!snap) {
+      return { status: 'awaiting-footprint', suiteDir, exitCode: 1 };
+    }
+    if (snap.format !== 'suite-v1') {
+      return { status: 'ready', exitCode: 0, legacy: runSuiteCommand(suiteDir) };
+    }
+    const app = snap.apps.find(a => a.id === appId || a.commands.includes(appId));
+    if (!app) throw new Error(`Unknown command or app "${appId}" in suite ${snap.suiteId}`);
+    const launch = resolveAppLaunch(suiteDir, snap, app, extraArgs, { root, loadoutSnapshotPath });
+    const entrypoint = launch.args[0];
+
+    const sameCwd = process.platform === 'win32'
+      ? resolve(cwd).toLowerCase() === resolve(process.cwd()).toLowerCase()
+      : resolve(cwd) === resolve(process.cwd());
+
+    if (!forceSubprocess && sameCwd && canRunInProcessNodeApp(app, entrypoint)) {
+      // Keep GC pin alive until actual process exit for long-lived in-process commands (e.g. UI proxy, allocator).
+      if (pinPath) {
+        deferPinCleanupToExit = true;
+        process.once('exit', cleanupPin);
+      }
+      const restoreEnv = applySanitizedProcessEnv(launch.env);
+      try {
+        const mod = await import(pathToFileURL(entrypoint).href);
+        if (typeof mod.main === 'function') {
+          await mod.main(launch.args.slice(1));
+          return {
+            status: 'executed',
+            inProcess: true,
+            appId: app.id,
+            generation: snap.generation,
+            revision: snap.revision,
+            exitCode: typeof process.exitCode === 'number' ? process.exitCode : 0,
+          };
+        }
+      } finally {
+        if (preserveProcessEnv) restoreEnv();
+      }
+    }
+
+    const r = spawnSync(launch.exe, launch.args, {
+      cwd,
+      env: launch.env,
+      windowsHide: true,
+      shell: false,
+      stdio: 'inherit',
+    });
+    if (r.error) throw r.error;
+    return { status: 'executed', inProcess: false, appId: app.id, generation: snap.generation, revision: snap.revision, exitCode: r.status ?? 0 };
+  } finally {
+    if (!deferPinCleanupToExit) cleanupPin();
+  }
+}
+
+export async function runSuiteCommandAsync(suiteDir, subArgs = [], opts = {}) {
+  const snap = readInstalledSuiteSlot(suiteDir);
+  if (!snap) {
+    return { status: 'awaiting-footprint', suiteDir, servingRevision: null, items: [] };
+  }
+  const args = Array.isArray(subArgs) ? subArgs.map(String) : [];
+  if (args.length > 0 && snap.format === 'suite-v1') {
+    const [first, ...rest] = args;
+    if (first === '--help' || first === '-h' || first === 'help') {
+      const rootCmd = snap.rootCommand || snap.suiteId;
+      const cmds = (snap.apps || []).filter(a => a.kind === 'command').flatMap(a => a.commands?.length ? a.commands : [a.id]);
+      const aliasNames = Object.keys(snap.aliases || {}).sort();
+      const lines = [
+        `Usage: ${rootCmd} <command> [args...]`,
+        `Suite: ${snap.suiteId} (gen ${snap.generation ?? 1})`,
+        `Commands: ${cmds.join(', ') || '(none)'}`,
+        ...(aliasNames.length ? [`Aliases: ${aliasNames.map(a => `${a} -> ${snap.aliases[a].join(' ')}`).join(', ')}`] : []),
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return { status: 'help', exitCode: 0, dispatched: true };
+    }
+    const aliasTarget = snap.aliases && Object.prototype.hasOwnProperty.call(snap.aliases, first)
+      ? snap.aliases[first]
+      : null;
+    if (aliasTarget) {
+      const [targetApp, ...prefix] = aliasTarget;
+      const r = await runSuiteAppCommandAsync(suiteDir, targetApp, [...prefix, ...rest], opts);
+      return { ...r, dispatched: true };
+    }
+    const r = await runSuiteAppCommandAsync(suiteDir, first, rest, opts);
+    return { ...r, dispatched: true };
+  }
+  return {
+    status: 'ready',
+    suiteId: snap.suiteId,
+    rootCommand: snap.rootCommand || snap.suiteId,
+    aliases: snap.aliases || {},
+    generation: snap.generation ?? 1,
+    servingRevision: snap.revision,
+    commit: snap.commit,
+    installedByManager: snap.installedByManager,
+    slotDir: snap.slotDir,
+    format: snap.format,
+    apps: snap.apps?.map(a => ({ id: a.id, kind: a.kind, commands: a.commands })) ?? [],
+    items: snap.items,
+  };
 }
 
 export function runSuiteCommand(suiteDir, subArgs = [], opts = {}) {

@@ -3334,6 +3334,119 @@ export function sendSupervisorCommand(rootInput, payload, { timeoutMs = 5000 } =
 // Switchframe Supervisor: clean user-session daemon owning fs.watch + 30-min backup config polling,
 // remote reconcile timer, peer-restart service switchover, crash backoff, recurring jobs,
 // manager self-switchover, and local Named Pipe CLI control (zero TCP ports).
+/**
+ * Zero-tolerance proactive retirement of superseded old-generation service peers:
+ * - Writes a per-peer `.drain` signal file when any live peer has `generation !== activeGen`.
+ * - Reaps explicitly idle peers (`activeWork === 0`) after a brief 2s grace period so old
+ *   generations with zero work never linger in memory.
+ * - Allows actively draining peers (`activeWork > 0`) up to `maxDrainSec` (default 120s),
+ *   and peers without an explicit `activeWork` counter up to `drainGraceSec` (default 15s).
+ * - Cleans up `.drain` signal files once the superseded PID exits.
+ */
+export function sweepSupersededServicePeers(suiteDir, {
+  appId,
+  activeGen,
+  activePid = null,
+  drainGraceSec = 15,
+  maxDrainSec = 120,
+  idleReapGraceMs = 2000,
+  nowMs = Date.now(),
+  drainTracker = new Map(),
+  isAliveFn = isProcessAlive,
+  killFn = (pid, sig) => {
+    try { process.kill(pid, sig); } catch {
+      try { process.kill(pid); } catch {}
+    }
+  },
+} = {}) {
+  const result = { signaled: [], reaped: [], draining: [], cleaned: [] };
+  const peersDir = join(suiteDir, 'runtime', 'peers');
+  if (!existsSync(peersDir) || !appId || !Number.isSafeInteger(activeGen)) return result;
+
+  const prefix = `${appId}-gen`;
+  const activeTrackKeys = new Set();
+
+  for (const file of readdirSync(peersDir)) {
+    if (!file.startsWith(prefix)) continue;
+
+    // Clean up orphaned `.drain` files whose peer JSON is missing or dead.
+    if (file.endsWith('.drain')) {
+      const jsonFile = `${file.slice(0, -'.drain'.length)}.json`;
+      const jsonPath = join(peersDir, jsonFile);
+      let stillAlive = false;
+      if (existsSync(jsonPath)) {
+        try {
+          const p = readJson(jsonPath, 16384);
+          if (p && Number.isSafeInteger(p.pid) && isAliveFn(p.pid) && p.generation !== activeGen) stillAlive = true;
+        } catch {}
+      }
+      if (!stillAlive) {
+        try { rmSync(join(peersDir, file), { force: true }); result.cleaned.push(file); } catch {}
+      }
+      continue;
+    }
+
+    if (!file.endsWith('.json')) continue;
+    let peer;
+    try { peer = readJson(join(peersDir, file), 16384); } catch { continue; }
+    if (!peer || !Number.isSafeInteger(peer.pid) || !Number.isSafeInteger(peer.generation)) continue;
+    if (peer.generation === activeGen || (activePid !== null && peer.pid === activePid)) continue;
+    if (!isAliveFn(peer.pid)) continue;
+
+    const trackKey = `${suiteDir}\0${appId}\0${peer.generation}\0${peer.pid}`;
+    activeTrackKeys.add(trackKey);
+    const drainFile = join(peersDir, `${appId}-gen${peer.generation}.drain`);
+
+    let firstSeenMs = drainTracker.get(trackKey);
+    if (firstSeenMs === undefined) {
+      firstSeenMs = nowMs;
+      drainTracker.set(trackKey, firstSeenMs);
+      try {
+        writeJson(drainFile, {
+          appId,
+          generation: peer.generation,
+          pid: peer.pid,
+          supersededByGen: activeGen,
+          requestedAt: new Date(nowMs).toISOString(),
+          reason: 'superseded',
+        });
+      } catch {}
+      result.signaled.push({ pid: peer.pid, generation: peer.generation });
+    }
+
+    const elapsedMs = Math.max(0, nowMs - firstSeenMs);
+    const hasExplicitWork = typeof peer.activeWork === 'number' && Number.isFinite(peer.activeWork);
+    const effectiveDeadlineMs = hasExplicitWork
+      ? (peer.activeWork <= 0 ? idleReapGraceMs : Math.max(drainGraceSec * 1000, maxDrainSec * 1000))
+      : (drainGraceSec * 1000);
+
+    if (elapsedMs >= effectiveDeadlineMs) {
+      killFn(peer.pid, 'SIGTERM');
+      result.reaped.push({
+        pid: peer.pid,
+        generation: peer.generation,
+        activeWork: hasExplicitWork ? peer.activeWork : null,
+        elapsedMs,
+      });
+    } else {
+      result.draining.push({
+        pid: peer.pid,
+        generation: peer.generation,
+        activeWork: hasExplicitWork ? peer.activeWork : null,
+        elapsedMs,
+        deadlineMs: effectiveDeadlineMs,
+      });
+    }
+  }
+
+  for (const k of [...drainTracker.keys()]) {
+    if (k.startsWith(`${suiteDir}\0${appId}\0`) && !activeTrackKeys.has(k)) {
+      drainTracker.delete(k);
+    }
+  }
+  return result;
+}
+
 export async function runSupervisor(rootInput, { localWatchOnly = false, configPollMs = null, skipInitialReconcile = false } = {}) {
   const root = normalizeLocalPath(rootInput);
   const runtimeDir = ensureDir(join(root, 'runtime'));
@@ -3386,6 +3499,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   let loadoutWatcher = null;
   let remoteTimer = null;
   let configPollTimer = null;
+  let peerSweepTimer = null;
   let localDebounce = null;
   let cfgDebounce = null;
   let loadoutDebounce = null;
@@ -3398,6 +3512,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   // per-launch identity (`launchId`), and retiring peer (`retiringPid`) independently so
   // disable -> enable during drain or backoff never miscounts crashes or overlaps two instances.
   const managedServices = new Map();
+  const supersededDrainTracker = new Map();
   const jobTimers = new Map();
   const runningJobs = new Set();
 
@@ -3773,6 +3888,15 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
             spawnServicePeer(suiteId, suiteDir, snap, app, state);
           }
         }
+        // Zero-tolerance sweep: signal and reap any superseded old-generation peers once idle or past drainGraceSec.
+        sweepSupersededServicePeers(suiteDir, {
+          appId: app.id,
+          activeGen: gen,
+          activePid: state.pid,
+          drainGraceSec: app.service?.drainGraceSec ?? 15,
+          maxDrainSec: app.service?.maxDrainSec ?? 120,
+          drainTracker: supersededDrainTracker,
+        });
       } else if (app.kind === 'job') {
         const jKey = `${suiteId}/${app.id}`;
         activeAppKeys.add(jKey);
@@ -4111,6 +4235,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     shuttingDown = true;
     if (remoteTimer) clearInterval(remoteTimer);
     if (configPollTimer) clearInterval(configPollTimer);
+    if (peerSweepTimer) clearInterval(peerSweepTimer);
     if (localDebounce) clearTimeout(localDebounce);
     if (cfgDebounce) clearTimeout(cfgDebounce);
     if (loadoutDebounce) clearTimeout(loadoutDebounce);
@@ -4135,6 +4260,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     shuttingDown = true;
     if (remoteTimer) clearInterval(remoteTimer);
     if (configPollTimer) clearInterval(configPollTimer);
+    if (peerSweepTimer) clearInterval(peerSweepTimer);
     closeWatchers();
     try { cfgWatcher?.close(); } catch {}
     try { ipcServer?.close(); } catch {}
@@ -4272,6 +4398,32 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
 
   // Guaranteed 30-minute backup config poll, independent of remote polling interval!
   configPollTimer = setInterval(() => checkConfigAndManager(true), effectiveConfigPollMs);
+
+  // Zero-tolerance superseded-peer sweep (5s): proactively signals and reaps idle old-generation daemons.
+  peerSweepTimer = setInterval(() => {
+    if (shuttingDown) return;
+    const pols = currentActivePolicies();
+    for (const [sid, pol] of Object.entries(pols)) {
+      const sDir = resolveSuiteDir(root, sid, pol);
+      let snap = null;
+      try { snap = readInstalledSuiteSlot(sDir); } catch { continue; }
+      if (!snap || snap.format !== 'suite-v1') continue;
+      const gen = snap.generation ?? 1;
+      for (const app of (snap.apps || [])) {
+        if (app.kind !== 'service') continue;
+        const st = managedServices.get(`${sid}/${app.id}`);
+        sweepSupersededServicePeers(sDir, {
+          appId: app.id,
+          activeGen: gen,
+          activePid: st?.pid ?? null,
+          drainGraceSec: app.service?.drainGraceSec ?? 15,
+          maxDrainSec: app.service?.maxDrainSec ?? 120,
+          drainTracker: supersededDrainTracker,
+        });
+      }
+    }
+  }, 5000);
+  peerSweepTimer.unref();
 
   if (!localWatchOnly && !skipInitialReconcile) {
     runReconcileChild([], false);
