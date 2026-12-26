@@ -9,7 +9,8 @@ import vm from 'node:vm';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
 import {
   RUNTIME_FILES, buildWindowsTaskXml, drainGates, exportGates, ledger as readLedgerFromManager,
-  promote, reconcile, shouldAllowCommittedServiceLaunch, status, syncSharedPeerBin, validateConfig,
+  promote, reconcile, shouldAllowCommittedServiceLaunch, status, sweepSupersededServicePeers,
+  syncSharedPeerBin, validateConfig,
 } from './manager.mjs';
 import {
   launchdLabel, launchdPlistPath, queryLaunchdAgent, querySystemdUserService,
@@ -23,7 +24,7 @@ import {
   readAppliedLedger, readJson, readVersionedState, reconcileDesiredStateLedger, resolveContainedPath,
   resolveEffectiveLoadout, resolveStateDirPath, sharedBinDir, sweepOrphanedLedgerResources, writeJson,
 } from './store.mjs';
-import { runSuiteCommand } from './suite-app.mjs';
+import { canRunInProcessNodeApp, runSuiteAppCommandAsync, runSuiteCommand } from './suite-app.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const COMPAT_FIXTURES = join(REPO_ROOT, 'fixtures', 'state-compat');
@@ -961,5 +962,105 @@ describe('switchframe pure unit contracts', () => {
       metrics.heapDeltaBytes <= maxHeapDeltaBytes,
       `50-cycle retained heap growth ${(metrics.heapDeltaBytes / 1048576).toFixed(2)} MiB exceeded budget ${budgets.idleBudget.heapGrowthMaxMbPer50Cycles} MiB`,
     );
+  });
+
+  test('Single-process ESM dispatch executes node CLI apps exporting main() in-process without wrapper child', async () => {
+    const suiteDir = join(workDir, 'inproc-suite');
+    const outFile = join(workDir, 'inproc-out.json');
+    const esmSrc = `import { writeFileSync } from 'node:fs';\nexport async function main(argv) {\n  const outIdx = argv.indexOf('--out');\n  writeFileSync(argv[outIdx + 1], JSON.stringify({ pid: process.pid, hasSsh: Boolean(process.env.SSH_CONNECTION) }));\n}\n`;
+    const subSrc = `import { writeFileSync } from 'node:fs';\nconst outIdx = process.argv.indexOf('--out');\nwriteFileSync(process.argv[outIdx + 1], JSON.stringify({ pid: process.pid }));\n`;
+    const esmBytes = Buffer.from(esmSrc);
+    const subBytes = Buffer.from(subSrc);
+    const filesBytes = Buffer.from(JSON.stringify({ files: { 'inproc.mjs': digest(esmBytes), 'sub.mjs': digest(subBytes) } }));
+    const suiteBytes = Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      suiteId: 'inproc-demo',
+      rootCommand: 'inproc-demo',
+      manifestDir: 'manifest',
+      apps: [
+        { id: 'fast', kind: 'command', runtime: 'node', entrypoint: 'inproc.mjs', commands: ['fast'] },
+        { id: 'legacy', kind: 'command', runtime: 'node', entrypoint: 'sub.mjs', commands: ['legacy'] },
+      ],
+    }));
+    const decoded = decodeSuiteManifest(suiteBytes, rel => (rel === 'manifest/files.json' ? filesBytes : null));
+    const slotDir = join(suiteDir, 'v', decoded.shortSlotId);
+    mkdirSync(join(slotDir, 'manifest'), { recursive: true });
+    writeFileSync(join(slotDir, 'manifest', 'files.json'), filesBytes);
+    writeFileSync(join(slotDir, 'suite.json'), suiteBytes);
+    writeFileSync(join(slotDir, 'inproc.mjs'), esmBytes);
+    writeFileSync(join(slotDir, 'sub.mjs'), subBytes);
+    writeFileSync(join(suiteDir, 'current.json'), JSON.stringify({
+      format: 'suite-v1', slotLayout: 'v', suiteId: 'inproc-demo', generation: 1, slotId: decoded.shortSlotId, revision: decoded.revision,
+    }));
+
+    assert.equal(canRunInProcessNodeApp({ runtime: 'node' }, join(slotDir, 'inproc.mjs')), true);
+    assert.equal(canRunInProcessNodeApp({ runtime: 'node' }, join(slotDir, 'sub.mjs')), false);
+
+    process.env.SSH_CONNECTION = '192.0.2.1 1 2 3';
+    try {
+      const rFast = await runSuiteAppCommandAsync(suiteDir, 'fast', ['--out', outFile], { preserveProcessEnv: true });
+      assert.equal(rFast.inProcess, true);
+      assert.equal(rFast.exitCode, 0);
+      const fastData = JSON.parse(readFileSync(outFile, 'utf8'));
+      assert.equal(fastData.pid, process.pid, 'In-process dispatch must run in the exact same Node PID');
+      assert.equal(fastData.hasSsh, false, 'In-process dispatch must still strip caller SSH_CONNECTION');
+
+      const outSub = join(workDir, 'sub-out.json');
+      const rSub = await runSuiteAppCommandAsync(suiteDir, 'legacy', ['--out', outSub]);
+      assert.equal(rSub.inProcess, false);
+      assert.equal(rSub.exitCode, 0);
+      const subData = JSON.parse(readFileSync(outSub, 'utf8'));
+      assert.notEqual(subData.pid, process.pid, 'Non-main script must fall back to subprocess');
+    } finally {
+      delete process.env.SSH_CONNECTION;
+    }
+  });
+
+  test('Zero-tolerance sweepSupersededServicePeers signals, reaps idle old peers quickly, and respects active-work ceiling', () => {
+    const sDir = join(workDir, 'zero-idle-suite');
+    const peersDir = join(sDir, 'runtime', 'peers');
+    mkdirSync(peersDir, { recursive: true });
+
+    // Gen 10 (idle, activeWork=0), Gen 11 (busy, activeWork=2), Gen 12 (active winner)
+    writeJson(join(peersDir, 'gateway-connector-gen10.json'), { appId: 'gateway-connector', generation: 10, pid: 10010, activeWork: 0 });
+    writeJson(join(peersDir, 'gateway-connector-gen11.json'), { appId: 'gateway-connector', generation: 11, pid: 10011, activeWork: 2 });
+    writeJson(join(peersDir, 'gateway-connector-gen12.json'), { appId: 'gateway-connector', generation: 12, pid: 10012, activeWork: 0 });
+
+    const alive = new Set([10010, 10011, 10012]);
+    const killed = [];
+    const tracker = new Map();
+    const isAliveFn = pid => alive.has(pid);
+    const killFn = (pid, sig) => { killed.push({ pid, sig }); alive.delete(pid); };
+
+    // t=0: both old generations receive .drain signal files; neither is killed immediately; active gen 12 untouched!
+    const sw0 = sweepSupersededServicePeers(sDir, {
+      appId: 'gateway-connector', activeGen: 12, activePid: 10012,
+      drainGraceSec: 15, maxDrainSec: 60, idleReapGraceMs: 2000,
+      nowMs: 1000, drainTracker: tracker, isAliveFn, killFn,
+    });
+    assert.equal(sw0.signaled.length, 2);
+    assert.equal(sw0.reaped.length, 0);
+    assert.equal(existsSync(join(peersDir, 'gateway-connector-gen10.drain')), true);
+    assert.equal(existsSync(join(peersDir, 'gateway-connector-gen11.drain')), true);
+    assert.equal(existsSync(join(peersDir, 'gateway-connector-gen12.drain')), false);
+
+    // t=3.5s: idle gen 10 (activeWork=0) is reaped immediately (>2s), while busy gen 11 continues draining!
+    const sw1 = sweepSupersededServicePeers(sDir, {
+      appId: 'gateway-connector', activeGen: 12, activePid: 10012,
+      drainGraceSec: 15, maxDrainSec: 60, idleReapGraceMs: 2000,
+      nowMs: 4500, drainTracker: tracker, isAliveFn, killFn,
+    });
+    assert.deepEqual(sw1.reaped.map(r => r.pid), [10010]);
+    assert.deepEqual(sw1.draining.map(d => d.pid), [10011]);
+
+    // t=65s: busy gen 11 hits maxDrainSec hard ceiling and is reaped; dead gen 10's .drain file is cleaned!
+    const sw2 = sweepSupersededServicePeers(sDir, {
+      appId: 'gateway-connector', activeGen: 12, activePid: 10012,
+      drainGraceSec: 15, maxDrainSec: 60, idleReapGraceMs: 2000,
+      nowMs: 65_000, drainTracker: tracker, isAliveFn, killFn,
+    });
+    assert.deepEqual(sw2.reaped.map(r => r.pid), [10011]);
+    assert.ok(sw2.cleaned.includes('gateway-connector-gen10.drain'));
+    assert.equal(alive.has(10012), true, 'Active winner peer must never be killed');
   });
 });
