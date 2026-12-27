@@ -1,12 +1,12 @@
 # Aperture Switchframe: an independent suite installer
 
-Last revised: 2026-12-18
+Last revised: 2026-12-27
 
 An operator can install, pin, switch, recover or withdraw a **suite** without an agent, administrator rights or a running manager. **Aperture** is the vendor namespace; `aperture-switchframe` is the installer and `switchframe` is its command. A suite releases independently of the installer. Each operation concerns one installation, for one owner, in one environment.
 
 ## Bootstrap once, update within that configuration
 
-A user or an agent registers Switchframe once on a machine. That registration covers automatic updates of Switchframe from its configured product source. Each target suite has its own source and update policy. Adding a suite does not register another copy of Switchframe. The same bootstrap can change an existing configuration; routine product and suite releases require neither a repeat bootstrap by the operator nor a new registration.
+A user or an agent registers Switchframe once on a machine—either non-interactively via `switchframe bootstrap <config.json>` or interactively via `switchframe init` when coming in cold from GitHub (prompting only for canonical machine ID, optional knowledge/loadout repo, extra suites, and sync root, then showing a Final Confirmation Summary before mutating anything). That registration covers automatic updates of Switchframe from its configured product source. Each target suite has its own source and update policy. Adding a suite does not register another copy of Switchframe. The same bootstrap can change an existing configuration; routine product and suite releases require neither a repeat bootstrap by the operator nor a new registration.
 
 The suite configuration names its repository or local checkout and where to obtain the branch, revision or pin to follow. That selection can come from a different repository than the suite.
 
@@ -20,9 +20,9 @@ Switchframe owns its per-installation source store. It keeps a local registratio
 
 Switchframe provides a common `promote` operation that any suite can invoke on development source. Give it one resolved `dev` revision and an output folder. Its output is install-ready without the dev checkout. The producer may use that folder directly or commit its contents to a release channel. A new commit on `dev` alone does not change a release channel; publishing promotion output need not rewrite branch history or reproduce that output with a second build.
 
-**Two-track release train (`current` and `stable`).** Both Switchframe and managed suites support two release tracks delivered through the exact same immutable slot mechanism with no extra updaters:
+**Two-track release train (`current` and `stable`) with upgrade/rollback promotion gating.** Both Switchframe and managed suites support two release tracks delivered through the exact same immutable slot mechanism with no extra updaters:
 - **`current`** (legacy alias: `main`): Promoted automatically from validated `dev` for dogfood and pilot installations.
-- **`stable`:** Cut on a calm weekly cadence (plus qualified hotfixes) from a soaked `current` revision for everyday installations.
+- **`stable`:** Cut on a calm weekly cadence (plus qualified hotfixes) from a soaked `current` revision for everyday installations. Promotion onto `stable` is **gated by automated version-over-version deployment and rollback compatibility verification** across the previous two `stable` versions: CI must spin up real state on `N-1`, upgrade to `N` (current `stable`), upgrade to `N+1` (incoming `current` candidate), verify health and state integrity at every hop, and roll back cleanly from `N+1` to `N`. If `N+1` cannot upgrade cleanly from `N` or cannot roll back cleanly to `N`, promotion fails closed and `stable` remains at `N`.
 
 | Suite target | Source selected locally | Install from |
 |---|---|---|
