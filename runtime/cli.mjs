@@ -16,6 +16,7 @@ function loadManager() {
 function parseArgs(argv) {
   const positional = [];
   const flags = {};
+  const multiFlags = {};
   let passthrough = [];
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
@@ -26,13 +27,17 @@ function parseArgs(argv) {
     if (token.startsWith('--')) {
       const key = token.slice(2);
       const next = argv[i + 1];
-      if (!next || next.startsWith('--')) flags[key] = true;
-      else { flags[key] = next; i++; }
+      let val;
+      if (!next || next.startsWith('--')) val = true;
+      else { val = next; i++; }
+      flags[key] = val;
+      if (!multiFlags[key]) multiFlags[key] = [];
+      multiFlags[key].push(val);
     } else {
       positional.push(token);
     }
   }
-  return { positional, flags, passthrough };
+  return { positional, flags, multiFlags, passthrough };
 }
 
 function getSuiteDirFromConfig(root, suiteId) {
@@ -68,7 +73,7 @@ function getSuiteDirFromConfig(root, suiteId) {
 }
 
 export async function main(argv, context = {}) {
-  const { positional, flags, passthrough } = parseArgs(argv);
+  const { positional, flags, multiFlags, passthrough } = parseArgs(argv);
   const [command, ...rest] = positional;
   const root = flags.root ? normalizeLocalPath(flags.root) : (context.root || defaultRoot());
 
@@ -109,9 +114,16 @@ export async function main(argv, context = {}) {
 
   const {
     bootstrap, doctor, drainGates, exportGates, gc, ledger, listGates, promote, reconcile, reconcileUnlocked, releaseGates,
-    resolveBootstrapParams, rollbackSuite, runSupervisor, selfCheck, sendSupervisorCommand,
+    resolveBootstrapParams, rollbackSuite, runInteractiveInit, runSupervisor, selfCheck, sendSupervisorCommand,
     startResidentApp, startSupervisor, status, uninstall,
   } = await loadManager();
+
+  if (command === 'init') {
+    const result = await runInteractiveInit({ root, flags, multiFlags });
+    console.log(JSON.stringify(result));
+    if (result.event === 'init-cancelled') process.exitCode = 1;
+    return;
+  }
 
   if (command === 'bootstrap') {
     // Env vars may supply optional bootstrap parameters ONLY here during bootstrap execution.
@@ -298,7 +310,7 @@ export async function main(argv, context = {}) {
     return;
   }
 
-  throw new Error('Commands: bootstrap | check | reconcile | gc | gate | rollback | doctor | supervisor | start-supervisor | service | status | self-check | promote | suite-cmd | run-app | serve-app | start-app | uninstall');
+  throw new Error('Commands: init | bootstrap | check | reconcile | gc | gate | rollback | doctor | supervisor | start-supervisor | service | status | self-check | promote | suite-cmd | run-app | serve-app | start-app | uninstall');
 }
 
 const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(normalizeLocalPath(process.argv[1])).href;

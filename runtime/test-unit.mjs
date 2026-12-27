@@ -8,9 +8,10 @@ import v8 from 'node:v8';
 import vm from 'node:vm';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
 import {
-  RUNTIME_FILES, buildWindowsTaskXml, drainGates, exportGates, ledger as readLedgerFromManager,
-  promote, reconcile, shouldAllowCommittedServiceLaunch, status, sweepSupersededServicePeers,
-  syncSharedPeerBin, validateConfig,
+  RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, drainGates, exportGates,
+  formatInitConfirmationSummary, ledger as readLedgerFromManager, parseSuiteFlagEntry,
+  promote, reconcile, runInteractiveInit, shouldAllowCommittedServiceLaunch, status,
+  suggestDefaultMachineId, sweepSupersededServicePeers, syncSharedPeerBin, validateConfig,
 } from './manager.mjs';
 import {
   launchdLabel, launchdPlistPath, queryLaunchdAgent, querySystemdUserService,
@@ -1062,5 +1063,109 @@ describe('switchframe pure unit contracts', () => {
     assert.deepEqual(sw2.reaped.map(r => r.pid), [10011]);
     assert.ok(sw2.cleaned.includes('gateway-connector-gen10.drain'));
     assert.equal(alive.has(10012), true, 'Active winner peer must never be killed');
+  });
+
+  test('Interactive cold-README init derives config, requires confirmation, and supports non-interactive flags', async () => {
+    const normalHint = suggestDefaultMachineId('Workstation-Alpha');
+    assert.equal(normalHint.suggested, 'workstation-alpha');
+    assert.equal(normalHint.isOpaqueHostname, false);
+
+    const opaqueHint = suggestDefaultMachineId('CPC-abcde-12345');
+    assert.equal(opaqueHint.isOpaqueHostname, true);
+
+    const parsedBare = parseSuiteFlagEntry('https://github.com/example/extra-harness.git');
+    assert.deepEqual(parsedBare, {
+      id: 'extra-harness',
+      repo: 'https://github.com/example/extra-harness.git',
+      branch: 'main',
+    });
+    const parsedExplicit = parseSuiteFlagEntry('custom=https://github.com/example/repo@release');
+    assert.deepEqual(parsedExplicit, {
+      id: 'custom',
+      repo: 'https://github.com/example/repo',
+      branch: 'release',
+    });
+    assert.throws(() => parseSuiteFlagEntry('bad id=https://github.com/example/repo'), /Invalid|valid suite ID/u);
+
+    const cfg = buildInteractiveInitConfig({
+      machineId: 'devbox-1',
+      knowledgeRepo: 'https://github.com/example/knowledge',
+      knowledgeFile: 'config/aperture/loadout.json',
+      suites: ['https://github.com/example/extra-harness'],
+      syncRoot: join(workDir, 'sync-init'),
+    });
+    assert.equal(cfg.loadout.machineId, 'devbox-1');
+    assert.equal(cfg.loadout.source.repo, 'https://github.com/example/knowledge');
+    assert.ok(cfg.suites['aperture-harness']);
+    assert.ok(cfg.suites['extra-harness']);
+    assert.equal(cfg.syncRoot, join(workDir, 'sync-init'));
+
+    const summary = formatInitConfirmationSummary({
+      config: cfg,
+      root: join(workDir, 'sf-init-root'),
+      machineId: 'devbox-1',
+    });
+    assert.match(summary, /Machine ID:\s+devbox-1/);
+    assert.match(summary, /extra-harness/);
+    assert.match(summary, /https:\/\/github\.com\/example\/knowledge/);
+
+    // Declining confirmation aborts cleanly and NEVER invokes bootstrapFn.
+    let called = 0;
+    const answersDecline = ['devbox-1', 'https://github.com/example/knowledge', '', '', 'none', 'n'];
+    const outDecline = [];
+    const declined = await runInteractiveInit({
+      root: join(workDir, 'sf-init-decline'),
+      osHostname: 'CPC-opaque-99',
+      env: {},
+      promptFn: async () => answersDecline.shift() ?? '',
+      writeOut: t => outDecline.push(t),
+      bootstrapFn: async () => { called++; return { event: 'bootstrapped' }; },
+    });
+    assert.equal(declined.event, 'init-cancelled');
+    assert.equal(declined.confirmed, false);
+    assert.equal(called, 0);
+    assert.ok(outDecline.some(line => line.includes('Final Confirmation Summary')));
+
+    // Confirming ('y') writes a validated temp config, invokes bootstrapFn, and cleans up temp config.
+    let seenConfigPath = null;
+    let seenConfigObj = null;
+    const answersAccept = ['', 'https://github.com/example/knowledge', 'custom/loadout.json', 'https://github.com/example/team-suite', 'none', 'y'];
+    const accepted = await runInteractiveInit({
+      root: join(workDir, 'sf-init-accept'),
+      osHostname: 'laptop-7',
+      env: {},
+      promptFn: async () => answersAccept.shift() ?? '',
+      writeOut: () => {},
+      bootstrapFn: async (cfgPath, rootDir, opts) => {
+        seenConfigPath = cfgPath;
+        seenConfigObj = readJson(cfgPath, 65536);
+        assert.equal(rootDir, join(workDir, 'sf-init-accept'));
+        assert.equal(opts.registerSchedule, true);
+        return { event: 'bootstrapped', root: rootDir };
+      },
+    });
+    assert.equal(accepted.event, 'init-complete');
+    assert.equal(accepted.confirmed, true);
+    assert.equal(seenConfigObj.loadout.machineId, 'laptop-7');
+    assert.equal(seenConfigObj.loadout.source.file, 'custom/loadout.json');
+    assert.ok(seenConfigObj.suites['team-suite']);
+    assert.equal(existsSync(seenConfigPath), false, 'Temp init config must be removed after bootstrap');
+
+    // Dry-run renders summary without touching bootstrapFn.
+    const dry = await runInteractiveInit({
+      root: join(workDir, 'sf-init-dry'),
+      flags: { machine: 'box-dry', 'knowledge-repo': 'https://github.com/example/k', 'dry-run': true, yes: true },
+      env: {},
+      writeOut: () => {},
+      bootstrapFn: async () => { throw new Error('dry-run must not call bootstrapFn'); },
+    });
+    assert.equal(dry.event, 'init-dry-run');
+    assert.equal(dry.machineId, 'box-dry');
+
+    // Non-TTY without --yes fails closed.
+    await assert.rejects(
+      () => runInteractiveInit({ root: join(workDir, 'sf-init-notty'), isTTY: false, env: {} }),
+      /requires a terminal \(TTY\)/u,
+    );
   });
 });
