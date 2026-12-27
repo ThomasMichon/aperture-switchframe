@@ -4733,10 +4733,25 @@ export function buildInteractiveInitConfig({
   configPollMinutes = 30,
   taskName = 'Aperture-Switchframe-Supervisor',
 } = {}) {
+  const normalizeRepoRef = raw => {
+    const v = validateRepoUrl(raw);
+    return v.includes('://') ? v : normalizeLocalPath(v);
+  };
   const cleanMachine = typeof machineId === 'string' ? machineId.trim().toLowerCase() : '';
   if (!cleanMachine || !INIT_MACHINE_ID_RE.test(cleanMachine)) {
     throw new Error(`Invalid canonical machine name: "${machineId}" (expected lowercase alphanumeric, ., _, or -)`);
   }
+
+  const registerSuite = (targetMap, parsed, kindLabel) => {
+    if (Object.prototype.hasOwnProperty.call(targetMap, parsed.id)) {
+      const existing = targetMap[parsed.id];
+      if (existing.repo !== parsed.repo || existing.branch !== parsed.branch) {
+        throw new Error(`Conflicting ${kindLabel} binding for "${parsed.id}": already bound to ${existing.repo}@${existing.branch}`);
+      }
+      return;
+    }
+    targetMap[parsed.id] = { mode: 'git-main', repo: parsed.repo, branch: parsed.branch };
+  };
 
   const suiteMap = {};
   if (includeDefaultSuite) {
@@ -4749,28 +4764,24 @@ export function buildInteractiveInitConfig({
   for (const item of (Array.isArray(suites) ? suites : [])) {
     const parsed = typeof item === 'string' ? parseSuiteFlagEntry(item) : {
       id: String(item.id || '').trim().toLowerCase(),
-      repo: validateRepoUrl(item.repo),
+      repo: normalizeRepoRef(item.repo),
       branch: validateBranch(item.branch || 'main'),
     };
     if (!SUITE_ID_RE.test(parsed.id)) throw new Error(`Invalid suite ID: "${parsed.id}"`);
-    suiteMap[parsed.id] = { mode: 'git-main', repo: parsed.repo, branch: parsed.branch };
+    registerSuite(suiteMap, parsed, 'suite');
   }
 
   const allowedSuiteMap = {};
   for (const item of (Array.isArray(allowedSuites) ? allowedSuites : [])) {
     const parsed = typeof item === 'string' ? parseSuiteFlagEntry(item) : {
       id: String(item.id || '').trim().toLowerCase(),
-      repo: validateRepoUrl(item.repo),
+      repo: normalizeRepoRef(item.repo),
       branch: validateBranch(item.branch || 'main'),
     };
     if (!SUITE_ID_RE.test(parsed.id)) throw new Error(`Invalid allowed suite ID: "${parsed.id}"`);
-    allowedSuiteMap[parsed.id] = { mode: 'git-main', repo: parsed.repo, branch: parsed.branch };
+    registerSuite(allowedSuiteMap, parsed, 'allowed-suite');
   }
 
-  const normalizeRepoRef = raw => {
-    const v = validateRepoUrl(raw);
-    return v.includes('://') ? v : normalizeLocalPath(v);
-  };
   const cleanKnowledgeRepo = typeof knowledgeRepo === 'string' && knowledgeRepo.trim()
     ? normalizeRepoRef(knowledgeRepo.trim())
     : null;
@@ -4881,9 +4892,10 @@ export async function runInteractiveInit({
   const root = normalizeLocalPath(rootInput);
   const autoConfirm = Boolean(flags.yes || flags.y);
   const dryRun = Boolean(flags['dry-run']);
+  const nonInteractive = autoConfirm || (dryRun && !promptFn && !isTTY);
   const registerSchedule = !flags['no-schedule'];
-  const allowUac = !flags['no-uac'];
   const attended = !autoConfirm && !flags.unattended && Boolean(isTTY || promptFn);
+  const allowUac = !flags['no-uac'] && attended;
 
   let rl = null;
   const ask = async question => {
@@ -4900,7 +4912,7 @@ export async function runInteractiveInit({
     const hint = suggestDefaultMachineId(osHostname);
     let machineId = typeof flags.machine === 'string' && flags.machine.trim() ? flags.machine.trim().toLowerCase() : '';
     if (!machineId) {
-      if (autoConfirm) {
+      if (nonInteractive) {
         machineId = hint.suggested;
       } else if (hint.isOpaqueHostname) {
         const answer = (await ask(
@@ -4925,7 +4937,7 @@ export async function runInteractiveInit({
       ? flags['knowledge-file'].trim()
       : 'config/aperture/loadout.json';
 
-    if (knowledgeRepo === null && !autoConfirm) {
+    if (knowledgeRepo === null && !nonInteractive) {
       const answer = (await ask('Target knowledge / loadout repository URL (optional, press Enter to skip): ')).trim();
       knowledgeRepo = answer || '';
       if (knowledgeRepo && typeof flags['knowledge-file'] !== 'string') {
@@ -4945,7 +4957,7 @@ export async function runInteractiveInit({
         if (part.trim()) rawSuites.push(part.trim());
       }
     }
-    if (rawSuites.length === 0 && !autoConfirm) {
+    if (rawSuites.length === 0 && !nonInteractive) {
       const answer = (await ask('Additional baseline suite repository URLs (comma-separated, Enter for default only): ')).trim();
       if (answer) {
         for (const part of answer.split(',')) {
@@ -4963,7 +4975,7 @@ export async function runInteractiveInit({
         if (part.trim()) rawAllowedSuites.push(part.trim());
       }
     }
-    if (knowledgeRepo && rawAllowedSuites.length === 0 && !autoConfirm) {
+    if (knowledgeRepo && rawAllowedSuites.length === 0 && !nonInteractive) {
       const answer = (await ask('Loadout-allowed suite repository URLs (optional, comma-separated, Enter to skip): ')).trim();
       if (answer) {
         for (const part of answer.split(',')) {
@@ -4980,7 +4992,7 @@ export async function runInteractiveInit({
     } else if (typeof flags['sync-root'] === 'string') {
       const trimmed = flags['sync-root'].trim();
       syncRoot = trimmed.toLowerCase() === 'none' ? false : (trimmed || null);
-    } else if (!autoConfirm) {
+    } else if (!nonInteractive) {
       const defLabel = detected.path || 'none';
       const answer = (await ask(`Trusted sync root folder [${defLabel}] (type "none" to disable): `)).trim();
       if (!answer) syncRoot = detected.path || null;
@@ -5024,6 +5036,12 @@ export async function runInteractiveInit({
       if (!/^y(?:es)?$/iu.test(confirmAns)) {
         return { event: 'init-cancelled', confirmed: false, machineId, root, config };
       }
+    }
+
+    // Release stdin readline before handing the terminal to bootstrap/Git credential prompts.
+    if (rl) {
+      rl.close();
+      rl = null;
     }
 
     const tmpDir = mkdtempSync(join(tmpdir(), 'switchframe-init-'));

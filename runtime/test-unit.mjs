@@ -1193,19 +1193,41 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(seenConfigObj.syncRoot, false);
     assert.equal(existsSync(seenConfigPath), false, 'Temp init config must be removed after bootstrap');
 
-    // Scripted --yes run passes attended:false to bootstrap so unattended onboarding never blocks on prompts/UAC.
-    let autoAttended = null;
+    // Conflicting duplicate suite IDs are rejected rather than silently overwritten.
+    assert.throws(
+      () => buildInteractiveInitConfig({
+        machineId: 'devbox-1',
+        suites: ['aperture-harness=https://github.com/example/other-repo'],
+      }),
+      /Conflicting suite binding/u,
+    );
+
+    // Scripted --yes run passes attended:false AND allowUac:false so unattended onboarding never blocks on prompts/UAC.
+    let autoOpts = null;
     await runInteractiveInit({
       root: join(workDir, 'sf-init-auto'),
       flags: { machine: 'box-auto', 'knowledge-repo': 'https://github.com/example/k', 'allowed-suite': 'opt=https://github.com/example/opt@feat/one', 'sync-root': 'none', yes: true },
       env: {},
       writeOut: () => {},
       bootstrapFn: async (_cfgPath, _rootDir, opts) => {
-        autoAttended = opts.attended;
+        autoOpts = opts;
         return { event: 'bootstrapped' };
       },
     });
-    assert.equal(autoAttended, false);
+    assert.equal(autoOpts.attended, false);
+    assert.equal(autoOpts.allowUac, false);
+
+    // Non-TTY --dry-run without --yes succeeds using optional defaults and never calls bootstrapFn.
+    const dryNoTty = await runInteractiveInit({
+      root: join(workDir, 'sf-init-dry-notty'),
+      flags: { machine: 'box-dry-notty', 'dry-run': true },
+      isTTY: false,
+      env: {},
+      writeOut: () => {},
+      bootstrapFn: async () => { throw new Error('dry-run must not call bootstrapFn'); },
+    });
+    assert.equal(dryNoTty.event, 'init-dry-run');
+    assert.equal(dryNoTty.machineId, 'box-dry-notty');
 
     // Dry-run renders summary without touching bootstrapFn.
     const dry = await runInteractiveInit({
