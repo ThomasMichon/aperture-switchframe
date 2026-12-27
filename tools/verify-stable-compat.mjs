@@ -178,7 +178,7 @@ function pushCommitToBare(repoDir, bareDir, commit, branch = 'stable') {
   git(repoDir, ['push', '--force', bareDir, `${commit}:refs/heads/${branch}`]);
 }
 
-function commitMockSuiteVersion({ promoterCli, suiteBareDir, suiteWorkDir, env, versionTag, extraSetting }) {
+function commitMockSuiteVersion({ promoterCli, suiteBareDir, suiteWorkDir, env, versionTag, extraSetting, gates = [] }) {
   const draftDir = join(suiteWorkDir, `draft-${versionTag}`);
   const promotedDir = join(suiteWorkDir, `promoted-${versionTag}`);
   rmSync(draftDir, { recursive: true, force: true });
@@ -199,8 +199,11 @@ function commitMockSuiteVersion({ promoterCli, suiteBareDir, suiteWorkDir, env, 
     rootCommand: 'compat',
     manifestDir: 'manifest',
     configDefaults: {
-      demo: { channel: 'stable', suiteVersion: versionTag, ...extraSetting },
+      demo: {
+        settings: { channel: 'stable', suiteVersion: versionTag, ...extraSetting },
+      },
     },
+    ...(gates.length ? { gates } : {}),
     resources: {
       stateDirs: [{ id: 'compat-cache', path: 'compat-cache', class: 'cache' }],
     },
@@ -282,11 +285,33 @@ export function runCompatibilityGate(opts) {
 
     writeFileSync(join(loadoutDir, 'loadout.json'), JSON.stringify({
       format: 1,
-      machines: { 'compat-host': { suites: [] } },
-      configOverrides: { demo: { overrideMarker: 'from-n-minus-1' } },
+      defaults: {
+        apps: {
+          'compat-suite': {
+            demo: { settings: { overrideMarker: 'from-n-minus-1' } },
+          },
+        },
+      },
+      machines: {
+        'compat-host': {
+          suites: [],
+          apps: {
+            'compat-suite': {
+              demo: { settings: { hostMarker: 'compat-host' } },
+            },
+          },
+        },
+      },
     }, null, 2));
 
-    // Phase 1: Seed state at N-1.
+    function readEffectiveDemoSettings() {
+      const ptr = JSON.parse(readFileSync(join(sfRoot, 'loadout', 'current.json'), 'utf8'));
+      const snapPath = ptr.path || join(sfRoot, 'loadout', 'v', ptr.snapshotHash, 'effective-loadout.json');
+      const snap = JSON.parse(readFileSync(snapPath, 'utf8'));
+      return snap?.apps?.['compat-suite']?.demo?.settings || {};
+    }
+
+    // Phase 1: Seed state at N-1 (with real gate history!).
     pushCommitToBare(opts.repo, productBare, nMinus1, 'stable');
     const suiteV1Sha = commitMockSuiteVersion({
       promoterCli: join(rtNm1, 'cli.mjs'),
@@ -295,6 +320,7 @@ export function runCompatibilityGate(opts) {
       env,
       versionTag: 'v1',
       extraSetting: { step: 1 },
+      gates: [{ id: 'compat-gate-v1', kind: 'disruptive', title: 'Initial compat gate' }],
     });
 
     const seedCfgPath = join(workRoot, 'seed-config.json');
@@ -319,16 +345,24 @@ export function runCompatibilityGate(opts) {
 
     // Reconcile once so active manager transitions from seed snapshot to real git-<N-1> slot.
     runDispatchJson(sfRoot, ['reconcile'], env);
+    // Release v1's initial gate if staged, seeding real completed gate history at N-1!
+    const gatesNm1 = runDispatchJson(sfRoot, ['gate', 'list'], env);
+    if (gatesNm1.pending?.['compat-suite']) {
+      runDispatchJson(sfRoot, ['gate', 'release', '--suite', 'compat-suite', '--gate', 'compat-gate-v1'], env);
+      runDispatchJson(sfRoot, ['reconcile'], env);
+    }
     const curNm1 = JSON.parse(readFileSync(join(sfRoot, 'current-manager.json'), 'utf8'));
     assert.equal(curNm1.version, `git-${nMinus1.slice(0, 12)}`, 'N-1 active manager version mismatch');
     const docNm1 = runDispatchJson(sfRoot, ['doctor'], env);
     assert.equal(docNm1.healthy, true, `N-1 doctor unhealthy: ${JSON.stringify(docNm1.findings)}`);
     const pingV1 = runDispatchJson(sfRoot, ['suite-cmd', '--suite', 'compat-suite', '--', 'ping'], env);
     assert.equal(pingV1.version, 'v1', 'N-1 suite-cmd should execute v1');
+    assert.equal(readEffectiveDemoSettings().overrideMarker, 'from-n-minus-1');
+    assert.equal(readEffectiveDemoSettings().suiteVersion, 'v1');
     assert.ok(existsSync(join(sfRoot, 'applied-ledger.json')), 'N-1 must create applied-ledger.json');
     steps.push({ phase: 'seed-N-1', ok: true, managerVersion: curNm1.version, suiteVersion: 'v1', suiteCommit: suiteV1Sha });
 
-    // Phase 2: Upgrade N-1 -> N.
+    // Phase 2: Upgrade N-1 -> N (declaring a sequenced gate on v2).
     pushCommitToBare(opts.repo, productBare, n, 'stable');
     const suiteV2Sha = commitMockSuiteVersion({
       promoterCli: join(rtN, 'cli.mjs'),
@@ -337,6 +371,10 @@ export function runCompatibilityGate(opts) {
       env,
       versionTag: 'v2',
       extraSetting: { step: 2 },
+      gates: [
+        { id: 'compat-gate-v1', kind: 'disruptive', title: 'Initial compat gate' },
+        { id: 'compat-gate-v2', kind: 'disruptive', title: 'Approve v2 upgrade' },
+      ],
     });
     const recN = runDispatchJson(sfRoot, ['reconcile'], env);
     const curN = JSON.parse(readFileSync(join(sfRoot, 'current-manager.json'), 'utf8'));
@@ -345,13 +383,20 @@ export function runCompatibilityGate(opts) {
     if (nMinus1 !== n) {
       assert.equal(recN.manager?.event, 'updated', `Expected manager updated on N-1 -> N, got ${JSON.stringify(recN.manager)}`);
     }
+    // Verify v2 gate is staged as pending, then release it to activate v2 and persist completed gate history!
+    const gatesN = runDispatchJson(sfRoot, ['gate', 'list'], env);
+    assert.ok(gatesN.pending?.['compat-suite'], 'Expected v2 compat-gate-v2 to be staged pending on N');
+    runDispatchJson(sfRoot, ['gate', 'release', '--suite', 'compat-suite', '--gate', 'compat-gate-v2'], env);
+    runDispatchJson(sfRoot, ['reconcile'], env);
     const docN = runDispatchJson(sfRoot, ['doctor'], env);
     assert.equal(docN.healthy, true, `N doctor unhealthy: ${JSON.stringify(docN.findings)}`);
     const pingV2 = runDispatchJson(sfRoot, ['suite-cmd', '--suite', 'compat-suite', '--', 'ping'], env);
     assert.equal(pingV2.version, 'v2', 'N suite-cmd should execute v2');
+    assert.equal(readEffectiveDemoSettings().overrideMarker, 'from-n-minus-1');
+    assert.equal(readEffectiveDemoSettings().suiteVersion, 'v2');
     steps.push({ phase: 'upgrade-N-1-to-N', ok: true, managerVersion: curN.version, suiteVersion: 'v2', suiteCommit: suiteV2Sha });
 
-    // Phase 3: Upgrade N -> N+1 (incoming candidate).
+    // Phase 3: Upgrade N -> N+1 (incoming candidate, with a new v3 gate drained via gate export/drain!).
     pushCommitToBare(opts.repo, productBare, nPlus1, 'stable');
     const suiteV3Sha = commitMockSuiteVersion({
       promoterCli: join(rtNp1, 'cli.mjs'),
@@ -360,6 +405,11 @@ export function runCompatibilityGate(opts) {
       env,
       versionTag: 'v3',
       extraSetting: { step: 3 },
+      gates: [
+        { id: 'compat-gate-v1', kind: 'disruptive', title: 'Initial compat gate' },
+        { id: 'compat-gate-v2', kind: 'disruptive', title: 'Approve v2 upgrade' },
+        { id: 'compat-gate-v3', kind: 'disruptive', title: 'Approve v3 upgrade' },
+      ],
     });
     const recNp1 = runDispatchJson(sfRoot, ['reconcile'], env);
     const curNp1 = JSON.parse(readFileSync(join(sfRoot, 'current-manager.json'), 'utf8'));
@@ -369,21 +419,30 @@ export function runCompatibilityGate(opts) {
       assert.equal(recNp1.manager?.event, 'updated', `Expected manager updated on N -> N+1, got ${JSON.stringify(recNp1.manager)}`);
       assert.equal(curNp1.previousVersion, `git-${n.slice(0, 12)}`, 'N+1 must record N as previousVersion');
     }
+    const gateExpNp1 = runDispatchJson(sfRoot, ['gate', 'export'], env);
+    assert.equal(gateExpNp1.schemaVersion, 1);
+    assert.equal(gateExpNp1.pendingCount, 1, 'Expected v3 gate pending before drain on N+1');
+    assert.equal(gateExpNp1.items[0].gateId, 'compat-gate-v3');
+    const drainedNp1 = runDispatchJson(sfRoot, ['gate', 'drain', '--plan-hash', gateExpNp1.planHash], env);
+    assert.equal(drainedNp1.event, 'drained');
+    runDispatchJson(sfRoot, ['reconcile'], env);
+
     const stNp1 = runDispatchJson(sfRoot, ['status'], env);
     assert.equal(stNp1.manager?.activeVersion, `git-${nPlus1.slice(0, 12)}`);
     assert.equal(stNp1.health?.overall, 'healthy', `Expected N+1 health.overall=healthy, got ${JSON.stringify(stNp1.health)}`);
     assert.equal(stNp1.health?.manager?.track, 'stable');
-    assert.equal(stNp1.health?.manager?.rollbackReady, n !== nPlus1, 'Default GC must retain N slot for manager rollback');
-    assert.equal(stNp1.health?.suites?.['compat-suite']?.rollbackReady, true, 'Default GC must retain v2 slot for suite rollback');
+    assert.equal(stNp1.health?.manager?.rollbackReady, n !== nPlus1, 'Default GC must retain verified N slot for manager rollback');
+    assert.equal(stNp1.health?.suites?.['compat-suite']?.rollbackReady, true, 'Default GC must retain verified v2 slot for suite rollback');
 
     const docNp1 = runDispatchJson(sfRoot, ['doctor'], env);
     assert.equal(docNp1.healthy, true, `N+1 doctor unhealthy: ${JSON.stringify(docNp1.findings)}`);
-    const gateExpNp1 = runDispatchJson(sfRoot, ['gate', 'export'], env);
-    assert.equal(gateExpNp1.schemaVersion, 1);
     const ledgerNp1 = runDispatchJson(sfRoot, ['ledger'], env);
     assert.equal(ledgerNp1.schemaVersion, 1);
     const pingV3 = runDispatchJson(sfRoot, ['suite-cmd', '--suite', 'compat-suite', '--', 'ping'], env);
     assert.equal(pingV3.version, 'v3', 'N+1 suite-cmd should execute v3');
+    assert.equal(readEffectiveDemoSettings().overrideMarker, 'from-n-minus-1');
+    assert.equal(readEffectiveDemoSettings().hostMarker, 'compat-host');
+    assert.equal(readEffectiveDemoSettings().suiteVersion, 'v3');
 
     // Verify N+1 suite rollback v3 -> v2 and re-reconcile back to v3.
     const suiteRbNp1 = runDispatchJson(sfRoot, ['rollback', '--suite', 'compat-suite'], env);
@@ -413,12 +472,16 @@ export function runCompatibilityGate(opts) {
     assert.equal(docBackN.healthy, true, `N doctor unhealthy after rollback from N+1: ${JSON.stringify(docBackN.findings)}`);
     const ledgerBackN = runDispatchJson(sfRoot, ['ledger'], env);
     assert.equal(ledgerBackN.schemaVersion, 1);
-    runDispatchJson(sfRoot, ['gate', 'list'], env);
+    const gatesBackN = runDispatchJson(sfRoot, ['gate', 'list'], env);
+    assert.ok(gatesBackN.completed?.['compat-suite:compat-gate-v2'], 'Completed gate history from N must survive N+1 -> N rollback');
+    assert.ok(gatesBackN.completed?.['compat-suite:compat-gate-v3'], 'Completed gate history from N+1 must survive rollback cleanly');
 
     const suiteRbBackN = runDispatchJson(sfRoot, ['rollback', '--suite', 'compat-suite'], env);
     assert.equal(suiteRbBackN.event, 'rolled-back');
     const pingBackV2 = runDispatchJson(sfRoot, ['suite-cmd', '--suite', 'compat-suite', '--', 'ping'], env);
     assert.equal(pingBackV2.version, 'v2', 'N must execute v2 cleanly after suite rollback');
+    assert.equal(readEffectiveDemoSettings().overrideMarker, 'from-n-minus-1');
+    assert.equal(readEffectiveDemoSettings().suiteVersion, 'v2');
 
     const recBackN = runDispatchJson(sfRoot, ['reconcile'], env);
     assert.notEqual(recBackN.manager?.event, 'rejected', `N reconcile rejected manager after rollback: ${JSON.stringify(recBackN.manager)}`);

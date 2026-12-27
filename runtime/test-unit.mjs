@@ -1364,7 +1364,10 @@ describe('switchframe pure unit contracts', () => {
       suites: { demo: { mode: 'git-main', repo: 'https://github.com/example/demo.git', branch: 'stable' } },
     });
     writeJson(join(rRoot, 'current-manager.json'), {
-      version: 'git-222222222222', commit: null, slotPath: vCur, previousVersion: 'git-111111111111', selectedAt: new Date().toISOString(),
+      schemaVersion: 1,
+      version: 'git-222222222222', commit: null, slotPath: vCur, previousVersion: 'git-111111111111',
+      futurePointerMeta: { canary: true },
+      selectedAt: new Date().toISOString(),
     });
 
     const rb = rollbackManager(rRoot, { selfCheckFn: (_slot, root) => selfCheck(root) });
@@ -1372,11 +1375,36 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(rb.scope, 'manager');
     assert.equal(rb.previousVersion, 'git-222222222222');
     assert.equal(rb.version, 'git-111111111111');
-    assert.equal(readJson(join(rRoot, 'current-manager.json')).version, 'git-111111111111');
+    const afterRb = readJson(join(rRoot, 'current-manager.json'));
+    assert.equal(afterRb.version, 'git-111111111111');
+    assert.equal(afterRb.schemaVersion, 1);
+    assert.deepEqual(afterRb.futurePointerMeta, { canary: true }, 'Unknown N+1 pointer fields must survive rollback');
 
-    // Tampered target slot is rejected before flipping current-manager.json!
+    // Retrying explicit rollback to the already-active slot is repeat-safe (unchanged).
+    const retrySame = rollbackManager(rRoot, { targetVersion: 'git-111111111111', selfCheckFn: (_slot, root) => selfCheck(root) });
+    assert.equal(retrySame.event, 'unchanged');
+    assert.equal(retrySame.version, 'git-111111111111');
+
+    // Mismatched manifest.version inside target slot is rejected before flipping pointer!
+    const badManifest = readJson(join(vCur, 'manifest.json'));
+    badManifest.version = 'git-wrongversion';
+    writeJson(join(vCur, 'manifest.json'), badManifest);
+    assert.throws(
+      () => rollbackManager(rRoot, { targetVersion: 'git-222222222222', selfCheckFn: (_slot, root) => selfCheck(root) }),
+      /does not match slot/u,
+    );
+    assert.equal(status(rRoot).health.manager.rollbackReady, false, 'Mismatched alternate manager slot must not report rollbackReady');
+
+    // Tampered target slot is rejected before flipping pointer!
+    badManifest.version = 'git-222222222222';
+    writeJson(join(vCur, 'manifest.json'), badManifest);
     writeFileSync(join(vCur, 'cli.mjs'), '// tampered\n');
     assert.throws(() => rollbackManager(rRoot, { targetVersion: 'git-222222222222', selfCheckFn: (_slot, root) => selfCheck(root) }), /mismatch|tampered|Invalid|digest/iu);
+    assert.equal(status(rRoot).health.manager.rollbackReady, false, 'Tampered alternate manager slot must not report rollbackReady');
     assert.equal(readJson(join(rRoot, 'current-manager.json')).version, 'git-111111111111');
+
+    // Unsupported pointer schemaVersion fails closed before selection!
+    writeJson(join(rRoot, 'current-manager.json'), { ...afterRb, schemaVersion: 2 });
+    assert.throws(() => rollbackManager(rRoot, { selfCheckFn: (_slot, root) => selfCheck(root) }), /Unsupported schemaVersion 2/u);
   });
 });

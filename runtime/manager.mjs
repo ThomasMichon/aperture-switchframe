@@ -1605,7 +1605,9 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
     };
 
     // Step 1: Product self-update (skipped during local-only file-watcher events)
+    let managerAttempted = false;
     if (cfg.product && !skipSelfUpdate && (!localOnly || cfg.product.mode === 'local-folder')) {
+      managerAttempted = true;
       try {
         const prod = resolveProductCandidate(root, cfg.product, currentManager, { attended, remediate });
         if (prod && !prod.unchanged && prod.version !== currentManager.version) {
@@ -1910,6 +1912,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
     // Step 2: Reconcile enrolled suites (baseline + APPLIED tracked suites only; never unapproved candidates!)
     const enrolledPolicies = activeSuitePolicies(cfg, appliedState);
     const suiteResults = localOnly && prevState?.suites ? { ...prevState.suites } : {};
+    const attemptedSuites = new Set();
     for (const [id, policy] of Object.entries(enrolledPolicies)) {
       if (onlySuite && id !== onlySuite) {
         if (prevState?.suites?.[id]) suiteResults[id] = prevState.suites[id];
@@ -1917,6 +1920,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       }
       const isLocalSource = ['local-dev', 'local-folder', 'local-pin'].includes(policy.mode);
       if (localOnly && !isLocalSource) continue;
+      attemptedSuites.add(id);
       const suiteDir = resolveSuiteDir(root, id, policy);
       let before = null;
       try { before = readInstalledSuiteSlot(suiteDir); } catch { /* Unverified state is not usable. */ }
@@ -2079,7 +2083,12 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       currentManager,
       prevState,
       managerResult,
+      managerAttempted,
       suiteResults,
+      attemptedSuites,
+      loadoutResult,
+      effectiveLoadoutResult,
+      ledgerResult,
       enrolledPolicies,
       nowIso: now,
     });
@@ -2947,17 +2956,28 @@ function findManagerRollbackTarget(root, currentManager) {
   const activeVersion = currentManager?.version ?? currentManager?.versionId ?? null;
   const slots = listRetainedManagerSlots(root).filter(s => s.version !== activeVersion);
   if (slots.length === 0) return null;
-  if (currentManager?.previousVersion && slots.some(s => s.version === currentManager.previousVersion)) {
-    return slots.find(s => s.version === currentManager.previousVersion).version;
+  const ordered = [];
+  if (currentManager?.previousVersion) {
+    const prev = slots.find(s => s.version === currentManager.previousVersion);
+    if (prev) ordered.push(prev);
   }
-  return slots[0].version;
+  for (const s of slots) {
+    if (!ordered.includes(s)) ordered.push(s);
+  }
+  for (const candidate of ordered) {
+    try {
+      const manifest = verifyManagerSlot(candidate.slotPath);
+      if (manifest.version === candidate.version) return candidate.version;
+    } catch { /* Corrupted or mismatched slot is not rollback-ready. */ }
+  }
+  return null;
 }
 
 function findSuiteRollbackTarget(suiteDir, currentSlotId, gateLedger, suiteId) {
   const pointerPath = join(suiteDir, 'current.json');
   if (!existsSync(pointerPath)) return null;
   let current = null;
-  try { current = readJson(pointerPath, 16384); } catch { return null; }
+  try { current = readVersionedState(pointerPath, { limit: 16384, label: `${suiteId}/current.json` }); } catch { return null; }
   const isV1 = current?.format === 'suite-v1' || current?.slotLayout === 'v';
   const vDir = join(suiteDir, isV1 ? 'v' : 'versions');
   if (!existsSync(vDir)) return null;
@@ -2968,29 +2988,103 @@ function findSuiteRollbackTarget(suiteDir, currentSlotId, gateLedger, suiteId) {
   const activeId = currentSlotId || current?.slotId || (isV1 ? current?.revision?.slice(0, 16) : current?.revision);
   const dirs = readdirSync(vDir, { withFileTypes: true })
     .filter(e => e.isDirectory() && !e.name.startsWith('.') && e.name !== activeId && e.name !== pendingSlotId)
-    .map(e => e.name)
-    .filter(name => (!approvedSet || approvedSet.has(name)));
+    .map(e => ({ name: e.name, full: join(vDir, e.name), mtimeMs: statSync(join(vDir, e.name)).mtimeMs }))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
   if (dirs.length === 0) return null;
-  if (current?.previousSlotId && dirs.includes(current.previousSlotId)) return current.previousSlotId;
-  return dirs[0];
+
+  const ordered = [];
+  if (current?.previousSlotId) {
+    const prev = dirs.find(d => d.name === current.previousSlotId);
+    if (prev) ordered.push(prev);
+  }
+  for (const d of dirs) {
+    if (!ordered.includes(d)) ordered.push(d);
+  }
+
+  for (const cand of ordered) {
+    if (approvedSet && !approvedSet.has(cand.name)) continue;
+    try {
+      const meta = existsSync(join(cand.full, 'metadata.json'))
+        ? readVersionedState(join(cand.full, 'metadata.json'), { limit: 32768, label: `${suiteId}/${cand.name}/metadata.json` })
+        : {};
+      if (isV1) {
+        const sb = readRegular(join(cand.full, 'suite.json'), FILE_LIMIT);
+        const dec = decodeSuiteManifest(sb, (rel, opt) => {
+          const f = resolveContainedPath(cand.full, rel);
+          if (!existsSync(f)) {
+            if (opt) return null;
+            throw new Error(`Missing manifest file: ${rel}`);
+          }
+          return readRegular(f, MANIFEST_LIMIT);
+        });
+        if (unmetGatesForSuite(gateLedger || emptyGateLedger(), suiteId, dec.gates || []).length > 0) continue;
+        const targetSuiteRaw = JSON.parse(sb.toString('utf8'));
+        assertRollbackStateCompatible(current, {
+          stateSchemaVersion: meta.stateSchemaVersion ?? targetSuiteRaw.stateSchemaVersion ?? 1,
+          maxStateSchemaVersion: meta.maxStateSchemaVersion ?? targetSuiteRaw.maxStateSchemaVersion ?? meta.stateSchemaVersion ?? targetSuiteRaw.stateSchemaVersion ?? 1,
+        }, { suiteId });
+        let intact = true;
+        for (const [rel, expectedSha] of Object.entries(dec.slotFiles)) {
+          if (digest(readFileSync(resolveContainedPath(cand.full, rel))) !== expectedSha) {
+            intact = false;
+            break;
+          }
+        }
+        if (!intact) continue;
+      } else {
+        assertRollbackStateCompatible(current, {
+          stateSchemaVersion: meta.stateSchemaVersion ?? 1,
+          maxStateSchemaVersion: meta.maxStateSchemaVersion ?? meta.stateSchemaVersion ?? 1,
+        }, { suiteId });
+        decodeFootprint(readRegular(join(cand.full, 'catalog.json'), CATALOG_LIMIT), cand.full);
+      }
+      return cand.name;
+    } catch { /* Slot ineligible or corrupted. */ }
+  }
+  return null;
 }
 
-function computeReconcileHealth({ root, cfg, currentManager, prevState, managerResult, suiteResults, enrolledPolicies, nowIso }) {
-  const prevHealth = prevState?.health && typeof prevState.health === 'object' ? prevState.health : {};
-  const prevMgr = prevHealth.manager && typeof prevHealth.manager === 'object' ? prevHealth.manager : {};
-  const mgrFailed = managerResult?.event === 'rejected';
-  const mgrConsecutive = mgrFailed ? ((prevMgr.consecutiveFailures || 0) + 1) : 0;
-  const managerHealth = {
-    track: classifyReleaseTrack(cfg.product),
-    branch: cfg.product?.branch ?? null,
-    activeVersion: currentManager?.version ?? null,
-    commit: managerResult?.commit ?? currentManager?.commit ?? null,
-    lastEvent: managerResult?.event ?? 'unchanged',
-    lastSuccessAt: mgrFailed ? (prevMgr.lastSuccessAt ?? null) : nowIso,
-    lastFailureAt: mgrFailed ? nowIso : (prevMgr.lastFailureAt ?? null),
-    consecutiveFailures: mgrConsecutive,
-    lastError: mgrFailed ? (managerResult?.reason || 'unknown manager error') : null,
-  };
+function computeReconcileHealth({
+  root,
+  cfg,
+  currentManager,
+  prevState,
+  managerResult,
+  managerAttempted = false,
+  suiteResults,
+  attemptedSuites = new Set(),
+  loadoutResult = null,
+  effectiveLoadoutResult = null,
+  ledgerResult = null,
+  enrolledPolicies,
+  nowIso,
+}) {
+  const prevHealthRaw = prevState?.health && typeof prevState.health === 'object' ? prevState.health : {};
+  const prevMgr = prevHealthRaw.manager && typeof prevHealthRaw.manager === 'object' ? prevHealthRaw.manager : {};
+  const mgrFailed = managerAttempted && managerResult?.event === 'rejected';
+  const managerHealthPatch = managerAttempted
+    ? {
+        track: classifyReleaseTrack(cfg.product),
+        branch: cfg.product?.branch ?? null,
+        activeVersion: currentManager?.version ?? null,
+        commit: managerResult?.commit ?? currentManager?.commit ?? null,
+        lastEvent: managerResult?.event ?? 'unchanged',
+        lastSuccessAt: mgrFailed ? (prevMgr.lastSuccessAt ?? null) : nowIso,
+        lastFailureAt: mgrFailed ? nowIso : (prevMgr.lastFailureAt ?? null),
+        consecutiveFailures: mgrFailed ? ((prevMgr.consecutiveFailures || 0) + 1) : 0,
+        lastError: mgrFailed ? (managerResult?.reason || 'unknown manager error') : null,
+      }
+    : {
+        track: classifyReleaseTrack(cfg.product),
+        branch: cfg.product?.branch ?? null,
+        activeVersion: currentManager?.version ?? null,
+        commit: currentManager?.commit ?? null,
+        lastEvent: prevMgr.lastEvent ?? managerResult?.event ?? null,
+        lastSuccessAt: prevMgr.lastSuccessAt ?? null,
+        lastFailureAt: prevMgr.lastFailureAt ?? null,
+        consecutiveFailures: prevMgr.consecutiveFailures ?? 0,
+        lastError: prevMgr.lastError ?? null,
+      };
 
   let gateLedger = null;
   try { gateLedger = readGateLedger(root); } catch {}
@@ -2998,47 +3092,71 @@ function computeReconcileHealth({ root, cfg, currentManager, prevState, managerR
   const suitesHealth = {};
   let anySuiteFailed = false;
   for (const [id, policy] of Object.entries(enrolledPolicies || {})) {
+    const wasAttempted = attemptedSuites.has(id);
     const res = suiteResults?.[id] || null;
-    const prevSuite = prevHealth.suites?.[id] && typeof prevHealth.suites[id] === 'object' ? prevHealth.suites[id] : {};
-    const suiteFailed = res?.event === 'rejected';
+    const prevSuite = prevHealthRaw.suites?.[id] && typeof prevHealthRaw.suites[id] === 'object' ? prevHealthRaw.suites[id] : {};
+    const suiteFailed = wasAttempted && res?.event === 'rejected';
     if (suiteFailed) anySuiteFailed = true;
-    const consecutiveFailures = res
+    const consecutiveFailures = wasAttempted
       ? (suiteFailed ? ((prevSuite.consecutiveFailures || 0) + 1) : 0)
-      : (prevSuite.consecutiveFailures || 0);
+      : (prevSuite.consecutiveFailures ?? 0);
     const suiteDir = resolveSuiteDir(root, id, policy);
     let installed = null;
     try { installed = readInstalledSuiteSlot(suiteDir); } catch {}
     const rollbackTargetSlot = findSuiteRollbackTarget(suiteDir, installed?.slotId ?? null, gateLedger, id);
     suitesHealth[id] = {
+      ...prevSuite,
       track: classifyReleaseTrack(policy),
       branch: policy?.branch ?? null,
       generation: installed?.generation ?? null,
       revision: installed?.revision ?? null,
-      lastEvent: res?.event ?? prevSuite.lastEvent ?? null,
-      lastSuccessAt: res ? (suiteFailed ? (prevSuite.lastSuccessAt ?? null) : nowIso) : (prevSuite.lastSuccessAt ?? null),
+      lastEvent: wasAttempted ? (res?.event ?? null) : (prevSuite.lastEvent ?? res?.event ?? null),
+      lastSuccessAt: wasAttempted ? (suiteFailed ? (prevSuite.lastSuccessAt ?? null) : nowIso) : (prevSuite.lastSuccessAt ?? null),
       lastFailureAt: suiteFailed ? nowIso : (prevSuite.lastFailureAt ?? null),
       consecutiveFailures,
-      lastError: res ? (suiteFailed ? (res.reason || 'unknown suite error') : null) : (prevSuite.lastError ?? null),
+      lastError: wasAttempted ? (suiteFailed ? (res?.reason || 'unknown suite error') : null) : (prevSuite.lastError ?? null),
       rollbackReady: Boolean(rollbackTargetSlot),
       rollbackTargetSlot,
       pendingGatesCount: gateLedger?.pending?.[id]?.gates?.length ?? 0,
     };
   }
 
-  const prevRec = prevHealth.reconcile && typeof prevHealth.reconcile === 'object' ? prevHealth.reconcile : {};
-  const reconcileFailed = mgrFailed || anySuiteFailed;
+  const prevRec = prevHealthRaw.reconcile && typeof prevHealthRaw.reconcile === 'object' ? prevHealthRaw.reconcile : {};
+  const loadoutFailed = loadoutResult?.event === 'rejected';
+  const effectiveLoadoutFailed = effectiveLoadoutResult?.event === 'error';
+  const ledgerFailed = ledgerResult?.event === 'ledger-error';
+  const anyAttempted = managerAttempted || attemptedSuites.size > 0 || Boolean(loadoutResult) || Boolean(effectiveLoadoutResult) || Boolean(ledgerResult);
+  const reconcileFailed = mgrFailed || anySuiteFailed || loadoutFailed || effectiveLoadoutFailed || ledgerFailed;
+  const phaseErrors = [];
+  if (loadoutFailed) phaseErrors.push(`loadout: ${loadoutResult.reason || 'rejected'}`);
+  if (effectiveLoadoutFailed) phaseErrors.push(`effective-loadout: ${effectiveLoadoutResult.reason || 'error'}`);
+  if (ledgerFailed) phaseErrors.push(`ledger: ${ledgerResult.reason || 'ledger-error'}`);
   const staleAfterMinutes = Math.max((Number(cfg.cadenceMinutes) || 30) * 3, 60);
-  return {
-    schemaVersion: 1,
-    reconcile: {
-      lastAttemptAt: nowIso,
-      lastSuccessAt: reconcileFailed ? (prevRec.lastSuccessAt ?? null) : nowIso,
-      consecutiveFailures: reconcileFailed ? ((prevRec.consecutiveFailures || 0) + 1) : 0,
-      staleAfterMinutes,
-    },
-    manager: managerHealth,
-    suites: suitesHealth,
-  };
+
+  const reconcilePatch = anyAttempted
+    ? {
+        lastAttemptAt: nowIso,
+        lastSuccessAt: reconcileFailed ? (prevRec.lastSuccessAt ?? null) : nowIso,
+        consecutiveFailures: reconcileFailed ? ((prevRec.consecutiveFailures || 0) + 1) : 0,
+        lastError: phaseErrors.length ? phaseErrors.join('; ') : (reconcileFailed ? (prevRec.lastError ?? null) : null),
+        staleAfterMinutes,
+      }
+    : {
+        lastAttemptAt: prevRec.lastAttemptAt ?? null,
+        lastSuccessAt: prevRec.lastSuccessAt ?? null,
+        consecutiveFailures: prevRec.consecutiveFailures ?? 0,
+        lastError: prevRec.lastError ?? null,
+        staleAfterMinutes,
+      };
+
+  // Preserve unknown N+1 top-level and nested fields while explicitly pruning withdrawn suites.
+  const baseForMerge = { ...prevHealthRaw };
+  delete baseForMerge.suites;
+  const merged = mergeVersionedState(baseForMerge, {
+    reconcile: reconcilePatch,
+    manager: managerHealthPatch,
+  }, { label: 'state.json#health' });
+  return { ...merged, suites: suitesHealth };
 }
 
 function buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolicies, gateLedger, { nowMs = Date.now(), mgrVerified = true } = {}) {
@@ -3109,9 +3227,14 @@ function buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolic
     };
   }
 
+  const reconcileFailures = Number.isSafeInteger(storedRec.consecutiveFailures)
+    ? storedRec.consecutiveFailures
+    : (maxFailures > 0 || lastState?.loadout?.event === 'rejected' || lastState?.effectiveLoadout?.event === 'error' || lastState?.ledger?.event === 'ledger-error' ? 1 : 0);
+  const aggregateFailures = Math.max(maxFailures, reconcileFailures);
+
   let overall = 'healthy';
-  if (!mgrVerified || maxFailures >= 3) overall = 'failing';
-  else if (maxFailures >= 1 || stale || totalPendingGates > 0) overall = 'degraded';
+  if (!mgrVerified || aggregateFailures >= 3) overall = 'failing';
+  else if (aggregateFailures >= 1 || stale || totalPendingGates > 0) overall = 'degraded';
 
   return {
     schemaVersion: 1,
@@ -3123,7 +3246,8 @@ function buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolic
       ageMinutes,
       staleAfterMinutes,
       stale,
-      consecutiveFailures: Number.isSafeInteger(storedRec.consecutiveFailures) ? storedRec.consecutiveFailures : (maxFailures > 0 ? 1 : 0),
+      consecutiveFailures: reconcileFailures,
+      ...(storedRec.lastError ? { lastError: storedRec.lastError } : {}),
     },
     manager,
     suites,
@@ -3131,27 +3255,36 @@ function buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolic
 }
 
 // Atomically roll back the Switchframe manager itself to a retained verified slot.
-// Verifies target slot integrity, runs target `self-check --root <root>` (proving config &
-// ledger schema compatibility), and verifies required feature support before flipping
-// `current-manager.json`.
+// Verifies target slot integrity and manifest version, runs target `self-check --root <root>`
+// (proving config & ledger schema compatibility), verifies required feature support, and
+// preserves versioned pointer extensions via `mergeVersionedState`.
 export function rollbackManager(rootInput, { targetVersion = null, selfCheckFn = null } = {}) {
   const root = normalizeLocalPath(rootInput);
   return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
     const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     recoverPendingReleases(root, cfg);
     assertLedgerCompatible(root);
-    const currentManager = readJson(join(root, 'current-manager.json'), 8192);
+    const pointerPath = join(root, 'current-manager.json');
+    const currentManager = readVersionedState(pointerPath, { limit: 8192, label: 'current-manager.json' });
     const activeVersion = currentManager?.version;
     if (!activeVersion) throw new Error('current-manager.json is missing active version');
+
+    if (targetVersion && targetVersion === activeVersion) {
+      return {
+        event: 'unchanged',
+        scope: 'manager',
+        previousVersion: currentManager.previousVersion ?? null,
+        version: activeVersion,
+        commit: currentManager.commit ?? null,
+        slotPath: currentManager.slotPath,
+      };
+    }
 
     const candidates = listRetainedManagerSlots(root).filter(s => s.version !== activeVersion);
     let chosen = null;
     if (targetVersion) {
       chosen = candidates.find(s => s.version === targetVersion);
       if (!chosen) {
-        if (targetVersion === activeVersion) {
-          throw new Error(`Manager slot "${targetVersion}" is already active`);
-        }
         throw new Error(`Requested manager rollback slot "${targetVersion}" not found in ${join(root, 'versions')}`);
       }
     } else if (currentManager.previousVersion && candidates.some(s => s.version === currentManager.previousVersion)) {
@@ -3163,7 +3296,10 @@ export function rollbackManager(rootInput, { targetVersion = null, selfCheckFn =
       throw new Error(`No alternate verified manager slot available to roll back from ${activeVersion}`);
     }
 
-    verifyManagerSlot(chosen.slotPath);
+    const manifest = verifyManagerSlot(chosen.slotPath);
+    if (manifest.version !== chosen.version) {
+      throw new Error(`Rollback target manager manifest version "${manifest.version}" does not match slot "${chosen.version}"`);
+    }
     let checkInfo = null;
     if (typeof selfCheckFn === 'function') {
       checkInfo = selfCheckFn(chosen.slotPath, root);
@@ -3191,15 +3327,15 @@ export function rollbackManager(rootInput, { targetVersion = null, selfCheckFn =
       throw new Error(`Refusing manager rollback to ${chosen.version}: target manager lacks dynamic-loadout-v1 support while loadout state is active`);
     }
 
-    const nextManager = {
+    const nextManager = mergeVersionedState(currentManager, {
       version: chosen.version,
       commit: chosen.commit ?? null,
       slotPath: chosen.slotPath,
       previousVersion: activeVersion,
       rolledBackFrom: activeVersion,
       selectedAt: new Date().toISOString(),
-    };
-    writeJson(join(root, 'current-manager.json'), nextManager);
+    }, { label: 'current-manager.json' });
+    writeJson(pointerPath, nextManager);
     return {
       event: 'rolled-back',
       scope: 'manager',
