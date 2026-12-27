@@ -25,7 +25,7 @@ node "$tmp/runtime/cli.mjs" init
 For unattended or scripted runs, pass explicit flags and `--yes` (or `--dry-run` to preview the summary without writing):
 
 ```bash
-node runtime/cli.mjs init --machine workstation-1 --knowledge-repo https://github.com/example/knowledge --suite https://github.com/example/my-harness --yes
+node runtime/cli.mjs init --machine workstation-1 --knowledge-repo https://github.com/example/knowledge --suite https://github.com/example/my-harness --allowed-suite opt=https://github.com/example/optional-suite --no-uac --yes
 ```
 
 ## Core capabilities

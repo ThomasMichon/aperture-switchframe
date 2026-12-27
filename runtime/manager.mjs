@@ -158,7 +158,7 @@ function writeAppliedLoadoutState(root, state) {
 function loadoutSourceDigest(source, cfg = null) {
   if (!source) return null;
   if (source.mode === 'sync-folder') {
-    const sr = resolveSyncRoot({ configuredSyncRoot: source.syncRoot || cfg?.syncRoot || null });
+    const sr = resolveSyncRoot({ configuredSyncRoot: source.syncRoot !== undefined ? source.syncRoot : (cfg?.syncRoot ?? null) });
     return digest(Buffer.from(JSON.stringify({ ...source, effectiveSyncRoot: sr.path || null }), 'utf8'));
   }
   return digest(Buffer.from(JSON.stringify(source), 'utf8'));
@@ -653,9 +653,12 @@ export function validateConfig(raw) {
     }
   }
   const registerPath = raw.registerPath === undefined ? undefined : Boolean(raw.registerPath);
-  const syncRoot = typeof raw.syncRoot === 'string' && raw.syncRoot.trim()
-    ? normalizeLocalPath(raw.syncRoot.trim())
-    : undefined;
+  let syncRoot;
+  if (raw.syncRoot === false) {
+    syncRoot = false;
+  } else if (typeof raw.syncRoot === 'string' && raw.syncRoot.trim()) {
+    syncRoot = normalizeLocalPath(raw.syncRoot.trim());
+  }
 
   return {
     format: 1,
@@ -3060,7 +3063,7 @@ export function status(rootInput) {
     taskMode: cfg.taskMode,
     cadenceMinutes: cfg.cadenceMinutes,
     configPollMinutes: cfg.configPollMinutes,
-    syncRoot: resolveSyncRoot({ configuredSyncRoot: cfg.syncRoot || null }),
+    syncRoot: resolveSyncRoot({ configuredSyncRoot: cfg.syncRoot !== undefined ? cfg.syncRoot : null }),
     supervisor,
     manager: {
       activeVersion: currentManager.version,
@@ -4676,17 +4679,31 @@ export function parseSuiteFlagEntry(entry) {
     repoPart = trimmed.slice(eqIdx + 1).trim();
   }
   let branch = 'main';
-  const atIdx = repoPart.lastIndexOf('@');
-  if (atIdx > 0 && !repoPart.slice(atIdx + 1).includes('/') && !repoPart.slice(atIdx + 1).includes(':')) {
-    branch = repoPart.slice(atIdx + 1).trim();
-    repoPart = repoPart.slice(0, atIdx).trim();
+  const schemeIdx = repoPart.indexOf('://');
+  if (schemeIdx !== -1) {
+    // Only split `@<branch>` after the URL authority (`scheme://host/...`) so embedded
+    // `user:pass@host` credentials are never mistaken for a branch suffix and remain rejected
+    // by `validateRepoUrl`, while slash-containing branch names (`@feature/setup`) work cleanly.
+    const pathStart = repoPart.indexOf('/', schemeIdx + 3);
+    const atIdx = pathStart !== -1 ? repoPart.indexOf('@', pathStart + 1) : -1;
+    if (atIdx !== -1 && atIdx < repoPart.length - 1) {
+      branch = repoPart.slice(atIdx + 1).trim();
+      repoPart = repoPart.slice(0, atIdx).trim();
+    }
+  } else if (!existsSync(repoPart)) {
+    // Local checkout path with optional `@<branch>` suffix (when full path does not exist literally).
+    const atIdx = repoPart.lastIndexOf('@');
+    if (atIdx > 0 && atIdx < repoPart.length - 1 && !repoPart.slice(atIdx + 1).includes(':') && !repoPart.slice(atIdx + 1).includes('\\')) {
+      branch = repoPart.slice(atIdx + 1).trim();
+      repoPart = repoPart.slice(0, atIdx).trim();
+    }
   }
   const validatedRepo = validateRepoUrl(repoPart);
   const validatedBranch = validateBranch(branch);
   let suiteId = explicitId;
   if (!suiteId) {
-    const cleanUrl = validatedRepo.replace(/\/+$/u, '').replace(/\.git$/iu, '');
-    const tail = cleanUrl.split('/').pop() || '';
+    const cleanUrl = validatedRepo.replace(/[/\\]+$/u, '').replace(/\.git$/iu, '');
+    const tail = cleanUrl.split(/[/\\]/u).pop() || '';
     suiteId = tail
       .toLowerCase()
       .replace(/[^a-z0-9_-]+/gu, '-')
@@ -4706,6 +4723,7 @@ export function buildInteractiveInitConfig({
   knowledgeBranch = 'main',
   knowledgeFile = 'config/aperture/loadout.json',
   suites = [],
+  allowedSuites = [],
   includeDefaultSuite = true,
   syncRoot = null,
   productRepo = DEFAULT_PRODUCT_REPO,
@@ -4720,7 +4738,7 @@ export function buildInteractiveInitConfig({
   }
 
   const suiteMap = {};
-  if (includeDefaultSuite || !Array.isArray(suites) || suites.length === 0) {
+  if (includeDefaultSuite) {
     suiteMap[DEFAULT_HARNESS_SUITE.id] = {
       mode: 'git-main',
       repo: DEFAULT_HARNESS_SUITE.repo,
@@ -4737,12 +4755,33 @@ export function buildInteractiveInitConfig({
     suiteMap[parsed.id] = { mode: 'git-main', repo: parsed.repo, branch: parsed.branch };
   }
 
+  const allowedSuiteMap = {};
+  for (const item of (Array.isArray(allowedSuites) ? allowedSuites : [])) {
+    const parsed = typeof item === 'string' ? parseSuiteFlagEntry(item) : {
+      id: String(item.id || '').trim().toLowerCase(),
+      repo: validateRepoUrl(item.repo),
+      branch: validateBranch(item.branch || 'main'),
+    };
+    if (!SUITE_ID_RE.test(parsed.id)) throw new Error(`Invalid allowed suite ID: "${parsed.id}"`);
+    allowedSuiteMap[parsed.id] = { mode: 'git-main', repo: parsed.repo, branch: parsed.branch };
+  }
+
   const cleanKnowledgeRepo = typeof knowledgeRepo === 'string' && knowledgeRepo.trim()
     ? validateRepoUrl(knowledgeRepo.trim())
     : null;
+  if (!cleanKnowledgeRepo && Object.keys(allowedSuiteMap).length > 0) {
+    throw new Error('allowedSuites requires a knowledgeRepo loadout source');
+  }
   const cleanKnowledgeFile = typeof knowledgeFile === 'string' && knowledgeFile.trim()
     ? assertSafeRelPath(knowledgeFile.trim())
     : 'config/aperture/loadout.json';
+
+  let syncRootField = {};
+  if (syncRoot === false) {
+    syncRootField = { syncRoot: false };
+  } else if (typeof syncRoot === 'string' && syncRoot.trim()) {
+    syncRootField = { syncRoot: normalizeLocalPath(syncRoot.trim()) };
+  }
 
   const raw = {
     format: 1,
@@ -4761,10 +4800,10 @@ export function buildInteractiveInitConfig({
           branch: validateBranch(knowledgeBranch || 'main'),
           file: cleanKnowledgeFile,
         },
-        allowedSuites: {},
+        allowedSuites: allowedSuiteMap,
       },
     } : {}),
-    ...(typeof syncRoot === 'string' && syncRoot.trim() ? { syncRoot: normalizeLocalPath(syncRoot.trim()) } : {}),
+    ...syncRootField,
     harnessOverlays: {},
     cadenceMinutes,
     configPollMinutes,
@@ -4783,11 +4822,23 @@ export function formatInitConfirmationSummary({
   allowUac = true,
   detectedSyncRoot = null,
 }) {
-  const effectiveSync = config.syncRoot || detectedSyncRoot || null;
+  const syncLine = config.syncRoot === false
+    ? '(disabled)'
+    : (config.syncRoot || detectedSyncRoot || '(none detected)');
   const suiteLines = Object.entries(config.suites || {}).map(([id, pol]) => {
     const loc = pol.repo ? `${pol.repo} (${pol.branch || 'main'})` : (pol.folder || pol.mode);
     return `    - ${id}: ${loc}`;
   });
+  const allowedEntries = Object.entries(config.loadout?.allowedSuites || {});
+  const allowedLines = allowedEntries.length > 0
+    ? [
+        '  Loadout-allowed suites:',
+        ...allowedEntries.map(([id, pol]) => {
+          const loc = pol.repo ? `${pol.repo} (${pol.branch || 'main'})` : (pol.folder || pol.mode);
+          return `    - ${id}: ${loc}`;
+        }),
+      ]
+    : [];
   const loadoutLine = config.loadout?.source?.repo
     ? `${config.loadout.source.repo} (${config.loadout.source.branch || 'main'}:${config.loadout.source.file})`
     : '(none — standalone Switchframe + suites)';
@@ -4804,7 +4855,8 @@ export function formatInitConfirmationSummary({
     '  Enrolled suites:',
     ...suiteLines,
     `  Knowledge repo:   ${loadoutLine}`,
-    `  Sync root:        ${effectiveSync || '(none detected)'}`,
+    ...allowedLines,
+    `  Sync root:        ${syncLine}`,
     `  OS Supervisor:    ${schedLine}`,
     '--------------------------------------------------',
   ].join('\n');
@@ -4826,6 +4878,7 @@ export async function runInteractiveInit({
   const dryRun = Boolean(flags['dry-run']);
   const registerSchedule = !flags['no-schedule'];
   const allowUac = !flags['no-uac'];
+  const attended = !autoConfirm && !flags.unattended && Boolean(isTTY || promptFn);
 
   let rl = null;
   const ask = async question => {
@@ -4876,7 +4929,7 @@ export async function runInteractiveInit({
       }
     }
 
-    // 3. Suites (aperture-harness is enrolled by default unless --no-default-suite is set)
+    // 3. Baseline suites & optional loadout-allowed suites
     const includeDefaultSuite = !flags['no-default-suite'];
     const rawSuites = [];
     const flagSuiteList = Array.isArray(multiFlags.suite)
@@ -4888,7 +4941,7 @@ export async function runInteractiveInit({
       }
     }
     if (rawSuites.length === 0 && !autoConfirm) {
-      const answer = (await ask('Additional suite repository URLs (comma-separated, Enter for aperture-harness only): ')).trim();
+      const answer = (await ask('Additional baseline suite repository URLs (comma-separated, Enter for default only): ')).trim();
       if (answer) {
         for (const part of answer.split(',')) {
           if (part.trim()) rawSuites.push(part.trim());
@@ -4896,17 +4949,40 @@ export async function runInteractiveInit({
       }
     }
 
-    // 4. Sync root (auto-detected via OneDrive / configured sync folder)
+    const rawAllowedSuites = [];
+    const flagAllowedList = Array.isArray(multiFlags['allowed-suite'])
+      ? multiFlags['allowed-suite']
+      : (typeof flags['allowed-suite'] === 'string' ? [flags['allowed-suite']] : []);
+    for (const s of flagAllowedList) {
+      for (const part of String(s).split(',')) {
+        if (part.trim()) rawAllowedSuites.push(part.trim());
+      }
+    }
+    if (knowledgeRepo && rawAllowedSuites.length === 0 && !autoConfirm) {
+      const answer = (await ask('Loadout-allowed suite repository URLs (optional, comma-separated, Enter to skip): ')).trim();
+      if (answer) {
+        for (const part of answer.split(',')) {
+          if (part.trim()) rawAllowedSuites.push(part.trim());
+        }
+      }
+    }
+
+    // 4. Sync root (auto-detected via OneDrive / configured sync folder; explicit "none" persists syncRoot: false)
     const detected = resolveSyncRoot({ env });
-    let syncRoot = typeof flags['sync-root'] === 'string' ? flags['sync-root'].trim() : null;
-    if (syncRoot === null && !autoConfirm) {
+    let syncRoot;
+    if (flags['no-sync-root']) {
+      syncRoot = false;
+    } else if (typeof flags['sync-root'] === 'string') {
+      const trimmed = flags['sync-root'].trim();
+      syncRoot = trimmed.toLowerCase() === 'none' ? false : (trimmed || null);
+    } else if (!autoConfirm) {
       const defLabel = detected.path || 'none';
-      const answer = (await ask(`Trusted sync root folder [${defLabel}] (type "none" to skip): `)).trim();
-      if (!answer) syncRoot = detected.path || '';
-      else if (answer.toLowerCase() === 'none') syncRoot = '';
+      const answer = (await ask(`Trusted sync root folder [${defLabel}] (type "none" to disable): `)).trim();
+      if (!answer) syncRoot = detected.path || null;
+      else if (answer.toLowerCase() === 'none') syncRoot = false;
       else syncRoot = answer;
-    } else if (syncRoot === null && autoConfirm) {
-      syncRoot = detected.path || '';
+    } else {
+      syncRoot = detected.path || null;
     }
 
     const config = buildInteractiveInitConfig({
@@ -4915,8 +4991,9 @@ export async function runInteractiveInit({
       knowledgeBranch,
       knowledgeFile,
       suites: rawSuites,
+      allowedSuites: rawAllowedSuites,
       includeDefaultSuite,
-      syncRoot: syncRoot || null,
+      syncRoot,
       productRepo: typeof flags['product-repo'] === 'string' ? flags['product-repo'] : DEFAULT_PRODUCT_REPO,
       productBranch: typeof flags['product-branch'] === 'string' ? flags['product-branch'] : 'main',
     });
@@ -4951,7 +5028,7 @@ export async function runInteractiveInit({
       const result = await bootstrapFn(tmpCfg, root, {
         registerSchedule,
         allowUac,
-        attended: true,
+        attended,
       });
       return { event: 'init-complete', confirmed: true, machineId, root, config, bootstrap: result };
     } finally {
