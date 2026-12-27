@@ -4,8 +4,9 @@ import {
   readFileSync, rmSync, statSync, watch as fsWatch, writeFileSync,
 } from 'node:fs';
 import { createConnection, createServer as createNetServer } from 'node:net';
-import { hostname } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import {
   fetchBranch, fetchCommit, hasCommittedFile, listCommittedTree,
@@ -157,7 +158,7 @@ function writeAppliedLoadoutState(root, state) {
 function loadoutSourceDigest(source, cfg = null) {
   if (!source) return null;
   if (source.mode === 'sync-folder') {
-    const sr = resolveSyncRoot({ configuredSyncRoot: source.syncRoot || cfg?.syncRoot || null });
+    const sr = resolveSyncRoot({ configuredSyncRoot: source.syncRoot !== undefined ? source.syncRoot : (cfg?.syncRoot ?? null) });
     return digest(Buffer.from(JSON.stringify({ ...source, effectiveSyncRoot: sr.path || null }), 'utf8'));
   }
   return digest(Buffer.from(JSON.stringify(source), 'utf8'));
@@ -652,9 +653,12 @@ export function validateConfig(raw) {
     }
   }
   const registerPath = raw.registerPath === undefined ? undefined : Boolean(raw.registerPath);
-  const syncRoot = typeof raw.syncRoot === 'string' && raw.syncRoot.trim()
-    ? normalizeLocalPath(raw.syncRoot.trim())
-    : undefined;
+  let syncRoot;
+  if (raw.syncRoot === false) {
+    syncRoot = false;
+  } else if (typeof raw.syncRoot === 'string' && raw.syncRoot.trim()) {
+    syncRoot = normalizeLocalPath(raw.syncRoot.trim());
+  }
 
   return {
     format: 1,
@@ -1632,8 +1636,18 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
           });
           // Release lock temporarily before handing off to newly active manager? No: pass --inner-handoff
           // or invoke directly without double-locking.
-          const handoff = spawnSync(process.execPath, [join(root, 'bin', 'dispatch.mjs'), 'reconcile', '--skip-self-update', '--unlocked'], {
-            cwd: root, env: cleanEnv, windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
+          const handoffArgs = [
+            join(root, 'bin', 'dispatch.mjs'), 'reconcile', '--skip-self-update', '--unlocked',
+            ...(attended ? ['--attended'] : []),
+          ];
+          const handoff = spawnSync(process.execPath, handoffArgs, {
+            cwd: root,
+            env: cleanEnv,
+            stdio: attended ? ['inherit', 'pipe', 'inherit'] : 'pipe',
+            windowsHide: !attended,
+            shell: false,
+            encoding: 'utf8',
+            timeout: 120_000,
           });
           if (handoff.error || handoff.status !== 0) {
             throw new Error(`Handoff to ${prod.version} failed: ${(handoff.stderr || handoff.error?.message || '').trim()}`);
@@ -1702,7 +1716,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
               rawBytes = readCommittedFile(store, commit, src.file, FILE_LIMIT);
               sourceMeta = { mode: 'git-main', repo: src.repo, branch: src.branch, file: src.file, commit };
             } else if (src.mode === 'sync-folder') {
-              const sr = resolveSyncRoot({ configuredSyncRoot: src.syncRoot || cfg.syncRoot || null });
+              const sr = resolveSyncRoot({ configuredSyncRoot: src.syncRoot !== undefined ? src.syncRoot : (cfg.syncRoot !== undefined ? cfg.syncRoot : null) });
               if (!sr.path || !sr.found) {
                 throw new Error(`Sync-folder loadout root is unavailable (source: ${sr.source || 'none'}, path: ${sr.path || 'unresolved'})`);
               }
@@ -3059,7 +3073,7 @@ export function status(rootInput) {
     taskMode: cfg.taskMode,
     cadenceMinutes: cfg.cadenceMinutes,
     configPollMinutes: cfg.configPollMinutes,
-    syncRoot: resolveSyncRoot({ configuredSyncRoot: cfg.syncRoot || null }),
+    syncRoot: resolveSyncRoot({ configuredSyncRoot: cfg.syncRoot !== undefined ? cfg.syncRoot : null }),
     supervisor,
     manager: {
       activeVersion: currentManager.version,
@@ -4010,7 +4024,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       watchDirs.add(fDir);
       try { watchDirs.add(dirname(resolveContainedPath(fDir, cfg.loadout.source.file))); } catch {}
     } else if (cfg.loadout?.source?.mode === 'sync-folder') {
-      const sr = resolveSyncRoot({ configuredSyncRoot: cfg.loadout.source.syncRoot || cfg.syncRoot || null });
+      const sr = resolveSyncRoot({ configuredSyncRoot: cfg.loadout.source.syncRoot !== undefined ? cfg.loadout.source.syncRoot : (cfg.syncRoot !== undefined ? cfg.syncRoot : null) });
       if (sr.found && sr.path) {
         watchDirs.add(sr.path);
         try { watchDirs.add(dirname(resolveContainedPath(sr.path, cfg.loadout.source.file))); } catch {}
@@ -4202,7 +4216,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         const overlaysOrLoadoutChanged =
           JSON.stringify(nextCfg.harnessOverlays || {}) !== JSON.stringify(activeCfg.harnessOverlays || {})
           || JSON.stringify(nextCfg.loadout || null) !== JSON.stringify(activeCfg.loadout || null)
-          || (nextCfg.syncRoot || null) !== (activeCfg.syncRoot || null);
+          || (nextCfg.syncRoot ?? null) !== (activeCfg.syncRoot ?? null);
         lastConfigHash = nextHash;
         applyConfig(nextCfg, true);
         if (overlaysOrLoadoutChanged) onLocalChange();
@@ -4630,5 +4644,431 @@ export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = f
     }
   }
   return { event: 'uninstalled', root, task: taskResult, removedAppTasks, stoppedPids, filesRemoved: removeFiles, suitesRemoved: suiteDirsToClean };
+}
+
+// --- Interactive Cold-README Bootstrap (`switchframe init`) ---
+// Lets an operator "come in cold" from the GitHub README in a normal shell, answer only the
+// minimal required prompts (canonical machine name, target knowledge/loadout repo, optional extra
+// suites & sync root), review a clear Final Confirmation Summary, and confirm before writing.
+
+export const DEFAULT_PRODUCT_REPO = 'https://github.com/ThomasMichon/aperture-switchframe';
+export const DEFAULT_HARNESS_SUITE = Object.freeze({
+  id: 'aperture-harness',
+  repo: 'https://github.com/ThomasMichon/aperture-harness',
+  branch: 'main',
+});
+const INIT_MACHINE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
+const OPAQUE_HOSTNAME_RE = /^cpc-[a-z0-9]+/iu;
+
+export function suggestDefaultMachineId(osHostname = hostname()) {
+  const raw = String(osHostname || '').trim();
+  const isOpaqueHostname = OPAQUE_HOSTNAME_RE.test(raw);
+  const sanitized = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/gu, '-')
+    .replace(/^[^a-z0-9]+/u, '')
+    .replace(/-+$/u, '')
+    .slice(0, 64);
+  return {
+    suggested: sanitized && INIT_MACHINE_ID_RE.test(sanitized) ? sanitized : 'workstation-1',
+    isOpaqueHostname,
+    rawHostname: raw,
+  };
+}
+
+export function parseSuiteFlagEntry(entry) {
+  if (typeof entry !== 'string' || !entry.trim()) {
+    throw new Error('Suite entry must be a non-empty string (<repoUrl> or <suiteId>=<repoUrl>[@<branch>])');
+  }
+  const trimmed = entry.trim();
+  let explicitId = null;
+  let repoPart = trimmed;
+  const eqIdx = trimmed.indexOf('=');
+  if (eqIdx > 0 && !trimmed.slice(0, eqIdx).includes('://')) {
+    explicitId = trimmed.slice(0, eqIdx).trim().toLowerCase();
+    repoPart = trimmed.slice(eqIdx + 1).trim();
+  }
+  let branch = 'main';
+  const schemeIdx = repoPart.indexOf('://');
+  if (schemeIdx !== -1) {
+    // Only split `@<branch>` after the URL authority (`scheme://host/...`) so embedded
+    // `user:pass@host` credentials are never mistaken for a branch suffix and remain rejected
+    // by `validateRepoUrl`, while slash-containing branch names (`@feature/setup`) work cleanly.
+    const pathStart = repoPart.indexOf('/', schemeIdx + 3);
+    const atIdx = pathStart !== -1 ? repoPart.indexOf('@', pathStart + 1) : -1;
+    if (atIdx !== -1 && atIdx < repoPart.length - 1) {
+      branch = repoPart.slice(atIdx + 1).trim();
+      repoPart = repoPart.slice(0, atIdx).trim();
+    }
+  } else if (!existsSync(repoPart)) {
+    // Local checkout path with optional `@<branch>` suffix (when full path does not exist literally).
+    const atIdx = repoPart.lastIndexOf('@');
+    if (atIdx > 0 && atIdx < repoPart.length - 1 && !repoPart.slice(atIdx + 1).includes(':') && !repoPart.slice(atIdx + 1).includes('\\')) {
+      branch = repoPart.slice(atIdx + 1).trim();
+      repoPart = repoPart.slice(0, atIdx).trim();
+    }
+  }
+  const rawValidatedRepo = validateRepoUrl(repoPart);
+  const validatedRepo = rawValidatedRepo.includes('://') ? rawValidatedRepo : normalizeLocalPath(rawValidatedRepo);
+  const validatedBranch = validateBranch(branch);
+  let suiteId = explicitId;
+  if (!suiteId) {
+    const cleanUrl = validatedRepo.replace(/[/\\]+$/u, '').replace(/\.git$/iu, '');
+    const tail = cleanUrl.split(/[/\\]/u).pop() || '';
+    suiteId = tail
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/gu, '-')
+      .replace(/^[^a-z0-9]+/u, '')
+      .replace(/-+$/u, '')
+      .slice(0, 64);
+  }
+  if (!suiteId || !SUITE_ID_RE.test(suiteId)) {
+    throw new Error(`Could not derive a valid suite ID from "${entry}"; pass <suiteId>=<repoUrl>`);
+  }
+  return { id: suiteId, repo: validatedRepo, branch: validatedBranch };
+}
+
+export function buildInteractiveInitConfig({
+  machineId,
+  knowledgeRepo = null,
+  knowledgeBranch = 'main',
+  knowledgeFile = 'config/aperture/loadout.json',
+  suites = [],
+  allowedSuites = [],
+  includeDefaultSuite = true,
+  syncRoot = null,
+  productRepo = DEFAULT_PRODUCT_REPO,
+  productBranch = 'main',
+  cadenceMinutes = 60,
+  configPollMinutes = 30,
+  taskName = 'Aperture-Switchframe-Supervisor',
+} = {}) {
+  const normalizeRepoRef = raw => {
+    const v = validateRepoUrl(raw);
+    return v.includes('://') ? v : normalizeLocalPath(v);
+  };
+  const cleanMachine = typeof machineId === 'string' ? machineId.trim().toLowerCase() : '';
+  if (!cleanMachine || !INIT_MACHINE_ID_RE.test(cleanMachine)) {
+    throw new Error(`Invalid canonical machine name: "${machineId}" (expected lowercase alphanumeric, ., _, or -)`);
+  }
+
+  const registerSuite = (targetMap, parsed, kindLabel) => {
+    if (Object.prototype.hasOwnProperty.call(targetMap, parsed.id)) {
+      const existing = targetMap[parsed.id];
+      if (existing.repo !== parsed.repo || existing.branch !== parsed.branch) {
+        throw new Error(`Conflicting ${kindLabel} binding for "${parsed.id}": already bound to ${existing.repo}@${existing.branch}`);
+      }
+      return;
+    }
+    targetMap[parsed.id] = { mode: 'git-main', repo: parsed.repo, branch: parsed.branch };
+  };
+
+  const suiteMap = {};
+  if (includeDefaultSuite) {
+    suiteMap[DEFAULT_HARNESS_SUITE.id] = {
+      mode: 'git-main',
+      repo: DEFAULT_HARNESS_SUITE.repo,
+      branch: DEFAULT_HARNESS_SUITE.branch,
+    };
+  }
+  for (const item of (Array.isArray(suites) ? suites : [])) {
+    const parsed = typeof item === 'string' ? parseSuiteFlagEntry(item) : {
+      id: String(item.id || '').trim().toLowerCase(),
+      repo: normalizeRepoRef(item.repo),
+      branch: validateBranch(item.branch || 'main'),
+    };
+    if (!SUITE_ID_RE.test(parsed.id)) throw new Error(`Invalid suite ID: "${parsed.id}"`);
+    registerSuite(suiteMap, parsed, 'suite');
+  }
+
+  const allowedSuiteMap = {};
+  for (const item of (Array.isArray(allowedSuites) ? allowedSuites : [])) {
+    const parsed = typeof item === 'string' ? parseSuiteFlagEntry(item) : {
+      id: String(item.id || '').trim().toLowerCase(),
+      repo: normalizeRepoRef(item.repo),
+      branch: validateBranch(item.branch || 'main'),
+    };
+    if (!SUITE_ID_RE.test(parsed.id)) throw new Error(`Invalid allowed suite ID: "${parsed.id}"`);
+    registerSuite(allowedSuiteMap, parsed, 'allowed-suite');
+  }
+
+  const cleanKnowledgeRepo = typeof knowledgeRepo === 'string' && knowledgeRepo.trim()
+    ? normalizeRepoRef(knowledgeRepo.trim())
+    : null;
+  if (!cleanKnowledgeRepo && Object.keys(allowedSuiteMap).length > 0) {
+    throw new Error('allowedSuites requires a knowledgeRepo loadout source');
+  }
+  const cleanKnowledgeFile = typeof knowledgeFile === 'string' && knowledgeFile.trim()
+    ? assertSafeRelPath(knowledgeFile.trim())
+    : 'config/aperture/loadout.json';
+
+  let syncRootField = {};
+  if (syncRoot === false) {
+    syncRootField = { syncRoot: false };
+  } else if (typeof syncRoot === 'string' && syncRoot.trim()) {
+    syncRootField = { syncRoot: normalizeLocalPath(syncRoot.trim()) };
+  }
+
+  const raw = {
+    format: 1,
+    product: {
+      mode: 'git-main',
+      repo: normalizeRepoRef(productRepo),
+      branch: validateBranch(productBranch),
+    },
+    suites: suiteMap,
+    ...(cleanKnowledgeRepo ? {
+      loadout: {
+        machineId: cleanMachine,
+        source: {
+          mode: 'git-main',
+          repo: cleanKnowledgeRepo,
+          branch: validateBranch(knowledgeBranch || 'main'),
+          file: cleanKnowledgeFile,
+        },
+        allowedSuites: allowedSuiteMap,
+      },
+    } : {}),
+    ...syncRootField,
+    harnessOverlays: {},
+    cadenceMinutes,
+    configPollMinutes,
+    taskName,
+    taskMode: 'supervisor',
+    cache: { autoGc: true },
+  };
+  return validateConfig(raw);
+}
+
+export function formatInitConfirmationSummary({
+  config,
+  root,
+  machineId,
+  registerSchedule = true,
+  allowUac = true,
+  detectedSyncRoot = null,
+}) {
+  const syncLine = config.syncRoot === false
+    ? '(disabled)'
+    : (config.syncRoot || detectedSyncRoot || '(none detected)');
+  const suiteLines = Object.entries(config.suites || {}).map(([id, pol]) => {
+    const loc = pol.repo ? `${pol.repo} (${pol.branch || 'main'})` : (pol.folder || pol.mode);
+    return `    - ${id}: ${loc}`;
+  });
+  const allowedEntries = Object.entries(config.loadout?.allowedSuites || {});
+  const allowedLines = allowedEntries.length > 0
+    ? [
+        '  Loadout-allowed suites:',
+        ...allowedEntries.map(([id, pol]) => {
+          const loc = pol.repo ? `${pol.repo} (${pol.branch || 'main'})` : (pol.folder || pol.mode);
+          return `    - ${id}: ${loc}`;
+        }),
+      ]
+    : [];
+  const loadoutLine = config.loadout?.source?.repo
+    ? `${config.loadout.source.repo} (${config.loadout.source.branch || 'main'}:${config.loadout.source.file})`
+    : '(none — standalone Switchframe + suites)';
+  const schedLine = !registerSchedule
+    ? 'disabled (--no-schedule)'
+    : (allowUac ? 'enabled (OS Supervisor task; at most one limited-task registration prompt on Windows)' : 'enabled (--no-uac)');
+
+  return [
+    'Switchframe Bootstrap — Final Confirmation Summary',
+    '--------------------------------------------------',
+    `  Machine ID:       ${machineId}`,
+    `  Install root:     ${root}`,
+    `  Switchframe repo: ${config.product?.repo || DEFAULT_PRODUCT_REPO} (${config.product?.branch || 'main'})`,
+    '  Enrolled suites:',
+    ...suiteLines,
+    `  Knowledge repo:   ${loadoutLine}`,
+    ...allowedLines,
+    `  Sync root:        ${syncLine}`,
+    `  OS Supervisor:    ${schedLine}`,
+    '--------------------------------------------------',
+  ].join('\n');
+}
+
+export async function runInteractiveInit({
+  root: rootInput = defaultRoot(),
+  flags = {},
+  multiFlags = {},
+  promptFn = null,
+  writeOut = text => process.stderr.write(`${text}\n`),
+  bootstrapFn = bootstrap,
+  osHostname = hostname(),
+  env = process.env,
+  isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY),
+} = {}) {
+  const root = normalizeLocalPath(rootInput);
+  const autoConfirm = Boolean(flags.yes || flags.y);
+  const dryRun = Boolean(flags['dry-run']);
+  const nonInteractive = autoConfirm || (dryRun && !promptFn && !isTTY);
+  const registerSchedule = !flags['no-schedule'];
+  const attended = !autoConfirm && !flags.unattended && Boolean(isTTY || promptFn);
+  const allowUac = !flags['no-uac'] && attended;
+
+  let rl = null;
+  const ask = async question => {
+    if (promptFn) return String((await promptFn(question)) ?? '');
+    if (!isTTY) {
+      throw new Error('Interactive init requires a terminal (TTY). For non-interactive runs, pass --yes --machine <id> [--knowledge-repo <url>].');
+    }
+    if (!rl) rl = createInterface({ input: process.stdin, output: process.stderr });
+    return await rl.question(question);
+  };
+
+  try {
+    // 1. Canonical machine name
+    const hint = suggestDefaultMachineId(osHostname);
+    let machineId = typeof flags.machine === 'string' && flags.machine.trim() ? flags.machine.trim().toLowerCase() : '';
+    if (!machineId) {
+      if (nonInteractive) {
+        machineId = hint.suggested;
+      } else if (hint.isOpaqueHostname) {
+        const answer = (await ask(
+          `Expected canonical machine name (detected opaque hostname "${hint.rawHostname}", e.g. workstation-1): `,
+        )).trim().toLowerCase();
+        machineId = answer;
+      } else {
+        const answer = (await ask(`Expected canonical machine name [${hint.suggested}]: `)).trim().toLowerCase();
+        machineId = answer || hint.suggested;
+      }
+    }
+    if (!machineId || !INIT_MACHINE_ID_RE.test(machineId)) {
+      throw new Error(`Invalid canonical machine name: "${machineId}" (use lowercase letters, digits, ".", "_", or "-")`);
+    }
+
+    // 2. Target knowledge / loadout repository
+    let knowledgeRepo = typeof flags['knowledge-repo'] === 'string' ? flags['knowledge-repo'].trim() : null;
+    let knowledgeBranch = typeof flags['knowledge-branch'] === 'string' && flags['knowledge-branch'].trim()
+      ? flags['knowledge-branch'].trim()
+      : 'main';
+    let knowledgeFile = typeof flags['knowledge-file'] === 'string' && flags['knowledge-file'].trim()
+      ? flags['knowledge-file'].trim()
+      : 'config/aperture/loadout.json';
+
+    if (knowledgeRepo === null && !nonInteractive) {
+      const answer = (await ask('Target knowledge / loadout repository URL (optional, press Enter to skip): ')).trim();
+      knowledgeRepo = answer || '';
+      if (knowledgeRepo && typeof flags['knowledge-file'] !== 'string') {
+        const fileAns = (await ask(`Loadout file path in knowledge repo [${knowledgeFile}]: `)).trim();
+        if (fileAns) knowledgeFile = fileAns;
+      }
+    }
+
+    // 3. Baseline suites & optional loadout-allowed suites
+    const includeDefaultSuite = !flags['no-default-suite'];
+    const rawSuites = [];
+    const flagSuiteList = Array.isArray(multiFlags.suite)
+      ? multiFlags.suite
+      : (typeof flags.suite === 'string' ? [flags.suite] : []);
+    for (const s of flagSuiteList) {
+      for (const part of String(s).split(',')) {
+        if (part.trim()) rawSuites.push(part.trim());
+      }
+    }
+    if (rawSuites.length === 0 && !nonInteractive) {
+      const answer = (await ask('Additional baseline suite repository URLs (comma-separated, Enter for default only): ')).trim();
+      if (answer) {
+        for (const part of answer.split(',')) {
+          if (part.trim()) rawSuites.push(part.trim());
+        }
+      }
+    }
+
+    const rawAllowedSuites = [];
+    const flagAllowedList = Array.isArray(multiFlags['allowed-suite'])
+      ? multiFlags['allowed-suite']
+      : (typeof flags['allowed-suite'] === 'string' ? [flags['allowed-suite']] : []);
+    for (const s of flagAllowedList) {
+      for (const part of String(s).split(',')) {
+        if (part.trim()) rawAllowedSuites.push(part.trim());
+      }
+    }
+    if (knowledgeRepo && rawAllowedSuites.length === 0 && !nonInteractive) {
+      const answer = (await ask('Loadout-allowed suite repository URLs (optional, comma-separated, Enter to skip): ')).trim();
+      if (answer) {
+        for (const part of answer.split(',')) {
+          if (part.trim()) rawAllowedSuites.push(part.trim());
+        }
+      }
+    }
+
+    // 4. Sync root (auto-detected via OneDrive / configured sync folder; explicit "none" persists syncRoot: false)
+    const detected = resolveSyncRoot({ env });
+    let syncRoot;
+    if (flags['no-sync-root']) {
+      syncRoot = false;
+    } else if (typeof flags['sync-root'] === 'string') {
+      const trimmed = flags['sync-root'].trim();
+      syncRoot = trimmed.toLowerCase() === 'none' ? false : (trimmed || null);
+    } else if (!nonInteractive) {
+      const defLabel = detected.path || 'none';
+      const answer = (await ask(`Trusted sync root folder [${defLabel}] (type "none" to disable): `)).trim();
+      if (!answer) syncRoot = detected.path || null;
+      else if (answer.toLowerCase() === 'none') syncRoot = false;
+      else syncRoot = answer;
+    } else {
+      syncRoot = detected.path || null;
+    }
+
+    const config = buildInteractiveInitConfig({
+      machineId,
+      knowledgeRepo: knowledgeRepo || null,
+      knowledgeBranch,
+      knowledgeFile,
+      suites: rawSuites,
+      allowedSuites: rawAllowedSuites,
+      includeDefaultSuite,
+      syncRoot,
+      productRepo: typeof flags['product-repo'] === 'string' ? flags['product-repo'] : DEFAULT_PRODUCT_REPO,
+      productBranch: typeof flags['product-branch'] === 'string' ? flags['product-branch'] : 'main',
+    });
+
+    const summary = formatInitConfirmationSummary({
+      config,
+      root,
+      machineId,
+      registerSchedule,
+      allowUac,
+      detectedSyncRoot: detected.path,
+    });
+    writeOut('');
+    writeOut(summary);
+    writeOut('');
+
+    if (dryRun) {
+      return { event: 'init-dry-run', confirmed: false, machineId, root, config, summary };
+    }
+
+    if (!autoConfirm) {
+      const confirmAns = (await ask('Proceed with Switchframe bootstrap using these details? [y/N]: ')).trim();
+      if (!/^y(?:es)?$/iu.test(confirmAns)) {
+        return { event: 'init-cancelled', confirmed: false, machineId, root, config };
+      }
+    }
+
+    // Release stdin readline before handing the terminal to bootstrap/Git credential prompts.
+    if (rl) {
+      rl.close();
+      rl = null;
+    }
+
+    const tmpDir = mkdtempSync(join(tmpdir(), 'switchframe-init-'));
+    try {
+      const tmpCfg = join(tmpDir, 'config.json');
+      writeJson(tmpCfg, config);
+      const result = await bootstrapFn(tmpCfg, root, {
+        registerSchedule,
+        allowUac,
+        attended,
+      });
+      return { event: 'init-complete', confirmed: true, machineId, root, config, bootstrap: result };
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (rl) rl.close();
+  }
 }
 

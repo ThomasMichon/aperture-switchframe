@@ -41,6 +41,9 @@ export function resolveSyncRoot({
   homeDir = homedir(),
   subPath = join('Apps', 'Aperture'),
 } = {}) {
+  if (configuredSyncRoot === false) {
+    return { found: false, path: null, source: 'disabled' };
+  }
   if (typeof configuredSyncRoot === 'string' && configuredSyncRoot.trim()) {
     const p = normalizeLocalPath(configuredSyncRoot.trim());
     return { found: existsSync(p), path: p, source: 'config' };

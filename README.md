@@ -2,6 +2,34 @@
 
 An independent, reusable auto-installer and local Supervisor that maintains every installable provided by a **suite** — CLI commands, resident services, recurring jobs, and locked prebuilt dependencies — without an agent, administrator runtime privileges, or manual repair loops.
 
+## Quick start — coming in cold from GitHub
+
+On a brand-new machine with **Node.js (v22+)** and **Git** installed, run the interactive bootstrap command directly from a normal (non-elevated) shell. `init` prompts only for your canonical machine name, target knowledge/loadout repository, and optional extra suites or sync folder, prints a **Final Confirmation Summary**, and waits for explicit `y/N` confirmation before writing anything to disk.
+
+### Windows (PowerShell)
+
+```powershell
+$tmp = Join-Path $env:TEMP ("switchframe-init-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+git clone --depth 1 --branch main https://github.com/ThomasMichon/aperture-switchframe $tmp
+try { node (Join-Path $tmp 'runtime\cli.mjs') init } finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+```
+
+### macOS / Linux (bash)
+
+```bash
+(
+  tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT
+  git clone --depth 1 --branch main https://github.com/ThomasMichon/aperture-switchframe "$tmp"
+  node "$tmp/runtime/cli.mjs" init
+)
+```
+
+For unattended or scripted runs, pass explicit flags and `--yes` (or `--dry-run` to preview the summary without writing):
+
+```bash
+node runtime/cli.mjs init --machine workstation-1 --knowledge-repo https://github.com/example/knowledge --suite https://github.com/example/my-harness --allowed-suite opt=https://github.com/example/optional-suite --no-uac --yes
+```
+
 ## Core capabilities
 
 - **Bootstrap once, update silently:** Explicit user-invoked `bootstrap` registers Switchframe once (with an optional one-time Windows UAC prompt solely to register a single non-elevated `RunLevel = Limited`, `InteractiveToken` Supervisor task, plus a `--no-uac` fallback). Silent Switchframe self-updates and routine suite updates never prompt UAC.
