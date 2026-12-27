@@ -117,12 +117,10 @@ export function resolveStableChainFromGit(repoDir, candidateRef = 'HEAD') {
     }
   }
   if (!nMinus1) {
-    const parentRes = git(repoDir, ['rev-parse', '--verify', `${n}~1^{commit}`], { allowFail: true });
-    if (parentRes.status === 0 && parentRes.stdout.trim()) {
-      nMinus1 = parentRes.stdout.trim();
-    } else {
-      nMinus1 = n;
-    }
+    throw new Error(
+      `Cannot resolve a distinct prior promoted/stable/* tag before N (${n.slice(0, 12)}); ` +
+      'refusing to claim N-1 -> N compatibility without a genuine predecessor stable release (pass --n-minus-1 explicitly if bootstrapping).',
+    );
   }
   return { nMinus1, n, nPlus1 };
 }

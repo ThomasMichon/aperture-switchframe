@@ -1324,6 +1324,21 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(st.health.suites.demo.rollbackTargetSlot, 'slot-a');
     assert.equal(st.health.reconcile.stale, true);
 
+    // Explicit null lastSuccessAt after initial failure must be preserved (never overwritten by checkedAt)!
+    writeJson(join(hRoot, 'state.json'), {
+      checkedAt: twoHoursAgo,
+      manager: { event: 'unchanged', checkedAt: twoHoursAgo },
+      suites: { demo: { event: 'rejected', reason: 'initial fetch failed', checkedAt: twoHoursAgo } },
+      health: {
+        schemaVersion: 1,
+        reconcile: { lastAttemptAt: twoHoursAgo, lastSuccessAt: null, consecutiveFailures: 1, staleAfterMinutes: 90 },
+        manager: { track: 'stable', consecutiveFailures: 0, lastSuccessAt: twoHoursAgo, lastError: null },
+        suites: { demo: { track: 'current', consecutiveFailures: 1, lastSuccessAt: null, lastError: 'initial fetch failed' } },
+      },
+    });
+    assert.equal(status(hRoot).health.reconcile.lastSuccessAt, null);
+    assert.equal(status(hRoot).health.overall, 'degraded');
+
     // 3+ consecutive failures escalate overall status to 'failing'.
     writeJson(join(hRoot, 'state.json'), {
       checkedAt: twoHoursAgo,
@@ -1339,7 +1354,7 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(status(hRoot).health.overall, 'failing');
   });
 
-  test('rollbackManager atomically restores verified previous slot and rejects tampered slots', () => {
+  test('rollbackManager atomically restores verified previous slot, enforces rollbackHold, and rejects tampered or incompatible slots', async () => {
     const rRoot = join(workDir, 'mgr-rollback-root');
     const vPrev = join(rRoot, 'versions', 'git-111111111111');
     const vCur = join(rRoot, 'versions', 'git-222222222222');
@@ -1358,10 +1373,15 @@ describe('switchframe pure unit contracts', () => {
         files,
       });
     }
+    const localProdDir = join(rRoot, 'local-prod');
+    const localSuiteDir = join(rRoot, 'local-suite');
+    mkdirSync(localProdDir, { recursive: true });
+    mkdirSync(localSuiteDir, { recursive: true });
     writeJson(join(rRoot, 'config.json'), {
       schemaVersion: 1,
       registerPath: false,
-      suites: { demo: { mode: 'git-main', repo: 'https://github.com/example/demo.git', branch: 'stable' } },
+      product: { mode: 'local-folder', folder: localProdDir },
+      suites: { demo: { mode: 'local-folder', folder: localSuiteDir } },
     });
     writeJson(join(rRoot, 'current-manager.json'), {
       schemaVersion: 1,
@@ -1406,5 +1426,21 @@ describe('switchframe pure unit contracts', () => {
     // Unsupported pointer schemaVersion fails closed before selection!
     writeJson(join(rRoot, 'current-manager.json'), { ...afterRb, schemaVersion: 2 });
     assert.throws(() => rollbackManager(rRoot, { selfCheckFn: (_slot, root) => selfCheck(root) }), /Unsupported schemaVersion 2/u);
+
+    // Unsupported gates.json schemaVersion also fails closed before manager rollback!
+    writeJson(join(rRoot, 'current-manager.json'), afterRb);
+    writeJson(join(rRoot, 'gates.json'), { format: 1, schemaVersion: 99, completed: {}, pending: {}, dedupe: {} });
+    assert.throws(() => rollbackManager(rRoot, { selfCheckFn: (_slot, root) => selfCheck(root) }), /Unsupported schemaVersion 99/u);
+    rmSync(join(rRoot, 'gates.json'), { force: true });
+
+    // Manager rollback sets persistent rollbackHold honored by reconcile until --release-hold!
+    assert.equal(afterRb.rollbackHold?.active, true);
+    assert.equal(afterRb.rollbackHold?.heldVersion, 'git-111111111111');
+    const recHeld = await reconcile(rRoot, {}, { localOnly: false });
+    assert.equal(recHeld.manager.event, 'rollback-held');
+    assert.equal(readJson(join(rRoot, 'current-manager.json')).version, 'git-111111111111');
+    const rel = rollbackManager(rRoot, { releaseHold: true });
+    assert.equal(rel.event, 'hold-released');
+    assert.equal(readJson(join(rRoot, 'current-manager.json')).rollbackHold, null);
   });
 });

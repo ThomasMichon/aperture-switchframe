@@ -56,11 +56,12 @@ function emptyGateLedger() {
 function readGateLedger(root) {
   const path = gatesLedgerPath(root);
   if (!existsSync(path)) return emptyGateLedger();
-  const parsed = readJson(path, FILE_LIMIT);
+  const parsed = readVersionedState(path, { limit: FILE_LIMIT, label: 'gates.json' });
   if (!parsed || typeof parsed !== 'object' || parsed.format !== 1) {
     throw new Error(`Invalid gates.json ledger at ${path}`);
   }
   return {
+    schemaVersion: parsed.schemaVersion ?? 1,
     format: 1,
     completed: parsed.completed && typeof parsed.completed === 'object' ? { ...parsed.completed } : {},
     pending: parsed.pending && typeof parsed.pending === 'object' ? { ...parsed.pending } : {},
@@ -960,6 +961,7 @@ function stageManagerFiles(root, versionId, commit, filesMap) {
 export function selfCheck(root) {
   const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
   assertLedgerCompatible(root);
+  readGateLedger(root);
   const probePath = join(root, `.selfcheck-${process.pid}.json`);
   const nonce = `${process.pid}-${Date.now()}`;
   try {
@@ -1604,9 +1606,19 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       checkedAt: now,
     };
 
-    // Step 1: Product self-update (skipped during local-only file-watcher events)
+    // Step 1: Product self-update (skipped during local-only file-watcher events or active rollback hold)
     let managerAttempted = false;
-    if (cfg.product && !skipSelfUpdate && (!localOnly || cfg.product.mode === 'local-folder')) {
+    const activeRollbackHold = currentManager?.rollbackHold?.active === true
+      && currentManager.rollbackHold.heldVersion === currentManager.version;
+    if (cfg.product && !skipSelfUpdate && activeRollbackHold) {
+      managerResult = {
+        event: 'rollback-held',
+        activeVersion: currentManager.version,
+        commit: currentManager.commit ?? null,
+        heldFromVersion: currentManager.rollbackHold.rolledBackFrom ?? null,
+        checkedAt: now,
+      };
+    } else if (cfg.product && !skipSelfUpdate && (!localOnly || cfg.product.mode === 'local-folder')) {
       managerAttempted = true;
       try {
         const prod = resolveProductCandidate(root, cfg.product, currentManager, { attended, remediate });
@@ -1630,13 +1642,14 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
           if ((cfg.loadout || curLedger.pendingLoadout || existsSync(loadoutPointerPath(root))) && !features.includes('dynamic-loadout-v1')) {
             throw new Error(`Refusing manager transition to ${prod.version}: incoming manager lacks dynamic-loadout-v1 support while loadout state is active`);
           }
-          writeJson(join(root, 'current-manager.json'), {
+          writeJson(join(root, 'current-manager.json'), mergeVersionedState(currentManager, {
             version: prod.version,
             commit: prod.commit,
             slotPath: slotDir,
             previousVersion: currentManager.version,
+            rollbackHold: null,
             selectedAt: new Date().toISOString(),
-          });
+          }, { label: 'current-manager.json' }));
           // Release lock temporarily before handing off to newly active manager? No: pass --inner-handoff
           // or invoke directly without double-locking.
           const handoffArgs = [
@@ -2952,7 +2965,68 @@ function listRetainedManagerSlots(root) {
   return out.sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
-function findManagerRollbackTarget(root, currentManager) {
+const PASSIVE_SLOT_VERIFY_CACHE = new Map();
+
+function statStamp(filePath) {
+  try {
+    const st = statSync(filePath);
+    return `${Math.trunc(st.mtimeMs)}:${st.size}`;
+  } catch {
+    return null;
+  }
+}
+
+function readCandidateManagerFeatures(slotPath) {
+  try {
+    const storeSrc = readFileSync(join(slotPath, 'store.mjs'), 'utf8');
+    const m = /MANAGER_FEATURES\s*=\s*Object\.freeze\(\[([^\]]*)\]\)/u.exec(storeSrc);
+    if (!m) return [];
+    const out = [];
+    for (const tok of m[1].matchAll(/['"]([a-z0-9._-]+)['"]/giu)) out.push(tok[1]);
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function isManagerSlotPassivelyEligible(root, cfg, gateLedger, candidate) {
+  const manifestPath = join(candidate.slotPath, 'manifest.json');
+  const mStamp = statStamp(manifestPath);
+  if (!mStamp) return false;
+  let manifest;
+  try { manifest = readJson(manifestPath, 16384); } catch { return false; }
+  if (!manifest || manifest.format !== 1 || manifest.version !== candidate.version || !manifest.files || typeof manifest.files !== 'object') {
+    return false;
+  }
+  const stamps = [mStamp];
+  for (const name of Object.keys(manifest.files).sort()) {
+    const s = statStamp(join(candidate.slotPath, name));
+    if (!s) return false;
+    stamps.push(`${name}=${s}`);
+  }
+  const cacheKey = `mgr:${candidate.slotPath}`;
+  const sig = stamps.join('|');
+  let cached = PASSIVE_SLOT_VERIFY_CACHE.get(cacheKey);
+  if (!cached || cached.sig !== sig) {
+    let ok = false;
+    let features = [];
+    try {
+      verifyManagerSlot(candidate.slotPath);
+      features = readCandidateManagerFeatures(candidate.slotPath);
+      ok = true;
+    } catch { ok = false; }
+    cached = { sig, ok, features };
+    if (PASSIVE_SLOT_VERIFY_CACHE.size > 128) PASSIVE_SLOT_VERIFY_CACHE.clear();
+    PASSIVE_SLOT_VERIFY_CACHE.set(cacheKey, cached);
+  }
+  if (!cached.ok) return false;
+  const ledger = gateLedger || emptyGateLedger();
+  if (Object.keys(ledger.pending || {}).length > 0 && !cached.features.includes('sequenced-gates')) return false;
+  if ((cfg?.loadout || ledger.pendingLoadout || existsSync(loadoutPointerPath(root))) && !cached.features.includes('dynamic-loadout-v1')) return false;
+  return true;
+}
+
+function findManagerRollbackTarget(root, currentManager, cfg = null, gateLedger = null) {
   const activeVersion = currentManager?.version ?? currentManager?.versionId ?? null;
   const slots = listRetainedManagerSlots(root).filter(s => s.version !== activeVersion);
   if (slots.length === 0) return null;
@@ -2965,10 +3039,7 @@ function findManagerRollbackTarget(root, currentManager) {
     if (!ordered.includes(s)) ordered.push(s);
   }
   for (const candidate of ordered) {
-    try {
-      const manifest = verifyManagerSlot(candidate.slotPath);
-      if (manifest.version === candidate.version) return candidate.version;
-    } catch { /* Corrupted or mismatched slot is not rollback-ready. */ }
+    if (isManagerSlotPassivelyEligible(root, cfg, gateLedger, candidate)) return candidate.version;
   }
   return null;
 }
@@ -2986,10 +3057,15 @@ function findSuiteRollbackTarget(suiteDir, currentSlotId, gateLedger, suiteId) {
     ? new Set(current.activatedSlots)
     : null;
   const activeId = currentSlotId || current?.slotId || (isV1 ? current?.revision?.slice(0, 16) : current?.revision);
-  const dirs = readdirSync(vDir, { withFileTypes: true })
-    .filter(e => e.isDirectory() && !e.name.startsWith('.') && e.name !== activeId && e.name !== pendingSlotId)
-    .map(e => ({ name: e.name, full: join(vDir, e.name), mtimeMs: statSync(join(vDir, e.name)).mtimeMs }))
-    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const dirs = [];
+  for (const e of readdirSync(vDir, { withFileTypes: true })) {
+    if (!e.isDirectory() || e.name.startsWith('.') || e.name === activeId || e.name === pendingSlotId) continue;
+    const full = join(vDir, e.name);
+    let mtimeMs;
+    try { mtimeMs = statSync(full).mtimeMs; } catch { continue; } // Skip slots evicted concurrently by GC.
+    dirs.push({ name: e.name, full, mtimeMs });
+  }
+  dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
   if (dirs.length === 0) return null;
 
   const ordered = [];
@@ -3004,11 +3080,13 @@ function findSuiteRollbackTarget(suiteDir, currentSlotId, gateLedger, suiteId) {
   for (const cand of ordered) {
     if (approvedSet && !approvedSet.has(cand.name)) continue;
     try {
-      const meta = existsSync(join(cand.full, 'metadata.json'))
-        ? readVersionedState(join(cand.full, 'metadata.json'), { limit: 32768, label: `${suiteId}/${cand.name}/metadata.json` })
+      const metaPath = join(cand.full, 'metadata.json');
+      const meta = existsSync(metaPath)
+        ? readVersionedState(metaPath, { limit: 32768, label: `${suiteId}/${cand.name}/metadata.json` })
         : {};
       if (isV1) {
-        const sb = readRegular(join(cand.full, 'suite.json'), FILE_LIMIT);
+        const suitePath = join(cand.full, 'suite.json');
+        const sb = readRegular(suitePath, FILE_LIMIT);
         const dec = decodeSuiteManifest(sb, (rel, opt) => {
           const f = resolveContainedPath(cand.full, rel);
           if (!existsSync(f)) {
@@ -3023,14 +3101,31 @@ function findSuiteRollbackTarget(suiteDir, currentSlotId, gateLedger, suiteId) {
           stateSchemaVersion: meta.stateSchemaVersion ?? targetSuiteRaw.stateSchemaVersion ?? 1,
           maxStateSchemaVersion: meta.maxStateSchemaVersion ?? targetSuiteRaw.maxStateSchemaVersion ?? meta.stateSchemaVersion ?? targetSuiteRaw.stateSchemaVersion ?? 1,
         }, { suiteId });
-        let intact = true;
-        for (const [rel, expectedSha] of Object.entries(dec.slotFiles)) {
-          if (digest(readFileSync(resolveContainedPath(cand.full, rel))) !== expectedSha) {
-            intact = false;
-            break;
-          }
+        // Stat-gated passive cache avoids re-hashing large immutable payloads on steady-state polls.
+        const stampParts = [statStamp(suitePath), dec.revision];
+        let missingFile = false;
+        for (const rel of Object.keys(dec.slotFiles).sort()) {
+          const st = statStamp(resolveContainedPath(cand.full, rel));
+          if (!st) { missingFile = true; break; }
+          stampParts.push(`${rel}=${st}`);
         }
-        if (!intact) continue;
+        if (missingFile) continue;
+        const cacheKey = `suite:${cand.full}`;
+        const sig = stampParts.join('|');
+        let cached = PASSIVE_SLOT_VERIFY_CACHE.get(cacheKey);
+        if (!cached || cached.sig !== sig) {
+          let intact = true;
+          for (const [rel, expectedSha] of Object.entries(dec.slotFiles)) {
+            if (digest(readFileSync(resolveContainedPath(cand.full, rel))) !== expectedSha) {
+              intact = false;
+              break;
+            }
+          }
+          cached = { sig, ok: intact };
+          if (PASSIVE_SLOT_VERIFY_CACHE.size > 128) PASSIVE_SLOT_VERIFY_CACHE.clear();
+          PASSIVE_SLOT_VERIFY_CACHE.set(cacheKey, cached);
+        }
+        if (!cached.ok) continue;
       } else {
         assertRollbackStateCompatible(current, {
           stateSchemaVersion: meta.stateSchemaVersion ?? 1,
@@ -3166,14 +3261,19 @@ function buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolic
   const staleAfterMinutes = Number.isFinite(storedRec.staleAfterMinutes)
     ? storedRec.staleAfterMinutes
     : Math.max((Number(cfg.cadenceMinutes) || 30) * 3, 60);
-  const lastSuccessAt = storedRec.lastSuccessAt ?? (lastState?.checkedAt && lastState?.manager?.event !== 'rejected' ? lastState.checkedAt : null);
-  const lastAttemptAt = storedRec.lastAttemptAt ?? lastState?.checkedAt ?? null;
+  const hasExplicitLastSuccess = Object.prototype.hasOwnProperty.call(storedRec, 'lastSuccessAt');
+  const lastSuccessAt = hasExplicitLastSuccess
+    ? storedRec.lastSuccessAt
+    : (lastState?.checkedAt && lastState?.manager?.event !== 'rejected' ? lastState.checkedAt : null);
+  const lastAttemptAt = Object.prototype.hasOwnProperty.call(storedRec, 'lastAttemptAt')
+    ? storedRec.lastAttemptAt
+    : (lastState?.checkedAt ?? null);
   const ageMinutes = lastSuccessAt && Number.isFinite(Date.parse(lastSuccessAt))
     ? Math.max(0, Math.round((nowMs - Date.parse(lastSuccessAt)) / 60_000))
     : null;
   const stale = ageMinutes !== null && ageMinutes > staleAfterMinutes;
 
-  const rollbackTargetVersion = findManagerRollbackTarget(root, currentManager);
+  const rollbackTargetVersion = findManagerRollbackTarget(root, currentManager, cfg, gateLedger);
   const mgrFailures = Number.isSafeInteger(storedMgr.consecutiveFailures)
     ? storedMgr.consecutiveFailures
     : (lastState?.manager?.event === 'rejected' ? 1 : 0);
@@ -3258,16 +3358,26 @@ function buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolic
 // Verifies target slot integrity and manifest version, runs target `self-check --root <root>`
 // (proving config & ledger schema compatibility), verifies required feature support, and
 // preserves versioned pointer extensions via `mergeVersionedState`.
-export function rollbackManager(rootInput, { targetVersion = null, selfCheckFn = null } = {}) {
+export function rollbackManager(rootInput, { targetVersion = null, releaseHold = false, selfCheckFn = null } = {}) {
   const root = normalizeLocalPath(rootInput);
   return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
     const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     recoverPendingReleases(root, cfg);
     assertLedgerCompatible(root);
+    const curLedger = readGateLedger(root);
     const pointerPath = join(root, 'current-manager.json');
     const currentManager = readVersionedState(pointerPath, { limit: 8192, label: 'current-manager.json' });
     const activeVersion = currentManager?.version;
     if (!activeVersion) throw new Error('current-manager.json is missing active version');
+
+    if (releaseHold) {
+      if (!currentManager.rollbackHold?.active) {
+        return { event: 'unchanged', scope: 'manager', holdReleased: false, version: activeVersion };
+      }
+      const nextManager = mergeVersionedState(currentManager, { rollbackHold: null }, { label: 'current-manager.json' });
+      writeJson(pointerPath, nextManager);
+      return { event: 'hold-released', scope: 'manager', holdReleased: true, version: activeVersion };
+    }
 
     if (targetVersion && targetVersion === activeVersion) {
       return {
@@ -3319,7 +3429,6 @@ export function rollbackManager(rootInput, { targetVersion = null, selfCheckFn =
       try { checkInfo = JSON.parse((check.stdout || '').trim()); } catch {}
     }
     const features = Array.isArray(checkInfo?.features) ? checkInfo.features : [];
-    const curLedger = readGateLedger(root);
     if (Object.keys(curLedger.pending).length > 0 && !features.includes('sequenced-gates')) {
       throw new Error(`Refusing manager rollback to ${chosen.version}: target manager lacks sequenced-gates support while gates are pending`);
     }
@@ -3327,13 +3436,20 @@ export function rollbackManager(rootInput, { targetVersion = null, selfCheckFn =
       throw new Error(`Refusing manager rollback to ${chosen.version}: target manager lacks dynamic-loadout-v1 support while loadout state is active`);
     }
 
+    const nowIso = new Date().toISOString();
     const nextManager = mergeVersionedState(currentManager, {
       version: chosen.version,
       commit: chosen.commit ?? null,
       slotPath: chosen.slotPath,
       previousVersion: activeVersion,
       rolledBackFrom: activeVersion,
-      selectedAt: new Date().toISOString(),
+      rollbackHold: {
+        active: true,
+        heldVersion: chosen.version,
+        rolledBackFrom: activeVersion,
+        heldAt: nowIso,
+      },
+      selectedAt: nowIso,
     }, { label: 'current-manager.json' });
     writeJson(pointerPath, nextManager);
     return {
@@ -3343,6 +3459,7 @@ export function rollbackManager(rootInput, { targetVersion = null, selfCheckFn =
       version: chosen.version,
       commit: nextManager.commit,
       slotPath: chosen.slotPath,
+      rollbackHold: nextManager.rollbackHold,
     };
   });
 }

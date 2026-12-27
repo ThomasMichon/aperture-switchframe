@@ -172,11 +172,12 @@ export async function main(argv, context = {}) {
     if (flags.manager) {
       console.log(JSON.stringify(rollbackManager(root, {
         targetVersion: typeof flags.slot === 'string' ? flags.slot : (typeof flags.version === 'string' ? flags.version : null),
+        releaseHold: Boolean(flags['release-hold']),
       })));
       return;
     }
     const suiteId = flags.suite || rest[0];
-    if (!suiteId) throw new Error('Usage: rollback (--suite <suite-id> [--slot <slot-id>] | --manager [--slot <version>])');
+    if (!suiteId) throw new Error('Usage: rollback (--suite <suite-id> [--slot <slot-id>] | --manager [--slot <version>] [--release-hold])');
     console.log(JSON.stringify(rollbackSuite(root, suiteId, {
       targetSlot: typeof flags.slot === 'string' ? flags.slot : null,
     })));
