@@ -4206,7 +4206,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         const overlaysOrLoadoutChanged =
           JSON.stringify(nextCfg.harnessOverlays || {}) !== JSON.stringify(activeCfg.harnessOverlays || {})
           || JSON.stringify(nextCfg.loadout || null) !== JSON.stringify(activeCfg.loadout || null)
-          || (nextCfg.syncRoot || null) !== (activeCfg.syncRoot || null);
+          || (nextCfg.syncRoot ?? null) !== (activeCfg.syncRoot ?? null);
         lastConfigHash = nextHash;
         applyConfig(nextCfg, true);
         if (overlaysOrLoadoutChanged) onLocalChange();
