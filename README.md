@@ -17,9 +17,11 @@ try { node (Join-Path $tmp 'runtime\cli.mjs') init } finally { Remove-Item $tmp 
 ### macOS / Linux (bash)
 
 ```bash
-tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT
-git clone --depth 1 --branch main https://github.com/ThomasMichon/aperture-switchframe "$tmp"
-node "$tmp/runtime/cli.mjs" init
+(
+  tmp="$(mktemp -d)" && trap 'rm -rf "$tmp"' EXIT
+  git clone --depth 1 --branch main https://github.com/ThomasMichon/aperture-switchframe "$tmp"
+  node "$tmp/runtime/cli.mjs" init
+)
 ```
 
 For unattended or scripted runs, pass explicit flags and `--yes` (or `--dry-run` to preview the summary without writing):

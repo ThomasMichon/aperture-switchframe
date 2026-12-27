@@ -1706,7 +1706,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
               rawBytes = readCommittedFile(store, commit, src.file, FILE_LIMIT);
               sourceMeta = { mode: 'git-main', repo: src.repo, branch: src.branch, file: src.file, commit };
             } else if (src.mode === 'sync-folder') {
-              const sr = resolveSyncRoot({ configuredSyncRoot: src.syncRoot || cfg.syncRoot || null });
+              const sr = resolveSyncRoot({ configuredSyncRoot: src.syncRoot !== undefined ? src.syncRoot : (cfg.syncRoot !== undefined ? cfg.syncRoot : null) });
               if (!sr.path || !sr.found) {
                 throw new Error(`Sync-folder loadout root is unavailable (source: ${sr.source || 'none'}, path: ${sr.path || 'unresolved'})`);
               }
@@ -4014,7 +4014,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       watchDirs.add(fDir);
       try { watchDirs.add(dirname(resolveContainedPath(fDir, cfg.loadout.source.file))); } catch {}
     } else if (cfg.loadout?.source?.mode === 'sync-folder') {
-      const sr = resolveSyncRoot({ configuredSyncRoot: cfg.loadout.source.syncRoot || cfg.syncRoot || null });
+      const sr = resolveSyncRoot({ configuredSyncRoot: cfg.loadout.source.syncRoot !== undefined ? cfg.loadout.source.syncRoot : (cfg.syncRoot !== undefined ? cfg.syncRoot : null) });
       if (sr.found && sr.path) {
         watchDirs.add(sr.path);
         try { watchDirs.add(dirname(resolveContainedPath(sr.path, cfg.loadout.source.file))); } catch {}
@@ -4698,7 +4698,8 @@ export function parseSuiteFlagEntry(entry) {
       repoPart = repoPart.slice(0, atIdx).trim();
     }
   }
-  const validatedRepo = validateRepoUrl(repoPart);
+  const rawValidatedRepo = validateRepoUrl(repoPart);
+  const validatedRepo = rawValidatedRepo.includes('://') ? rawValidatedRepo : normalizeLocalPath(rawValidatedRepo);
   const validatedBranch = validateBranch(branch);
   let suiteId = explicitId;
   if (!suiteId) {
@@ -4766,8 +4767,12 @@ export function buildInteractiveInitConfig({
     allowedSuiteMap[parsed.id] = { mode: 'git-main', repo: parsed.repo, branch: parsed.branch };
   }
 
+  const normalizeRepoRef = raw => {
+    const v = validateRepoUrl(raw);
+    return v.includes('://') ? v : normalizeLocalPath(v);
+  };
   const cleanKnowledgeRepo = typeof knowledgeRepo === 'string' && knowledgeRepo.trim()
-    ? validateRepoUrl(knowledgeRepo.trim())
+    ? normalizeRepoRef(knowledgeRepo.trim())
     : null;
   if (!cleanKnowledgeRepo && Object.keys(allowedSuiteMap).length > 0) {
     throw new Error('allowedSuites requires a knowledgeRepo loadout source');
@@ -4787,7 +4792,7 @@ export function buildInteractiveInitConfig({
     format: 1,
     product: {
       mode: 'git-main',
-      repo: validateRepoUrl(productRepo),
+      repo: normalizeRepoRef(productRepo),
       branch: validateBranch(productBranch),
     },
     suites: suiteMap,
