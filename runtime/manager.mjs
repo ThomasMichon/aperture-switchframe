@@ -1636,8 +1636,18 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
           });
           // Release lock temporarily before handing off to newly active manager? No: pass --inner-handoff
           // or invoke directly without double-locking.
-          const handoff = spawnSync(process.execPath, [join(root, 'bin', 'dispatch.mjs'), 'reconcile', '--skip-self-update', '--unlocked'], {
-            cwd: root, env: cleanEnv, windowsHide: true, shell: false, encoding: 'utf8', timeout: 120_000,
+          const handoffArgs = [
+            join(root, 'bin', 'dispatch.mjs'), 'reconcile', '--skip-self-update', '--unlocked',
+            ...(attended ? ['--attended'] : []),
+          ];
+          const handoff = spawnSync(process.execPath, handoffArgs, {
+            cwd: root,
+            env: cleanEnv,
+            stdio: attended ? ['inherit', 'pipe', 'inherit'] : 'pipe',
+            windowsHide: !attended,
+            shell: false,
+            encoding: 'utf8',
+            timeout: 120_000,
           });
           if (handoff.error || handoff.status !== 0) {
             throw new Error(`Handoff to ${prod.version} failed: ${(handoff.stderr || handoff.error?.message || '').trim()}`);
