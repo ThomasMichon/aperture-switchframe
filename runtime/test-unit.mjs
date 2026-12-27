@@ -8,9 +8,9 @@ import v8 from 'node:v8';
 import vm from 'node:vm';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
 import {
-  RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, drainGates, exportGates,
+  RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, classifyReleaseTrack, drainGates, exportGates,
   formatInitConfirmationSummary, ledger as readLedgerFromManager, parseSuiteFlagEntry,
-  promote, reconcile, runInteractiveInit, shouldAllowCommittedServiceLaunch, status,
+  promote, reconcile, rollbackManager, runInteractiveInit, selfCheck, shouldAllowCommittedServiceLaunch, status,
   suggestDefaultMachineId, sweepSupersededServicePeers, syncSharedPeerBin, validateConfig,
 } from './manager.mjs';
 import {
@@ -1245,5 +1245,138 @@ describe('switchframe pure unit contracts', () => {
       () => runInteractiveInit({ root: join(workDir, 'sf-init-notty'), isTTY: false, env: {} }),
       /requires a terminal \(TTY\)/u,
     );
+  });
+
+  test('Update-track health telemetry reports track classification, consecutive failures, staleness, and rollback readiness', () => {
+    assert.equal(classifyReleaseTrack({ mode: 'git-main', branch: 'stable' }), 'stable');
+    assert.equal(classifyReleaseTrack({ mode: 'git-main', branch: 'current' }), 'current');
+    assert.equal(classifyReleaseTrack({ mode: 'git-main', branch: 'main' }), 'current');
+    assert.equal(classifyReleaseTrack({ mode: 'git-main', branch: 'dev' }), 'branch:dev');
+    assert.equal(classifyReleaseTrack({ mode: 'git-pin' }), 'pin');
+    assert.equal(classifyReleaseTrack({ mode: 'local-folder' }), 'local-folder');
+    assert.equal(classifyReleaseTrack(null), 'none');
+
+    const hRoot = join(workDir, 'health-telemetry-root');
+    const sDir = join(hRoot, 'demo-suite');
+    const vPrev = join(hRoot, 'versions', 'git-111111111111');
+    const vCur = join(hRoot, 'versions', 'git-222222222222');
+    for (const dir of [vPrev, vCur]) {
+      mkdirSync(dir, { recursive: true });
+      const files = {};
+      for (const name of RUNTIME_FILES) {
+        const bytes = readFileSync(join(REPO_ROOT, 'runtime', name));
+        writeFileSync(join(dir, name), bytes);
+        files[name] = digest(bytes);
+      }
+      writeJson(join(dir, 'manifest.json'), {
+        format: 1,
+        version: dir.endsWith('111111111111') ? 'git-111111111111' : 'git-222222222222',
+        commit: null,
+        files,
+      });
+    }
+    const entryBytes = Buffer.from('console.log("ok");\n');
+    const filesBytes = Buffer.from(JSON.stringify({ files: { 'cli.mjs': digest(entryBytes) } }));
+    const suiteBytes = Buffer.from(JSON.stringify({ schemaVersion: 1, suiteId: 'demo', manifestDir: 'manifest', apps: [] }));
+    const dec = decodeSuiteManifest(suiteBytes, rel => (rel === 'manifest/files.json' ? filesBytes : null));
+    for (const slotName of ['slot-a', 'slot-b']) {
+      mkdirSync(join(sDir, 'v', slotName, 'manifest'), { recursive: true });
+      writeFileSync(join(sDir, 'v', slotName, 'manifest', 'files.json'), filesBytes);
+      writeFileSync(join(sDir, 'v', slotName, 'suite.json'), suiteBytes);
+      writeFileSync(join(sDir, 'v', slotName, 'cli.mjs'), entryBytes);
+    }
+    writeJson(join(sDir, 'current.json'), {
+      schemaVersion: 1, format: 'suite-v1', slotLayout: 'v', suiteId: 'demo',
+      generation: 2, slotId: 'slot-b', previousSlotId: 'slot-a',
+      activatedSlots: ['slot-a', 'slot-b'], revision: dec.revision,
+    });
+    writeJson(join(hRoot, 'config.json'), {
+      schemaVersion: 1,
+      registerPath: false,
+      cadenceMinutes: 30,
+      product: { mode: 'git-main', repo: 'https://github.com/example/sf.git', branch: 'stable' },
+      suites: { demo: { mode: 'git-main', repo: 'https://github.com/example/demo.git', branch: 'current', installRoot: sDir } },
+    });
+    writeJson(join(hRoot, 'current-manager.json'), {
+      version: 'git-222222222222', commit: null, slotPath: vCur, previousVersion: 'git-111111111111', selectedAt: new Date().toISOString(),
+    });
+
+    // Simulate stale reconcile (>90m old) + 1 suite failure -> degraded status.
+    const twoHoursAgo = new Date(Date.now() - 120 * 60_000).toISOString();
+    writeJson(join(hRoot, 'state.json'), {
+      checkedAt: twoHoursAgo,
+      manager: { event: 'unchanged', checkedAt: twoHoursAgo },
+      suites: { demo: { event: 'rejected', reason: 'network timeout', checkedAt: twoHoursAgo } },
+      health: {
+        schemaVersion: 1,
+        reconcile: { lastAttemptAt: twoHoursAgo, lastSuccessAt: twoHoursAgo, consecutiveFailures: 1, staleAfterMinutes: 90 },
+        manager: { track: 'stable', consecutiveFailures: 0, lastSuccessAt: twoHoursAgo, lastError: null },
+        suites: { demo: { track: 'current', consecutiveFailures: 1, lastSuccessAt: twoHoursAgo, lastError: 'network timeout' } },
+      },
+    });
+
+    const st = status(hRoot);
+    assert.equal(st.health.overall, 'degraded');
+    assert.deepEqual(st.health.trackSummary, { manager: 'stable', suites: { demo: 'current' } });
+    assert.equal(st.health.manager.rollbackReady, true);
+    assert.equal(st.health.manager.rollbackTargetVersion, 'git-111111111111');
+    assert.equal(st.health.suites.demo.rollbackReady, true);
+    assert.equal(st.health.suites.demo.rollbackTargetSlot, 'slot-a');
+    assert.equal(st.health.reconcile.stale, true);
+
+    // 3+ consecutive failures escalate overall status to 'failing'.
+    writeJson(join(hRoot, 'state.json'), {
+      checkedAt: twoHoursAgo,
+      manager: { event: 'rejected', reason: 'fetch failed', checkedAt: twoHoursAgo },
+      suites: {},
+      health: {
+        schemaVersion: 1,
+        reconcile: { lastAttemptAt: twoHoursAgo, lastSuccessAt: twoHoursAgo, consecutiveFailures: 3, staleAfterMinutes: 90 },
+        manager: { track: 'stable', consecutiveFailures: 3, lastSuccessAt: twoHoursAgo, lastError: 'fetch failed' },
+        suites: {},
+      },
+    });
+    assert.equal(status(hRoot).health.overall, 'failing');
+  });
+
+  test('rollbackManager atomically restores verified previous slot and rejects tampered slots', () => {
+    const rRoot = join(workDir, 'mgr-rollback-root');
+    const vPrev = join(rRoot, 'versions', 'git-111111111111');
+    const vCur = join(rRoot, 'versions', 'git-222222222222');
+    for (const dir of [vPrev, vCur]) {
+      mkdirSync(dir, { recursive: true });
+      const files = {};
+      for (const name of RUNTIME_FILES) {
+        const bytes = readFileSync(join(REPO_ROOT, 'runtime', name));
+        writeFileSync(join(dir, name), bytes);
+        files[name] = digest(bytes);
+      }
+      writeJson(join(dir, 'manifest.json'), {
+        format: 1,
+        version: dir.endsWith('111111111111') ? 'git-111111111111' : 'git-222222222222',
+        commit: null,
+        files,
+      });
+    }
+    writeJson(join(rRoot, 'config.json'), {
+      schemaVersion: 1,
+      registerPath: false,
+      suites: { demo: { mode: 'git-main', repo: 'https://github.com/example/demo.git', branch: 'stable' } },
+    });
+    writeJson(join(rRoot, 'current-manager.json'), {
+      version: 'git-222222222222', commit: null, slotPath: vCur, previousVersion: 'git-111111111111', selectedAt: new Date().toISOString(),
+    });
+
+    const rb = rollbackManager(rRoot, { selfCheckFn: (_slot, root) => selfCheck(root) });
+    assert.equal(rb.event, 'rolled-back');
+    assert.equal(rb.scope, 'manager');
+    assert.equal(rb.previousVersion, 'git-222222222222');
+    assert.equal(rb.version, 'git-111111111111');
+    assert.equal(readJson(join(rRoot, 'current-manager.json')).version, 'git-111111111111');
+
+    // Tampered target slot is rejected before flipping current-manager.json!
+    writeFileSync(join(vCur, 'cli.mjs'), '// tampered\n');
+    assert.throws(() => rollbackManager(rRoot, { targetVersion: 'git-222222222222', selfCheckFn: (_slot, root) => selfCheck(root) }), /mismatch|tampered|Invalid|digest/iu);
+    assert.equal(readJson(join(rRoot, 'current-manager.json')).version, 'git-111111111111');
   });
 });

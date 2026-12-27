@@ -114,7 +114,7 @@ export async function main(argv, context = {}) {
 
   const {
     bootstrap, doctor, drainGates, exportGates, gc, ledger, listGates, promote, reconcile, reconcileUnlocked, releaseGates,
-    resolveBootstrapParams, rollbackSuite, runInteractiveInit, runSupervisor, selfCheck, sendSupervisorCommand,
+    resolveBootstrapParams, rollbackManager, rollbackSuite, runInteractiveInit, runSupervisor, selfCheck, sendSupervisorCommand,
     startResidentApp, startSupervisor, status, uninstall,
   } = await loadManager();
 
@@ -169,8 +169,14 @@ export async function main(argv, context = {}) {
   }
 
   if (command === 'rollback') {
+    if (flags.manager) {
+      console.log(JSON.stringify(rollbackManager(root, {
+        targetVersion: typeof flags.slot === 'string' ? flags.slot : (typeof flags.version === 'string' ? flags.version : null),
+      })));
+      return;
+    }
     const suiteId = flags.suite || rest[0];
-    if (!suiteId) throw new Error('Usage: rollback --suite <suite-id> [--slot <slot-id>]');
+    if (!suiteId) throw new Error('Usage: rollback (--suite <suite-id> [--slot <slot-id>] | --manager [--slot <version>])');
     console.log(JSON.stringify(rollbackSuite(root, suiteId, {
       targetSlot: typeof flags.slot === 'string' ? flags.slot : null,
     })));
