@@ -19,12 +19,19 @@ Per-user Windows runtime for Aperture Switchframe using Node.js 26 and Git for W
 ## Commands
 
 ```powershell
-# Initial one-time machine registration (installs manager slot, flat suite roots, stubs, initial reconcile,
-# and one RunLevel=Limited InteractiveToken Supervisor Scheduled Task; accepts SWITCHFRAME_BOOTSTRAP_* env vars ONLY here)
+# Interactive cold-start onboarding (prompts for machine ID, optional knowledge repo, suites, sync root + Final Confirmation Summary)
+node .\runtime\cli.mjs init
+
+# Initial one-time machine registration from an explicit config file (accepts SWITCHFRAME_BOOTSTRAP_* env vars ONLY here)
 node .\runtime\cli.mjs bootstrap .\pilot-config.json --root "$env:LOCALAPPDATA\.aperture\switchframe"
 
-# Passive, read-only status (never fetches, updates, or starts apps)
+# Passive, read-only status (never fetches, updates, or starts apps) and Desired-State Ledger inspection
 & "$env:LOCALAPPDATA\.aperture\switchframe\bin\switchframe.ps1" status
+& "$env:LOCALAPPDATA\.aperture\switchframe\bin\switchframe.ps1" ledger
+
+# Inspect, export (planHash-bound), drain, or release sequenced gates
+& "$env:LOCALAPPDATA\.aperture\switchframe\bin\switchframe.ps1" gate list
+& "$env:LOCALAPPDATA\.aperture\switchframe\bin\switchframe.ps1" gate export
 
 # On-demand check anytime (optional --suite <id> or --local-only); never spawns suite services directly
 & "$env:LOCALAPPDATA\.aperture\switchframe\bin\switchframe.ps1" check
