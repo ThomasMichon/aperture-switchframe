@@ -1644,14 +1644,19 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
           if ((cfg.loadout || curLedger.pendingLoadout || existsSync(loadoutPointerPath(root))) && !features.includes('dynamic-loadout-v1')) {
             throw new Error(`Refusing manager transition to ${prod.version}: incoming manager lacks dynamic-loadout-v1 support while loadout state is active`);
           }
-          writeJson(join(root, 'current-manager.json'), mergeVersionedState(currentManager, {
+          const nextMgrPtr = mergeVersionedState(currentManager, {
             version: prod.version,
             commit: prod.commit,
             slotPath: slotDir,
             previousVersion: currentManager.version,
             rollbackHold: null,
             selectedAt: new Date().toISOString(),
-          }, { label: 'current-manager.json' }));
+          }, { label: 'current-manager.json' });
+          const nextMgrBytes = Buffer.byteLength(`${JSON.stringify(nextMgrPtr, null, 2)}\n`, 'utf8');
+          if (nextMgrBytes > 8192) {
+            throw new Error(`Refusing manager transition to ${prod.version}: merged current-manager.json exceeds 8192 byte limit (${nextMgrBytes} bytes)`);
+          }
+          writeJson(join(root, 'current-manager.json'), nextMgrPtr);
           // Release lock temporarily before handing off to newly active manager? No: pass --inner-handoff
           // or invoke directly without double-locking.
           const handoffArgs = [
