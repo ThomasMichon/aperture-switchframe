@@ -721,7 +721,15 @@ export function createHealthRollbackOps({
     const p = squawksPath(root);
     if (!existsSync(p)) return { schemaVersion: 1, entries: [] };
     const doc = readVersionedState(p, { limit: FILE_LIMIT, label: 'squawks.json' });
-    return { ...doc, entries: Array.isArray(doc.entries) ? doc.entries : [] };
+    if (!Array.isArray(doc.entries)) {
+      throw new Error(`Invalid squawks.json at ${p}: "entries" must be an array`);
+    }
+    for (const e of doc.entries) {
+      if (!e || typeof e !== 'object' || Array.isArray(e) || typeof e.reason !== 'string' || !e.reason.trim()) {
+        throw new Error(`Invalid entry in squawks.json at ${p}: expected object with non-empty "reason"`);
+      }
+    }
+    return { ...doc, entries: doc.entries };
   }
 
   function readActiveExplicitSquawks(root, managerHealth, suitesHealth) {

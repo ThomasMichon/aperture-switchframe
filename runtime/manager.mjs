@@ -3212,8 +3212,8 @@ export function status(rootInput) {
   let statusMgrVerified = true;
   if (currentManager?.slotPath && existsSync(join(currentManager.slotPath, 'manifest.json'))) {
     try {
-      const m = readJson(join(currentManager.slotPath, 'manifest.json'), 16384);
-      if (!m || m.format !== 1 || (currentManager.version && m.version !== currentManager.version)) {
+      const m = verifyManagerSlot(currentManager.slotPath);
+      if (currentManager.version && m.version !== currentManager.version) {
         statusMgrVerified = false;
       }
     } catch {

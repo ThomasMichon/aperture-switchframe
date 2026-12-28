@@ -250,7 +250,10 @@ export async function main(argv, context = {}) {
   }
 
   if (command === 'squawk') {
-    const suiteId = typeof flags.suite === 'string' ? flags.suite : null;
+    if (flags.suite !== undefined && (typeof flags.suite !== 'string' || !flags.suite.trim())) {
+      throw new Error('Flag --suite requires a non-empty suite ID');
+    }
+    const suiteId = typeof flags.suite === 'string' ? flags.suite.trim() : null;
     if (flags.clear) {
       console.log(JSON.stringify(clearSquawks(root, { suiteId })));
       return;

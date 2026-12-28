@@ -257,7 +257,7 @@ function runDispatchJson(sfRoot, args, env, { allowFail = false } = {}) {
   }
 }
 
-export function runCompatibilityGate(opts) {
+export async function runCompatibilityGate(opts) {
   const steps = [];
   const t0 = Date.now();
   let nMinus1;
@@ -505,13 +505,13 @@ export function runCompatibilityGate(opts) {
       assert.equal(runDispatchJson(sfRoot, ['status'], env).health?.squawk?.squawking, false);
     }
 
-    // 3. Boot a real live Supervisor process on N+1, verify IPC `service ping` & `doctor().supervisor.pipeOk`, and confirm clean exit on shutdown!
+    // 3. Boot a real live Supervisor process on N+1, verify IPC `service ping` & `doctor().supervisor.pipeOk`, and await clean exit on shutdown!
     const supChild = spawn(process.execPath, [
       join(sfRoot, 'bin', 'dispatch.mjs'), 'supervisor', '--local-only', '--skip-initial-reconcile',
     ], { cwd: sfRoot, env, stdio: 'ignore', windowsHide: true });
-    let supExited = false;
-    let supExitCode = null;
-    supChild.on('exit', code => { supExited = true; supExitCode = code; });
+    const supExitPromise = new Promise(resolveExit => {
+      supChild.once('exit', (code, signal) => resolveExit({ code, signal }));
+    });
     try {
       let pingOk = false;
       const pingDeadline = Date.now() + 15_000;
@@ -521,7 +521,7 @@ export function runCompatibilityGate(opts) {
           pingOk = true;
           break;
         }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+        await new Promise(r => setTimeout(r, 150));
       }
       assert.equal(pingOk, true, 'Live Supervisor IPC pipe did not respond to service ping within 15s');
       const docLiveSup = runDispatchJson(sfRoot, ['doctor'], env);
@@ -529,17 +529,12 @@ export function runCompatibilityGate(opts) {
       assert.equal(docLiveSup.supervisor?.pipeOk, true, 'doctor must observe live Supervisor pipeOk=true');
       const sdRes = runDispatchJson(sfRoot, ['service', 'shutdown'], env, { allowFail: true });
       assert.equal(sdRes.status, 0, 'Live Supervisor service shutdown failed');
-      // Wait for clean Supervisor process exit instead of relying solely on CLI exit code.
-      const exitDeadline = Date.now() + 10_000;
-      while (!supExited && Date.now() < exitDeadline) {
-        const probe = runDispatchJson(sfRoot, ['service', 'ping'], env, { allowFail: true });
-        if (probe.status !== 0) break;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
-      }
-      assert.notEqual(runDispatchJson(sfRoot, ['service', 'ping'], env, { allowFail: true }).status, 0, 'Supervisor pipe must close cleanly after service shutdown');
-      if (supExited && supExitCode !== null) {
-        assert.equal(supExitCode, 0, `Supervisor exited with non-zero code ${supExitCode}`);
-      }
+      const exitResult = await Promise.race([
+        supExitPromise,
+        new Promise(r => setTimeout(() => r({ timeout: true }), 10_000)),
+      ]);
+      assert.ok(!exitResult.timeout, 'Live Supervisor did not exit cleanly within 10s of service shutdown');
+      assert.equal(exitResult.code, 0, `Live Supervisor exited with non-zero code ${exitResult.code} (signal=${exitResult.signal})`);
     } finally {
       try { supChild.kill(); } catch {}
     }
@@ -634,7 +629,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     console.error('Usage: node tools/verify-stable-compat.mjs (--resolve-from-git [--n-plus-1 <ref>] | --bootstrap-candidate <ref> | --n-minus-1 <ref> --n <ref> --n-plus-1 <ref>) [--repo <dir>] [--temp-root <dir>] [--json]');
     process.exit(2);
   }
-  const result = runCompatibilityGate(opts);
+  const result = await runCompatibilityGate(opts);
   if (opts.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
