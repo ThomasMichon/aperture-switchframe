@@ -1679,14 +1679,17 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
           if (delegated.health && typeof delegated.health === 'object') {
             const effectiveProduct = cfg.product || currentManager?.rollbackHold?.savedProductPolicy || null;
             const prevRec = delegated.health.reconcile && typeof delegated.health.reconcile === 'object' ? delegated.health.reconcile : {};
-            const hasRemainingErrors = (prevRec.consecutiveFailures || 0) > 0
-              || (prevRec.phaseErrors && Object.keys(prevRec.phaseErrors).length > 0);
+            const hasRemainingPhaseErrors = prevRec.phaseErrors && Object.keys(prevRec.phaseErrors).length > 0;
+            const hasRemainingSuiteFailures = delegated.health.suites && Object.values(delegated.health.suites).some(s => (s?.consecutiveFailures || 0) > 0);
+            const hasRemainingErrors = hasRemainingPhaseErrors || hasRemainingSuiteFailures;
             delegated.health = {
               ...delegated.health,
               reconcile: {
                 ...prevRec,
                 lastAttemptAt: now,
                 lastSuccessAt: hasRemainingErrors ? (prevRec.lastSuccessAt ?? null) : now,
+                consecutiveFailures: hasRemainingErrors ? (prevRec.consecutiveFailures || 1) : 0,
+                lastError: hasRemainingErrors ? (prevRec.lastError ?? null) : null,
               },
               manager: {
                 ...(delegated.health.manager || {}),
@@ -3394,6 +3397,11 @@ export function rollbackManager(rootInput, { targetVersion = null, releaseHold =
     }
 
     if (targetVersion && targetVersion === activeVersion) {
+      if (currentManager.rollbackHold?.active && rawCfg.product !== undefined) {
+        const heldCfg = mergeVersionedState(rawCfg, {}, { label: 'config.json' });
+        delete heldCfg.product;
+        writeJson(cfgPath, heldCfg);
+      }
       return {
         event: 'unchanged',
         scope: 'manager',
@@ -3493,34 +3501,43 @@ export function rollbackManager(rootInput, { targetVersion = null, releaseHold =
 
     const nowIso = new Date().toISOString();
     const savedProductPolicy = rawCfg.product ?? currentManager.rollbackHold?.savedProductPolicy ?? null;
-    // Record the verified outgoing manager CLI so hold release stays available even after rolling back to an older CLI!
-    const releaseHoldCli = currentManager.slotPath && existsSync(join(currentManager.slotPath, 'cli.mjs'))
-      ? join(currentManager.slotPath, 'cli.mjs')
-      : null;
+    // Preserve an already-verified hold-release CLI across repeated rollbacks so a second explicit
+    // rollback can never replace it with an older slot that predates `--release-hold`.
+    const releaseHoldCli = currentManager.rollbackHold?.releaseHoldCli && existsSync(currentManager.rollbackHold.releaseHoldCli)
+      ? currentManager.rollbackHold.releaseHoldCli
+      : (currentManager.slotPath && existsSync(join(currentManager.slotPath, 'cli.mjs'))
+        ? join(currentManager.slotPath, 'cli.mjs')
+        : null);
+    const holdRecord = {
+      active: true,
+      heldVersion: chosen.version,
+      rolledBackFrom: activeVersion,
+      heldAt: nowIso,
+      savedProductPolicy,
+      releaseHoldCli,
+    };
+    // 3-step crash-safe WAL order:
+    //  1. Durably persist savedProductPolicy & releaseHoldCli in current-manager.json while activeVersion is still selected.
+    //  2. Suspend product in config.json (before older target manager can ever execute).
+    //  3. Atomically flip current-manager.json to chosen.version with rollbackHold active.
+    if (rawCfg.product !== undefined) {
+      writeJson(pointerPath, mergeVersionedState(currentManager, {
+        rollbackHold: { ...holdRecord, active: false, pendingSuspension: true },
+      }, { label: 'current-manager.json' }));
+      const heldCfg = mergeVersionedState(rawCfg, {}, { label: 'config.json' });
+      delete heldCfg.product;
+      writeJson(cfgPath, heldCfg);
+    }
     const nextManager = mergeVersionedState(currentManager, {
       version: chosen.version,
       commit: chosen.commit ?? null,
       slotPath: chosen.slotPath,
       previousVersion: activeVersion,
       rolledBackFrom: activeVersion,
-      rollbackHold: {
-        active: true,
-        heldVersion: chosen.version,
-        rolledBackFrom: activeVersion,
-        heldAt: nowIso,
-        savedProductPolicy,
-        releaseHoldCli,
-      },
+      rollbackHold: holdRecord,
       selectedAt: nowIso,
     }, { label: 'current-manager.json' });
-    // Crash-safe order: durably persist savedProductPolicy in current-manager.json FIRST,
-    // THEN suspend product in config.json (so retry never loses savedProductPolicy!).
     writeJson(pointerPath, nextManager);
-    if (rawCfg.product !== undefined) {
-      const heldCfg = mergeVersionedState(rawCfg, {}, { label: 'config.json' });
-      delete heldCfg.product;
-      writeJson(cfgPath, heldCfg);
-    }
     return {
       event: 'rolled-back',
       scope: 'manager',

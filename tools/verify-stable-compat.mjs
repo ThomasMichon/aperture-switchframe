@@ -501,10 +501,20 @@ export function runCompatibilityGate(opts) {
     assert.equal(readEffectiveDemoSettings().overrideMarker, 'from-n-minus-1');
     assert.equal(readEffectiveDemoSettings().suiteVersion, 'v2');
 
+    function assertReconcileClean(rec, label) {
+      assert.notEqual(rec.manager?.event, 'rejected', `${label} rejected manager: ${JSON.stringify(rec.manager)}`);
+      assert.notEqual(rec.loadout?.event, 'rejected', `${label} rejected loadout: ${JSON.stringify(rec.loadout)}`);
+      assert.notEqual(rec.effectiveLoadout?.event, 'error', `${label} effectiveLoadout error: ${JSON.stringify(rec.effectiveLoadout)}`);
+      assert.ok(!rec.effectiveLoadout?.localOverridesError, `${label} localOverridesError: ${JSON.stringify(rec.effectiveLoadout)}`);
+      assert.notEqual(rec.ledger?.event, 'ledger-error', `${label} ledger error: ${JSON.stringify(rec.ledger)}`);
+      for (const [sid, sres] of Object.entries(rec.suites || {})) {
+        assert.notEqual(sres?.event, 'rejected', `${label} rejected suite ${sid}: ${JSON.stringify(sres)}`);
+      }
+    }
+
     // Run N reconcile with upstream product.git STILL at N+1: rollback hold must keep manager at N!
     const recBackN = runDispatchJson(sfRoot, ['reconcile'], env);
-    assert.notEqual(recBackN.manager?.event, 'rejected', `N reconcile rejected manager after rollback: ${JSON.stringify(recBackN.manager)}`);
-    assert.notEqual(recBackN.suites?.['compat-suite']?.event, 'rejected', `N reconcile rejected suite after rollback: ${JSON.stringify(recBackN.suites)}`);
+    assertReconcileClean(recBackN, 'rollback-N reconcile');
     assert.equal(JSON.parse(readFileSync(join(sfRoot, 'current-manager.json'), 'utf8')).version, `git-${n.slice(0, 12)}`, 'Rolled-back N must NOT bounce back to N+1 while upstream still advertises N+1');
     // Verify hold release works even after rolling back to an older CLI via the recorded releaseHoldCommand!
     if (mgrRb?.releaseHoldCommand) {
