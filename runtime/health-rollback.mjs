@@ -415,10 +415,88 @@ export function createHealthRollbackOps({
     if (!mgrVerified || hasCorruptActiveSuite || Boolean(gateLedgerError) || Boolean(appliedLedgerError) || aggregateFailures >= 3) overall = 'failing';
     else if (aggregateFailures >= 1 || stale || totalPendingGates > 0) overall = 'degraded';
 
+    // Compute live-fleet squawk signal from automatic failure/rollback-hold detections + explicit squawks.json entries.
+    const squawkReasons = [];
+    const addSquawkReason = (sev, code, component, detail, extra = {}) => {
+      squawkReasons.push({ severity: sev, code, component, detail, ...extra });
+    };
+    if (manager.rollbackHoldActive) {
+      addSquawkReason('block', 'rollback-hold-active', 'manager', `Rolled back from ${currentManager.rollbackHold.rolledBackFrom || 'unknown'}`, {
+        blockedVersion: currentManager.rollbackHold.rolledBackFrom ?? null,
+        activeVersion: manager.activeVersion,
+        track: manager.track,
+      });
+    }
+    if (!mgrVerified) {
+      addSquawkReason('block', 'manager-slot-invalid', 'manager', 'Active manager slot failed integrity verification', {
+        activeVersion: manager.activeVersion,
+        commit: manager.commit,
+        track: manager.track,
+      });
+    }
+    if (mgrFailures >= 3) {
+      addSquawkReason('block', 'manager-consecutive-failures', 'manager', manager.lastError || `${mgrFailures} consecutive manager failures`, {
+        count: mgrFailures,
+        commit: manager.commit,
+        track: manager.track,
+      });
+    } else if (mgrFailures >= 1) {
+      addSquawkReason('warn', 'manager-update-failure', 'manager', manager.lastError || 'Manager update failed', {
+        count: mgrFailures,
+        commit: manager.commit,
+        track: manager.track,
+      });
+    }
+    if (gateLedgerError) addSquawkReason('block', 'gates-ledger-invalid', 'manager', gateLedgerError);
+    if (appliedLedgerError) addSquawkReason('block', 'applied-ledger-invalid', 'manager', appliedLedgerError);
+    for (const [sid, sh] of Object.entries(suites)) {
+      if (!sh.slotValid && sh.lastError) {
+        addSquawkReason('block', 'suite-slot-invalid', `suite:${sid}`, sh.lastError, { suiteId: sid, track: sh.track, revision: sh.revision });
+      }
+      if (sh.consecutiveFailures >= 3) {
+        addSquawkReason('block', 'suite-consecutive-failures', `suite:${sid}`, sh.lastError || `${sh.consecutiveFailures} consecutive suite failures`, {
+          suiteId: sid,
+          count: sh.consecutiveFailures,
+          track: sh.track,
+          revision: sh.revision,
+        });
+      } else if (sh.consecutiveFailures >= 1) {
+        addSquawkReason('warn', 'suite-update-failure', `suite:${sid}`, sh.lastError || 'Suite update failed', {
+          suiteId: sid,
+          count: sh.consecutiveFailures,
+          track: sh.track,
+          revision: sh.revision,
+        });
+      }
+    }
+    if (stale) {
+      addSquawkReason('warn', 'reconcile-stale', 'reconcile', `Last successful reconcile was ${ageMinutes}m ago (> ${staleAfterMinutes}m)`);
+    }
+    // Include active explicit squawks from <root>/squawks.json matching the currently active manager or suite revision/commit.
+    const explicitSquawks = readActiveExplicitSquawks(root, manager, suites);
+    for (const sq of explicitSquawks) {
+      addSquawkReason(sq.severity === 'warn' ? 'warn' : 'block', 'explicit-squawk', sq.component, sq.reason, {
+        ...(sq.suiteId ? { suiteId: sq.suiteId } : {}),
+        commit: sq.commit ?? null,
+        version: sq.version ?? null,
+        track: sq.track ?? null,
+        reportedAt: sq.reportedAt ?? null,
+        source: sq.source ?? 'operator',
+      });
+    }
+    const squawkSeverity = squawkReasons.some(r => r.severity === 'block')
+      ? 'block'
+      : (squawkReasons.some(r => r.severity === 'warn') ? 'warn' : 'none');
+
     return {
       schemaVersion: 1,
       overall,
       trackSummary,
+      squawk: {
+        squawking: squawkReasons.length > 0,
+        severity: squawkSeverity,
+        reasons: squawkReasons,
+      },
       ...(gateLedgerError ? { gateLedgerError } : {}),
       ...(appliedLedgerError ? { appliedLedgerError } : {}),
       reconcile: {
@@ -626,5 +704,112 @@ export function createHealthRollbackOps({
     });
   }
 
-  return { computeReconcileHealth, buildHealthSnapshot, rollbackManager };
+  function squawksPath(root) {
+    return join(root, 'squawks.json');
+  }
+
+  function readSquawkDoc(root) {
+    const p = squawksPath(root);
+    if (!existsSync(p)) return { schemaVersion: 1, entries: [] };
+    const doc = readVersionedState(p, { limit: FILE_LIMIT, label: 'squawks.json' });
+    return { ...doc, entries: Array.isArray(doc.entries) ? doc.entries : [] };
+  }
+
+  function readActiveExplicitSquawks(root, managerHealth, suitesHealth) {
+    let doc;
+    try { doc = readSquawkDoc(root); } catch { return []; }
+    return doc.entries.filter(e => {
+      if (!e || typeof e !== 'object' || typeof e.reason !== 'string' || !e.reason.trim()) return false;
+      if (e.suiteId) {
+        const sh = suitesHealth?.[e.suiteId];
+        if (!sh) return false;
+        if (e.revision && sh.revision && e.revision !== sh.revision) return false;
+        return true;
+      }
+      if (e.commit && managerHealth?.commit && e.commit !== managerHealth.commit) return false;
+      if (e.version && managerHealth?.activeVersion && e.version !== managerHealth.activeVersion) return false;
+      return true;
+    });
+  }
+
+  function recordSquawk(rootInput, { suiteId = null, reason, severity = 'block', source = 'operator' } = {}) {
+    const root = normalizeLocalPath(rootInput);
+    const cleanReason = typeof reason === 'string' ? reason.trim() : '';
+    if (!cleanReason || cleanReason.length > 512) {
+      throw new Error('squawk requires a non-empty --reason (1..512 chars)');
+    }
+    if (!['block', 'warn'].includes(severity)) {
+      throw new Error(`Invalid squawk severity "${severity}" (expected: block | warn)`);
+    }
+    return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+      const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
+      const currentManager = readVersionedState(join(root, 'current-manager.json'), { limit: 8192, label: 'current-manager.json' });
+      let entry;
+      if (suiteId) {
+        const policy = cfg.suites?.[suiteId] || cfg.loadout?.allowedSuites?.[suiteId];
+        if (!policy) throw new Error(`Unknown suite for squawk: ${suiteId}`);
+        const suiteDir = resolveSuiteDir(root, suiteId, policy);
+        let installed = null;
+        try { installed = readInstalledSuiteSlot(suiteDir); } catch {}
+        entry = {
+          component: `suite:${suiteId}`,
+          suiteId,
+          track: classifyReleaseTrack(policy),
+          revision: installed?.revision ?? null,
+          commit: installed?.commit ?? null,
+          severity,
+          reason: cleanReason,
+          source: String(source || 'operator').slice(0, 64),
+          reportedAt: new Date().toISOString(),
+        };
+      } else {
+        const effProd = cfg.product || currentManager?.rollbackHold?.savedProductPolicy || null;
+        entry = {
+          component: 'manager',
+          suiteId: null,
+          track: classifyReleaseTrack(effProd),
+          version: currentManager?.version ?? null,
+          commit: currentManager?.commit ?? null,
+          severity,
+          reason: cleanReason,
+          source: String(source || 'operator').slice(0, 64),
+          reportedAt: new Date().toISOString(),
+        };
+      }
+      const existing = readSquawkDoc(root);
+      const retained = existing.entries
+        .filter(e => !(e.component === entry.component && e.reason === entry.reason))
+        .slice(-49);
+      retained.push(entry);
+      const next = mergeVersionedState(existing, { entries: retained }, { label: 'squawks.json' });
+      const bytes = Buffer.byteLength(`${JSON.stringify(next, null, 2)}\n`, 'utf8');
+      if (bytes > FILE_LIMIT) {
+        throw new Error(`Refusing to write oversized squawks.json (${bytes} bytes > ${FILE_LIMIT} byte limit)`);
+      }
+      writeJson(squawksPath(root), next);
+      return { event: 'squawk-recorded', entry, activeCount: retained.length };
+    });
+  }
+
+  function clearSquawks(rootInput, { suiteId = null } = {}) {
+    const root = normalizeLocalPath(rootInput);
+    return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+      const existing = readSquawkDoc(root);
+      const before = existing.entries.length;
+      const retained = suiteId
+        ? existing.entries.filter(e => e.suiteId !== suiteId)
+        : [];
+      const next = mergeVersionedState(existing, { entries: retained }, { label: 'squawks.json' });
+      writeJson(squawksPath(root), next);
+      return { event: 'squawks-cleared', clearedCount: before - retained.length, remainingCount: retained.length };
+    });
+  }
+
+  function listSquawks(rootInput) {
+    const root = normalizeLocalPath(rootInput);
+    const doc = readSquawkDoc(root);
+    return { schemaVersion: doc.schemaVersion ?? 1, root, entries: doc.entries };
+  }
+
+  return { computeReconcileHealth, buildHealthSnapshot, rollbackManager, recordSquawk, clearSquawks, listSquawks };
 }

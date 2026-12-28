@@ -113,9 +113,10 @@ export async function main(argv, context = {}) {
   }
 
   const {
-    bootstrap, doctor, drainGates, exportGates, gc, ledger, listGates, promote, reconcile, reconcileUnlocked, releaseGates,
-    resolveBootstrapParams, rollbackManager, rollbackSuite, runInteractiveInit, runSupervisor, selfCheck, sendSupervisorCommand,
-    startResidentApp, startSupervisor, status, uninstall,
+    bootstrap, clearSquawks, doctor, drainGates, exportGates, gc, ledger, listGates, listSquawks, promote,
+    reconcile, reconcileUnlocked, recordSquawk, releaseGates, resolveBootstrapParams, rollbackManager, rollbackSuite,
+    runInteractiveInit, runSupervisor, selfCheck, sendSupervisorCommand, startResidentApp, startSupervisor,
+    status, uninstall,
   } = await loadManager();
 
   if (command === 'init') {
@@ -245,6 +246,23 @@ export async function main(argv, context = {}) {
 
   if (command === 'status') {
     console.log(JSON.stringify(status(root)));
+    return;
+  }
+
+  if (command === 'squawk') {
+    const suiteId = typeof flags.suite === 'string' ? flags.suite : null;
+    if (flags.clear) {
+      console.log(JSON.stringify(clearSquawks(root, { suiteId })));
+      return;
+    }
+    if (flags.list || (!flags.reason && rest.length === 0)) {
+      console.log(JSON.stringify(listSquawks(root)));
+      return;
+    }
+    const reason = typeof flags.reason === 'string' ? flags.reason : rest.join(' ');
+    const severity = typeof flags.severity === 'string' ? flags.severity : 'block';
+    const source = typeof flags.source === 'string' ? flags.source : 'operator';
+    console.log(JSON.stringify(recordSquawk(root, { suiteId, reason, severity, source })));
     return;
   }
 

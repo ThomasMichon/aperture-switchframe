@@ -2956,6 +2956,9 @@ const {
   computeReconcileHealth,
   buildHealthSnapshot,
   rollbackManager,
+  recordSquawk,
+  clearSquawks,
+  listSquawks,
 } = createHealthRollbackOps({
   validateConfig,
   recoverPendingReleases,
@@ -2963,7 +2966,7 @@ const {
   emptyGateLedger,
   unmetGatesForSuite,
 });
-export { rollbackManager };
+export { rollbackManager, recordSquawk, clearSquawks, listSquawks };
 // Strictly read-only health & prerequisite audit for Switchframe.
 export async function doctor(rootInput) {
   const root = normalizeLocalPath(rootInput);

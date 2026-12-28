@@ -15,7 +15,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -479,6 +479,56 @@ export function runCompatibilityGate(opts) {
     assert.equal(runDispatchJson(sfRoot, ['suite-cmd', '--suite', 'compat-suite', '--', 'ping'], env).version, 'v2');
     runDispatchJson(sfRoot, ['reconcile'], env);
     assert.equal(runDispatchJson(sfRoot, ['suite-cmd', '--suite', 'compat-suite', '--', 'ping'], env).version, 'v3');
+
+    // Real-world gauntlet on N+1:
+    // 1. Execute real shared peer binstub (`compat` / `compat.cmd`) directly as an operator would.
+    const peerBinDir = join(workRoot, '.aperture', 'bin');
+    const peerStub = join(peerBinDir, process.platform === 'win32' ? 'compat.cmd' : 'compat');
+    assert.ok(existsSync(peerStub), `Missing shared peer binstub at ${peerStub}`);
+    const peerOut = process.platform === 'win32'
+      ? runCmd(process.env.COMSPEC || 'cmd.exe', ['/d', '/c', peerStub, 'ping'], { cwd: workRoot, env }).stdout
+      : runCmd(peerStub, ['ping'], { cwd: workRoot, env }).stdout;
+    const peerParsed = JSON.parse(peerOut.trim().split(/\r?\n/u).filter(Boolean).pop());
+    assert.equal(peerParsed.version, 'v3', 'Shared peer binstub must execute active v3 suite');
+
+    // 2. Exercise live-fleet squawk command (if supported by N+1) and verify status().health.squawk.
+    const squawkProbe = runDispatchJson(sfRoot, ['squawk', '--list'], env, { allowFail: true });
+    if (squawkProbe.status === 0) {
+      const sqRec = runDispatchJson(sfRoot, ['squawk', '--reason', 'gauntlet-probe-squawk', '--severity', 'block'], env);
+      assert.equal(sqRec.event, 'squawk-recorded');
+      const stSquawk = runDispatchJson(sfRoot, ['status'], env);
+      assert.equal(stSquawk.health?.squawk?.squawking, true);
+      assert.equal(stSquawk.health?.squawk?.severity, 'block');
+      const sqClr = runDispatchJson(sfRoot, ['squawk', '--clear'], env);
+      assert.equal(sqClr.event, 'squawks-cleared');
+      assert.equal(runDispatchJson(sfRoot, ['status'], env).health?.squawk?.squawking, false);
+    }
+
+    // 3. Boot a real live Supervisor process on N+1, verify IPC `service ping` & `doctor().supervisor.pipeOk`, and shut down cleanly!
+    const supChild = spawn(process.execPath, [
+      join(sfRoot, 'bin', 'dispatch.mjs'), 'supervisor', '--local-only', '--skip-initial-reconcile',
+    ], { cwd: sfRoot, env, stdio: 'ignore', windowsHide: true });
+    try {
+      let pingOk = false;
+      const pingDeadline = Date.now() + 15_000;
+      while (Date.now() < pingDeadline) {
+        const pRes = runDispatchJson(sfRoot, ['service', 'ping'], env, { allowFail: true });
+        if (pRes.status === 0 && (pRes.stdout || '').includes('"ok":true')) {
+          pingOk = true;
+          break;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+      }
+      assert.equal(pingOk, true, 'Live Supervisor IPC pipe did not respond to service ping within 15s');
+      const docLiveSup = runDispatchJson(sfRoot, ['doctor'], env);
+      assert.equal(docLiveSup.healthy, true);
+      assert.equal(docLiveSup.supervisor?.pipeOk, true, 'doctor must observe live Supervisor pipeOk=true');
+      const sdRes = runDispatchJson(sfRoot, ['service', 'shutdown'], env, { allowFail: true });
+      assert.equal(sdRes.status, 0, 'Live Supervisor service shutdown failed');
+    } finally {
+      try { supChild.kill(); } catch {}
+    }
+
     steps.push({ phase: 'upgrade-N-to-N+1', ok: true, managerVersion: curNp1.version, suiteVersion: 'v3', suiteCommit: suiteV3Sha });
 
     // Phase 4: Roll back N+1 -> N while upstream product.git STILL advertises N+1, proving rollbackHold
