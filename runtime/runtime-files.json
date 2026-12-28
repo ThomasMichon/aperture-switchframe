@@ -1,6 +1,7 @@
 [
   "cli.mjs",
   "git.mjs",
+  "health-rollback.mjs",
   "manager.mjs",
   "os-supervisor.mjs",
   "store.mjs",

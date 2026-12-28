@@ -426,9 +426,13 @@ describe('switchframe pure unit contracts', () => {
       () => decodeSuiteManifest(makeBytes({ retirements: [{ id: 'bad-scope', kind: 'stateDir', action: 'archive', scope: 'typo-scope', target: 'x' }] }), () => filesJson),
       /Invalid retirement scope/i,
     );
-    // runtime/runtime-files.json MUST match RUNTIME_FILES so existing hosts self-update with ledger.mjs!
+    // runtime/runtime-files.json MUST match RUNTIME_FILES and every runtime module MUST stay under FILE_LIMIT (256 KiB)!
     const runtimeFilesJson = JSON.parse(readFileSync(join(REPO_ROOT, 'runtime', 'runtime-files.json'), 'utf8'));
     assert.deepEqual(runtimeFilesJson, RUNTIME_FILES);
+    for (const modName of RUNTIME_FILES) {
+      const sz = readFileSync(join(REPO_ROOT, 'runtime', modName)).length;
+      assert.ok(sz < 256 * 1024, `runtime/${modName} (${sz} bytes) must stay strictly below FILE_LIMIT (262144 bytes) so existing hosts can self-update`);
+    }
     const validDecoded = decodeSuiteManifest(makeBytes({
       resources: {
         stateDirs: [{ id: 'gw-cache', path: 'gw-cache', class: 'cache' }],
