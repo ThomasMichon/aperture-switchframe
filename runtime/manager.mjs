@@ -1677,12 +1677,21 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
             checkedAt: now,
           };
           if (delegated.health && typeof delegated.health === 'object') {
+            const effectiveProduct = cfg.product || currentManager?.rollbackHold?.savedProductPolicy || null;
+            const prevRec = delegated.health.reconcile && typeof delegated.health.reconcile === 'object' ? delegated.health.reconcile : {};
+            const hasRemainingErrors = (prevRec.consecutiveFailures || 0) > 0
+              || (prevRec.phaseErrors && Object.keys(prevRec.phaseErrors).length > 0);
             delegated.health = {
               ...delegated.health,
+              reconcile: {
+                ...prevRec,
+                lastAttemptAt: now,
+                lastSuccessAt: hasRemainingErrors ? (prevRec.lastSuccessAt ?? null) : now,
+              },
               manager: {
                 ...(delegated.health.manager || {}),
-                track: classifyReleaseTrack(cfg.product),
-                branch: cfg.product?.branch ?? null,
+                track: classifyReleaseTrack(effectiveProduct),
+                branch: effectiveProduct?.branch ?? null,
                 activeVersion: prod.version,
                 commit: prod.commit ?? null,
                 lastEvent: 'updated',
@@ -3110,11 +3119,12 @@ function computeReconcileHealth({
 }) {
   const prevHealthRaw = prevState?.health && typeof prevState.health === 'object' ? prevState.health : {};
   const prevMgr = prevHealthRaw.manager && typeof prevHealthRaw.manager === 'object' ? prevHealthRaw.manager : {};
+  const effectiveProduct = cfg.product || currentManager?.rollbackHold?.savedProductPolicy || null;
   const mgrFailed = managerAttempted && managerResult?.event === 'rejected';
   const managerHealthPatch = managerAttempted
     ? {
-        track: classifyReleaseTrack(cfg.product),
-        branch: cfg.product?.branch ?? null,
+        track: classifyReleaseTrack(effectiveProduct),
+        branch: effectiveProduct?.branch ?? null,
         activeVersion: currentManager?.version ?? null,
         commit: managerResult?.commit ?? currentManager?.commit ?? null,
         lastEvent: managerResult?.event ?? 'unchanged',
@@ -3124,8 +3134,8 @@ function computeReconcileHealth({
         lastError: mgrFailed ? (managerResult?.reason || 'unknown manager error') : null,
       }
     : {
-        track: classifyReleaseTrack(cfg.product),
-        branch: cfg.product?.branch ?? null,
+        track: classifyReleaseTrack(effectiveProduct),
+        branch: effectiveProduct?.branch ?? null,
         activeVersion: currentManager?.version ?? null,
         commit: currentManager?.commit ?? null,
         lastEvent: managerResult?.event === 'rollback-held' ? 'rollback-held' : (prevMgr.lastEvent ?? managerResult?.event ?? null),
@@ -3249,12 +3259,13 @@ function buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolic
   const stale = ageMinutes !== null && ageMinutes > staleAfterMinutes;
 
   const rollbackTargetVersion = findManagerRollbackTarget(root, currentManager, cfg, gateLedger);
+  const effectiveProduct = cfg.product || currentManager?.rollbackHold?.savedProductPolicy || null;
   const mgrFailures = Number.isSafeInteger(storedMgr.consecutiveFailures)
     ? storedMgr.consecutiveFailures
     : (lastState?.manager?.event === 'rejected' ? 1 : 0);
   const manager = {
-    track: classifyReleaseTrack(cfg.product),
-    branch: cfg.product?.branch ?? null,
+    track: classifyReleaseTrack(effectiveProduct),
+    branch: effectiveProduct?.branch ?? null,
     activeVersion: currentManager?.version ?? currentManager?.versionId ?? null,
     commit: currentManager?.commit ?? null,
     lastEvent: storedMgr.lastEvent ?? lastState?.manager?.event ?? null,
@@ -3373,6 +3384,7 @@ export function rollbackManager(rootInput, { targetVersion = null, releaseHold =
       if (!currentManager.rollbackHold?.active) {
         return { event: 'unchanged', scope: 'manager', holdReleased: false, version: activeVersion };
       }
+      // Crash-safe order: restore config.json.product FIRST, then clear rollbackHold in current-manager.json!
       if (currentManager.rollbackHold.savedProductPolicy) {
         writeJson(cfgPath, mergeVersionedState(rawCfg, { product: currentManager.rollbackHold.savedProductPolicy }, { label: 'config.json' }));
       }
@@ -3394,6 +3406,12 @@ export function rollbackManager(rootInput, { targetVersion = null, releaseHold =
 
     // Default rollback against an already-held rollback version is idempotent rather than reversing the rollback!
     if (!targetVersion && currentManager.rollbackHold?.active && currentManager.rollbackHold.heldVersion === activeVersion) {
+      // Ensure config.json.product suspension completed if a prior attempt was interrupted after pointer write.
+      if (rawCfg.product !== undefined) {
+        const heldCfg = mergeVersionedState(rawCfg, {}, { label: 'config.json' });
+        delete heldCfg.product;
+        writeJson(cfgPath, heldCfg);
+      }
       return {
         event: 'unchanged',
         scope: 'manager',
@@ -3407,12 +3425,37 @@ export function rollbackManager(rootInput, { targetVersion = null, releaseHold =
     }
 
     const candidates = listRetainedManagerSlots(root).filter(s => s.version !== activeVersion);
-    const verifyCandidate = cand => {
+    const validateCandidate = cand => {
       const manifest = verifyManagerSlot(cand.slotPath);
       if (manifest.version !== cand.version) {
         throw new Error(`Rollback target manager manifest version "${manifest.version}" does not match slot "${cand.version}"`);
       }
-      return manifest;
+      let checkInfo = null;
+      if (typeof selfCheckFn === 'function') {
+        checkInfo = selfCheckFn(cand.slotPath, root);
+      } else {
+        const cleanEnv = buildMinimalEnv({ extraPath: [dirname(process.execPath)] });
+        const check = spawnSync(process.execPath, [join(cand.slotPath, 'cli.mjs'), 'self-check', '--root', root], {
+          cwd: root,
+          env: cleanEnv,
+          windowsHide: true,
+          shell: false,
+          encoding: 'utf8',
+          timeout: 15_000,
+        });
+        if (check.error || check.status !== 0) {
+          throw new Error(`Rollback target manager ${cand.version} self-check failed: ${(check.stderr || check.error?.message || '').trim()}`);
+        }
+        try { checkInfo = JSON.parse((check.stdout || '').trim()); } catch {}
+      }
+      const features = Array.isArray(checkInfo?.features) ? checkInfo.features : [];
+      if (Object.keys(curLedger.pending).length > 0 && !features.includes('sequenced-gates')) {
+        throw new Error(`Refusing manager rollback to ${cand.version}: target manager lacks sequenced-gates support while gates are pending`);
+      }
+      if ((cfg.loadout || curLedger.pendingLoadout || existsSync(loadoutPointerPath(root))) && !features.includes('dynamic-loadout-v1')) {
+        throw new Error(`Refusing manager rollback to ${cand.version}: target manager lacks dynamic-loadout-v1 support while loadout state is active`);
+      }
+      return { manifest, features };
     };
 
     let chosen = null;
@@ -3421,9 +3464,9 @@ export function rollbackManager(rootInput, { targetVersion = null, releaseHold =
       if (!chosen) {
         throw new Error(`Requested manager rollback slot "${targetVersion}" not found in ${join(root, 'versions')}`);
       }
-      verifyCandidate(chosen);
+      validateCandidate(chosen);
     } else {
-      // Match health eligibility order: try previousVersion first, falling through to newest verified alternate slot!
+      // Match health eligibility order: try previousVersion first, falling through to newest verified & self-check-passing slot!
       const ordered = [];
       if (currentManager.previousVersion) {
         const prev = candidates.find(s => s.version === currentManager.previousVersion);
@@ -3435,7 +3478,7 @@ export function rollbackManager(rootInput, { targetVersion = null, releaseHold =
       let lastErr = null;
       for (const cand of ordered) {
         try {
-          verifyCandidate(cand);
+          validateCandidate(cand);
           chosen = cand;
           break;
         } catch (err) {
@@ -3448,34 +3491,12 @@ export function rollbackManager(rootInput, { targetVersion = null, releaseHold =
       }
     }
 
-    let checkInfo = null;
-    if (typeof selfCheckFn === 'function') {
-      checkInfo = selfCheckFn(chosen.slotPath, root);
-    } else {
-      const cleanEnv = buildMinimalEnv({ extraPath: [dirname(process.execPath)] });
-      const check = spawnSync(process.execPath, [join(chosen.slotPath, 'cli.mjs'), 'self-check', '--root', root], {
-        cwd: root,
-        env: cleanEnv,
-        windowsHide: true,
-        shell: false,
-        encoding: 'utf8',
-        timeout: 15_000,
-      });
-      if (check.error || check.status !== 0) {
-        throw new Error(`Rollback target manager ${chosen.version} self-check failed: ${(check.stderr || check.error?.message || '').trim()}`);
-      }
-      try { checkInfo = JSON.parse((check.stdout || '').trim()); } catch {}
-    }
-    const features = Array.isArray(checkInfo?.features) ? checkInfo.features : [];
-    if (Object.keys(curLedger.pending).length > 0 && !features.includes('sequenced-gates')) {
-      throw new Error(`Refusing manager rollback to ${chosen.version}: target manager lacks sequenced-gates support while gates are pending`);
-    }
-    if ((cfg.loadout || curLedger.pendingLoadout || existsSync(loadoutPointerPath(root))) && !features.includes('dynamic-loadout-v1')) {
-      throw new Error(`Refusing manager rollback to ${chosen.version}: target manager lacks dynamic-loadout-v1 support while loadout state is active`);
-    }
-
     const nowIso = new Date().toISOString();
     const savedProductPolicy = rawCfg.product ?? currentManager.rollbackHold?.savedProductPolicy ?? null;
+    // Record the verified outgoing manager CLI so hold release stays available even after rolling back to an older CLI!
+    const releaseHoldCli = currentManager.slotPath && existsSync(join(currentManager.slotPath, 'cli.mjs'))
+      ? join(currentManager.slotPath, 'cli.mjs')
+      : null;
     const nextManager = mergeVersionedState(currentManager, {
       version: chosen.version,
       commit: chosen.commit ?? null,
@@ -3488,17 +3509,18 @@ export function rollbackManager(rootInput, { targetVersion = null, releaseHold =
         rolledBackFrom: activeVersion,
         heldAt: nowIso,
         savedProductPolicy,
+        releaseHoldCli,
       },
       selectedAt: nowIso,
     }, { label: 'current-manager.json' });
-    // Suspend product self-update in config.json so even older retained managers predating
-    // `rollbackHold` stay on the rolled-back version until `--release-hold` restores it.
+    // Crash-safe order: durably persist savedProductPolicy in current-manager.json FIRST,
+    // THEN suspend product in config.json (so retry never loses savedProductPolicy!).
+    writeJson(pointerPath, nextManager);
     if (rawCfg.product !== undefined) {
       const heldCfg = mergeVersionedState(rawCfg, {}, { label: 'config.json' });
       delete heldCfg.product;
       writeJson(cfgPath, heldCfg);
     }
-    writeJson(pointerPath, nextManager);
     return {
       event: 'rolled-back',
       scope: 'manager',
@@ -3507,6 +3529,7 @@ export function rollbackManager(rootInput, { targetVersion = null, releaseHold =
       commit: nextManager.commit,
       slotPath: chosen.slotPath,
       rollbackHold: nextManager.rollbackHold,
+      ...(releaseHoldCli ? { releaseHoldCommand: [process.execPath, releaseHoldCli, 'rollback', '--manager', '--release-hold', '--root', root] } : {}),
     };
   });
 }

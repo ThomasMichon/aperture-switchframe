@@ -445,7 +445,10 @@ export function runCompatibilityGate(opts) {
     assert.equal(stNp1.manager?.activeVersion, `git-${nPlus1.slice(0, 12)}`);
     assert.equal(stNp1.health?.overall, 'healthy', `Expected N+1 health.overall=healthy, got ${JSON.stringify(stNp1.health)}`);
     assert.equal(stNp1.health?.manager?.track, 'stable');
-    assert.equal(stNp1.health?.manager?.rollbackReady, n !== nPlus1, 'Default GC must retain verified N slot for manager rollback');
+    if (n !== nPlus1) {
+      assert.equal(stNp1.health?.manager?.rollbackReady, true, 'Default GC must retain verified N slot for manager rollback');
+      assert.equal(stNp1.health?.manager?.rollbackTargetVersion, `git-${n.slice(0, 12)}`);
+    }
     assert.equal(stNp1.health?.suites?.['compat-suite']?.rollbackReady, true, 'Default GC must retain verified v2 slot for suite rollback');
 
     const docNp1 = runDispatchJson(sfRoot, ['doctor'], env);
@@ -470,8 +473,9 @@ export function runCompatibilityGate(opts) {
     // prevents even an older retained manager (N) from bouncing back onto N+1 on its next reconcile!
     git(join(suiteWork, 'repo'), ['push', '--force', 'origin', `${suiteV2Sha}:refs/heads/stable`], { env });
 
+    let mgrRb = null;
     if (n !== nPlus1) {
-      const mgrRb = runDispatchJson(sfRoot, ['rollback', '--manager', '--slot', `git-${n.slice(0, 12)}`], env);
+      mgrRb = runDispatchJson(sfRoot, ['rollback', '--manager', '--slot', `git-${n.slice(0, 12)}`], env);
       assert.equal(mgrRb.event, 'rolled-back', `Manager rollback failed: ${JSON.stringify(mgrRb)}`);
       assert.equal(mgrRb.version, `git-${n.slice(0, 12)}`);
     }
@@ -502,6 +506,13 @@ export function runCompatibilityGate(opts) {
     assert.notEqual(recBackN.manager?.event, 'rejected', `N reconcile rejected manager after rollback: ${JSON.stringify(recBackN.manager)}`);
     assert.notEqual(recBackN.suites?.['compat-suite']?.event, 'rejected', `N reconcile rejected suite after rollback: ${JSON.stringify(recBackN.suites)}`);
     assert.equal(JSON.parse(readFileSync(join(sfRoot, 'current-manager.json'), 'utf8')).version, `git-${n.slice(0, 12)}`, 'Rolled-back N must NOT bounce back to N+1 while upstream still advertises N+1');
+    // Verify hold release works even after rolling back to an older CLI via the recorded releaseHoldCommand!
+    if (mgrRb?.releaseHoldCommand) {
+      const [exe, ...cmdArgs] = mgrRb.releaseHoldCommand;
+      const relRes = JSON.parse(runCmd(exe, cmdArgs, { cwd: sfRoot, env }).stdout.trim());
+      assert.equal(relRes.event, 'hold-released', `releaseHoldCommand failed: ${JSON.stringify(relRes)}`);
+      assert.ok(JSON.parse(readFileSync(join(sfRoot, 'config.json'), 'utf8')).product, 'config.json.product must be restored after hold release');
+    }
     const docAfterRecN = runDispatchJson(sfRoot, ['doctor'], env);
     assert.equal(docAfterRecN.healthy, true, `N doctor unhealthy after reconcile: ${JSON.stringify(docAfterRecN.findings)}`);
     steps.push({ phase: 'rollback-N+1-to-N', ok: true, managerVersion: curBackN.version, suiteVersion: 'v2' });
