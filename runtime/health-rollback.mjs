@@ -301,6 +301,10 @@ export function createHealthRollbackOps({
 
     const baseForMerge = { ...prevHealthRaw };
     delete baseForMerge.suites;
+    if (baseForMerge.reconcile && typeof baseForMerge.reconcile === 'object') {
+      baseForMerge.reconcile = { ...baseForMerge.reconcile };
+      delete baseForMerge.reconcile.phaseErrors;
+    }
     const merged = mergeVersionedState(baseForMerge, {
       reconcile: reconcilePatch,
       manager: managerHealthPatch,
@@ -308,7 +312,7 @@ export function createHealthRollbackOps({
     return { ...merged, suites: suitesHealth };
   }
 
-  function buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolicies, gateLedger, { nowMs = Date.now(), mgrVerified = true, gateLedgerError = null } = {}) {
+  function buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolicies, gateLedger, { nowMs = Date.now(), mgrVerified = true, gateLedgerError = null, appliedLedgerError = null } = {}) {
     const stored = lastState?.health && typeof lastState.health === 'object' ? lastState.health : {};
     const storedMgr = stored.manager && typeof stored.manager === 'object' ? stored.manager : {};
     const storedRec = stored.reconcile && typeof stored.reconcile === 'object' ? stored.reconcile : {};
@@ -387,7 +391,7 @@ export function createHealthRollbackOps({
         lastFailureAt: sStored.lastFailureAt ?? (lastSuiteRec?.event === 'rejected' ? (lastSuiteRec.checkedAt ?? null) : null),
         consecutiveFailures: failures,
         lastError: slotError || sStored.lastError || (lastSuiteRec?.event === 'rejected' ? (lastSuiteRec.reason ?? null) : null),
-        slotValid: !slotError,
+        slotValid: Boolean(installed) && !slotError,
         rollbackReady: Boolean(rollbackTargetSlot),
         rollbackTargetSlot,
         pendingGatesCount,
@@ -407,7 +411,7 @@ export function createHealthRollbackOps({
     const aggregateFailures = Math.max(maxFailures, reconcileFailures);
 
     let overall = 'healthy';
-    if (!mgrVerified || hasCorruptActiveSuite || Boolean(gateLedgerError) || aggregateFailures >= 3) overall = 'failing';
+    if (!mgrVerified || hasCorruptActiveSuite || Boolean(gateLedgerError) || Boolean(appliedLedgerError) || aggregateFailures >= 3) overall = 'failing';
     else if (aggregateFailures >= 1 || stale || totalPendingGates > 0) overall = 'degraded';
 
     return {
@@ -415,6 +419,7 @@ export function createHealthRollbackOps({
       overall,
       trackSummary,
       ...(gateLedgerError ? { gateLedgerError } : {}),
+      ...(appliedLedgerError ? { appliedLedgerError } : {}),
       reconcile: {
         lastAttemptAt,
         lastSuccessAt,
@@ -445,7 +450,7 @@ export function createHealthRollbackOps({
       if (!activeVersion) throw new Error('current-manager.json is missing active version');
 
       if (releaseHold) {
-        if (!currentManager.rollbackHold?.active) {
+        if (!currentManager.rollbackHold?.active && !currentManager.rollbackHold?.pendingSuspension) {
           return { event: 'unchanged', scope: 'manager', holdReleased: false, version: activeVersion };
         }
         // Crash-safe order: restore config.json.product FIRST, then clear rollbackHold in current-manager.json!

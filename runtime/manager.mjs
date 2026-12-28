@@ -3051,7 +3051,17 @@ export async function doctor(rootInput) {
       findings.push({ severity: 'error', code: 'gates-ledger-invalid', detail: docGateLedgerError });
     }
   }
-  const health = buildHealthSnapshot(root, cfg, curMgr, lastState, docPolicies, docGateLedger, { mgrVerified, gateLedgerError: docGateLedgerError });
+  let docAppliedLedgerError = null;
+  try { assertLedgerCompatible(root); }
+  catch (err) {
+    docAppliedLedgerError = err?.message || 'Invalid or unsupported applied-ledger.json';
+    findings.push({ severity: 'error', code: 'applied-ledger-invalid', detail: docAppliedLedgerError });
+  }
+  const health = buildHealthSnapshot(root, cfg, curMgr, lastState, docPolicies, docGateLedger, {
+    mgrVerified,
+    gateLedgerError: docGateLedgerError,
+    appliedLedgerError: docAppliedLedgerError,
+  });
   if (health.manager.consecutiveFailures >= 1) {
     findings.push({
       severity: 'warning',
@@ -3176,6 +3186,7 @@ export function status(rootInput) {
   let effectiveLoadout = null;
   try { effectiveLoadout = readEffectiveLoadout(root)?.pointer ?? null; } catch { /* Report null if unreadable. */ }
   let appliedLedger = null;
+  let appliedLedgerError = null;
   try {
     const l = readAppliedLedger(root);
     appliedLedger = {
@@ -3186,9 +3197,14 @@ export function status(rootInput) {
       pendingMaintenanceCount: Array.isArray(l.pendingMaintenance) ? l.pendingMaintenance.length : 0,
       systemDepRefcounts: l.systemDepRefcounts || {},
     };
-  } catch { /* Report null if unreadable. */ }
+  } catch (err) {
+    appliedLedgerError = err?.message || 'Invalid or unsupported applied-ledger.json';
+  }
 
-  const health = buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolicies, gateLedger, { gateLedgerError });
+  const health = buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolicies, gateLedger, {
+    gateLedgerError,
+    appliedLedgerError,
+  });
 
   return {
     observedAt: new Date().toISOString(),
