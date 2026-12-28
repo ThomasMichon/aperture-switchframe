@@ -2956,6 +2956,9 @@ const {
   computeReconcileHealth,
   buildHealthSnapshot,
   rollbackManager,
+  recordSquawk,
+  clearSquawks,
+  listSquawks,
 } = createHealthRollbackOps({
   validateConfig,
   recoverPendingReleases,
@@ -2963,7 +2966,7 @@ const {
   emptyGateLedger,
   unmetGatesForSuite,
 });
-export { rollbackManager };
+export { rollbackManager, recordSquawk, clearSquawks, listSquawks };
 // Strictly read-only health & prerequisite audit for Switchframe.
 export async function doctor(rootInput) {
   const root = normalizeLocalPath(rootInput);
@@ -3206,7 +3209,22 @@ export function status(rootInput) {
     appliedLedgerError = err?.message || 'Invalid or unsupported applied-ledger.json';
   }
 
+  let statusMgrVerified = true;
+  if (currentManager?.slotPath && existsSync(join(currentManager.slotPath, 'manifest.json'))) {
+    try {
+      const m = verifyManagerSlot(currentManager.slotPath);
+      if (currentManager.version && m.version !== currentManager.version) {
+        statusMgrVerified = false;
+      }
+    } catch {
+      statusMgrVerified = false;
+    }
+  } else if (currentManager?.slotPath && currentManager.slotPath !== root) {
+    statusMgrVerified = false;
+  }
+
   const health = buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolicies, gateLedger, {
+    mgrVerified: statusMgrVerified,
     gateLedgerError,
     appliedLedgerError,
   });

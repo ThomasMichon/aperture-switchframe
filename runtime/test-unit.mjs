@@ -8,9 +8,9 @@ import v8 from 'node:v8';
 import vm from 'node:vm';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
 import {
-  RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, classifyReleaseTrack, drainGates, exportGates,
-  formatInitConfirmationSummary, ledger as readLedgerFromManager, parseSuiteFlagEntry,
-  promote, reconcile, rollbackManager, runInteractiveInit, selfCheck, shouldAllowCommittedServiceLaunch, status,
+  RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, classifyReleaseTrack, clearSquawks, drainGates, exportGates,
+  formatInitConfirmationSummary, ledger as readLedgerFromManager, listSquawks, parseSuiteFlagEntry,
+  promote, reconcile, recordSquawk, rollbackManager, runInteractiveInit, selfCheck, shouldAllowCommittedServiceLaunch, status,
   suggestDefaultMachineId, sweepSupersededServicePeers, syncSharedPeerBin, validateConfig,
 } from './manager.mjs';
 import {
@@ -1501,5 +1501,57 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(rel.event, 'hold-released');
     assert.equal(readJson(join(rRoot, 'current-manager.json')).rollbackHold, null);
     assert.deepEqual(readJson(join(rRoot, 'config.json')).product, { mode: 'local-folder', folder: localProdDir }, '--release-hold must restore saved product policy');
+  });
+
+  test('Live-fleet squawk telemetry records explicit squawks, auto-squawks rollback holds, and auto-expires on version change', () => {
+    const sqRoot = join(workDir, 'squawk-root');
+    const v1 = join(sqRoot, 'versions', 'git-111111111111');
+    mkdirSync(v1, { recursive: true });
+    const storeBytes = Buffer.from("export const MANAGER_FEATURES = Object.freeze(['suite-v1', 'sequenced-gates', 'flat-roots', 'bounded-gc', 'dynamic-loadout-v1']);\n");
+    writeFileSync(join(v1, 'store.mjs'), storeBytes);
+    writeJson(join(v1, 'manifest.json'), { format: 1, version: 'git-111111111111', commit: '1'.repeat(40), files: { 'store.mjs': digest(storeBytes) } });
+    writeJson(join(sqRoot, 'config.json'), {
+      schemaVersion: 1,
+      registerPath: false,
+      product: { mode: 'git-main', repo: 'https://github.com/example/sf.git', branch: 'current' },
+      suites: { demo: { mode: 'git-main', repo: 'https://github.com/example/demo.git', branch: 'current' } },
+    });
+    writeJson(join(sqRoot, 'current-manager.json'), {
+      schemaVersion: 1,
+      version: 'git-111111111111',
+      commit: '1'.repeat(40),
+      slotPath: v1,
+      selectedAt: new Date().toISOString(),
+    });
+
+    assert.equal(status(sqRoot).health.squawk.squawking, false);
+    const rec = recordSquawk(sqRoot, { reason: 'crash on reconcile', severity: 'block', source: 'watchdog' });
+    assert.equal(rec.event, 'squawk-recorded');
+    assert.equal(listSquawks(sqRoot).entries.length, 1);
+
+    const stSq = status(sqRoot);
+    assert.equal(stSq.health.squawk.squawking, true);
+    assert.equal(stSq.health.squawk.severity, 'block');
+    assert.ok(stSq.health.squawk.reasons.some(r => r.code === 'explicit-squawk' && r.detail === 'crash on reconcile'));
+
+    // Updating manager to a new commit automatically expires the old commit's explicit squawk!
+    const v2 = join(sqRoot, 'versions', 'git-222222222222');
+    mkdirSync(v2, { recursive: true });
+    writeFileSync(join(v2, 'store.mjs'), storeBytes);
+    writeJson(join(v2, 'manifest.json'), { format: 1, version: 'git-222222222222', commit: '2'.repeat(40), files: { 'store.mjs': digest(storeBytes) } });
+    writeJson(join(sqRoot, 'current-manager.json'), {
+      schemaVersion: 1,
+      version: 'git-222222222222',
+      commit: '2'.repeat(40),
+      slotPath: v2,
+      selectedAt: new Date().toISOString(),
+    });
+    assert.equal(status(sqRoot).health.squawk.squawking, false);
+
+    // Explicit clear removes persisted entries cleanly.
+    const clr = clearSquawks(sqRoot);
+    assert.equal(clr.event, 'squawks-cleared');
+    assert.equal(clr.clearedCount, 1);
+    assert.equal(listSquawks(sqRoot).entries.length, 0);
   });
 });
