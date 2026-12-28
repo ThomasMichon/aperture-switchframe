@@ -8,9 +8,9 @@ import v8 from 'node:v8';
 import vm from 'node:vm';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
 import {
-  RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, drainGates, exportGates,
+  RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, classifyReleaseTrack, drainGates, exportGates,
   formatInitConfirmationSummary, ledger as readLedgerFromManager, parseSuiteFlagEntry,
-  promote, reconcile, runInteractiveInit, shouldAllowCommittedServiceLaunch, status,
+  promote, reconcile, rollbackManager, runInteractiveInit, selfCheck, shouldAllowCommittedServiceLaunch, status,
   suggestDefaultMachineId, sweepSupersededServicePeers, syncSharedPeerBin, validateConfig,
 } from './manager.mjs';
 import {
@@ -426,9 +426,13 @@ describe('switchframe pure unit contracts', () => {
       () => decodeSuiteManifest(makeBytes({ retirements: [{ id: 'bad-scope', kind: 'stateDir', action: 'archive', scope: 'typo-scope', target: 'x' }] }), () => filesJson),
       /Invalid retirement scope/i,
     );
-    // runtime/runtime-files.json MUST match RUNTIME_FILES so existing hosts self-update with ledger.mjs!
+    // runtime/runtime-files.json MUST match RUNTIME_FILES and every runtime module MUST stay under FILE_LIMIT (256 KiB)!
     const runtimeFilesJson = JSON.parse(readFileSync(join(REPO_ROOT, 'runtime', 'runtime-files.json'), 'utf8'));
     assert.deepEqual(runtimeFilesJson, RUNTIME_FILES);
+    for (const modName of RUNTIME_FILES) {
+      const sz = readFileSync(join(REPO_ROOT, 'runtime', modName)).length;
+      assert.ok(sz < 256 * 1024, `runtime/${modName} (${sz} bytes) must stay strictly below FILE_LIMIT (262144 bytes) so existing hosts can self-update`);
+    }
     const validDecoded = decodeSuiteManifest(makeBytes({
       resources: {
         stateDirs: [{ id: 'gw-cache', path: 'gw-cache', class: 'cache' }],
@@ -1245,5 +1249,257 @@ describe('switchframe pure unit contracts', () => {
       () => runInteractiveInit({ root: join(workDir, 'sf-init-notty'), isTTY: false, env: {} }),
       /requires a terminal \(TTY\)/u,
     );
+  });
+
+  test('Update-track health telemetry reports track classification, consecutive failures, staleness, and rollback readiness', () => {
+    assert.equal(classifyReleaseTrack({ mode: 'git-main', branch: 'stable' }), 'stable');
+    assert.equal(classifyReleaseTrack({ mode: 'git-main', branch: 'current' }), 'current');
+    assert.equal(classifyReleaseTrack({ mode: 'git-main', branch: 'main' }), 'current');
+    assert.equal(classifyReleaseTrack({ mode: 'git-main', branch: 'dev' }), 'branch:dev');
+    assert.equal(classifyReleaseTrack({ mode: 'git-pin' }), 'pin');
+    assert.equal(classifyReleaseTrack({ mode: 'local-folder' }), 'local-folder');
+    assert.equal(classifyReleaseTrack(null), 'none');
+
+    const hRoot = join(workDir, 'health-telemetry-root');
+    const sDir = join(hRoot, 'demo-suite');
+    const vPrev = join(hRoot, 'versions', 'git-111111111111');
+    const vCur = join(hRoot, 'versions', 'git-222222222222');
+    for (const dir of [vPrev, vCur]) {
+      mkdirSync(dir, { recursive: true });
+      const files = {};
+      for (const [name, content] of [
+        ['cli.mjs', '// stub cli\n'],
+        ['store.mjs', "export const MANAGER_FEATURES = Object.freeze(['suite-v1', 'sequenced-gates', 'flat-roots', 'bounded-gc', 'dynamic-loadout-v1']);\n"],
+      ]) {
+        const bytes = Buffer.from(content, 'utf8');
+        writeFileSync(join(dir, name), bytes);
+        files[name] = digest(bytes);
+      }
+      writeJson(join(dir, 'manifest.json'), {
+        format: 1,
+        version: dir.endsWith('111111111111') ? 'git-111111111111' : 'git-222222222222',
+        commit: null,
+        files,
+      });
+    }
+    const entryBytes = Buffer.from('console.log("ok");\n');
+    const filesBytes = Buffer.from(JSON.stringify({ files: { 'cli.mjs': digest(entryBytes) } }));
+    const suiteBytes = Buffer.from(JSON.stringify({ schemaVersion: 1, suiteId: 'demo', manifestDir: 'manifest', apps: [] }));
+    const dec = decodeSuiteManifest(suiteBytes, rel => (rel === 'manifest/files.json' ? filesBytes : null));
+    for (const slotName of ['slot-a', 'slot-b']) {
+      mkdirSync(join(sDir, 'v', slotName, 'manifest'), { recursive: true });
+      writeFileSync(join(sDir, 'v', slotName, 'manifest', 'files.json'), filesBytes);
+      writeFileSync(join(sDir, 'v', slotName, 'suite.json'), suiteBytes);
+      writeFileSync(join(sDir, 'v', slotName, 'cli.mjs'), entryBytes);
+    }
+    writeJson(join(sDir, 'current.json'), {
+      schemaVersion: 1, format: 'suite-v1', slotLayout: 'v', suiteId: 'demo',
+      generation: 2, slotId: 'slot-b', previousSlotId: 'slot-a',
+      activatedSlots: ['slot-a', 'slot-b'], revision: dec.revision,
+    });
+    writeJson(join(hRoot, 'config.json'), {
+      schemaVersion: 1,
+      registerPath: false,
+      cadenceMinutes: 30,
+      product: { mode: 'git-main', repo: 'https://github.com/example/sf.git', branch: 'stable' },
+      suites: { demo: { mode: 'git-main', repo: 'https://github.com/example/demo.git', branch: 'current', installRoot: sDir } },
+    });
+    writeJson(join(hRoot, 'current-manager.json'), {
+      version: 'git-222222222222', commit: null, slotPath: vCur, previousVersion: 'git-111111111111', selectedAt: new Date().toISOString(),
+    });
+
+    // Simulate stale reconcile (>90m old) + 1 suite failure -> degraded status.
+    const twoHoursAgo = new Date(Date.now() - 120 * 60_000).toISOString();
+    writeJson(join(hRoot, 'state.json'), {
+      checkedAt: twoHoursAgo,
+      manager: { event: 'unchanged', checkedAt: twoHoursAgo },
+      suites: { demo: { event: 'rejected', reason: 'network timeout', checkedAt: twoHoursAgo } },
+      health: {
+        schemaVersion: 1,
+        reconcile: { lastAttemptAt: twoHoursAgo, lastSuccessAt: twoHoursAgo, consecutiveFailures: 1, staleAfterMinutes: 90 },
+        manager: { track: 'stable', consecutiveFailures: 0, lastSuccessAt: twoHoursAgo, lastError: null },
+        suites: { demo: { track: 'current', consecutiveFailures: 1, lastSuccessAt: twoHoursAgo, lastError: 'network timeout' } },
+      },
+    });
+
+    const st = status(hRoot);
+    assert.equal(st.health.overall, 'degraded');
+    assert.deepEqual(st.health.trackSummary, { manager: 'stable', suites: { demo: 'current' } });
+    assert.equal(st.health.manager.rollbackReady, true);
+    assert.equal(st.health.manager.rollbackTargetVersion, 'git-111111111111');
+    assert.equal(st.health.suites.demo.rollbackReady, true);
+    assert.equal(st.health.suites.demo.rollbackTargetSlot, 'slot-a');
+    assert.equal(st.health.reconcile.stale, true);
+
+    // Explicit null lastSuccessAt after initial failure must be preserved (never overwritten by checkedAt)!
+    writeJson(join(hRoot, 'state.json'), {
+      checkedAt: twoHoursAgo,
+      manager: { event: 'unchanged', checkedAt: twoHoursAgo },
+      suites: { demo: { event: 'rejected', reason: 'initial fetch failed', checkedAt: twoHoursAgo } },
+      health: {
+        schemaVersion: 1,
+        reconcile: { lastAttemptAt: twoHoursAgo, lastSuccessAt: null, consecutiveFailures: 1, staleAfterMinutes: 90 },
+        manager: { track: 'stable', consecutiveFailures: 0, lastSuccessAt: twoHoursAgo, lastError: null },
+        suites: { demo: { track: 'current', consecutiveFailures: 1, lastSuccessAt: null, lastError: 'initial fetch failed' } },
+      },
+    });
+    assert.equal(status(hRoot).health.reconcile.lastSuccessAt, null);
+    assert.equal(status(hRoot).health.overall, 'degraded');
+
+    // 3+ consecutive failures escalate overall status to 'failing'.
+    writeJson(join(hRoot, 'state.json'), {
+      checkedAt: twoHoursAgo,
+      manager: { event: 'rejected', reason: 'fetch failed', checkedAt: twoHoursAgo },
+      suites: {},
+      health: {
+        schemaVersion: 1,
+        reconcile: { lastAttemptAt: twoHoursAgo, lastSuccessAt: twoHoursAgo, consecutiveFailures: 3, staleAfterMinutes: 90 },
+        manager: { track: 'stable', consecutiveFailures: 3, lastSuccessAt: twoHoursAgo, lastError: 'fetch failed' },
+        suites: {},
+      },
+    });
+    assert.equal(status(hRoot).health.overall, 'failing');
+  });
+
+  test('rollbackManager atomically restores verified previous slot, enforces rollbackHold, and rejects tampered or incompatible slots', async () => {
+    const rRoot = join(workDir, 'mgr-rollback-root');
+    const vPrev = join(rRoot, 'versions', 'git-111111111111');
+    const vCur = join(rRoot, 'versions', 'git-222222222222');
+    for (const dir of [vPrev, vCur]) {
+      mkdirSync(dir, { recursive: true });
+      const files = {};
+      for (const [name, content] of [
+        ['cli.mjs', '// stub cli\n'],
+        ['store.mjs', "export const MANAGER_FEATURES = Object.freeze(['suite-v1', 'sequenced-gates', 'flat-roots', 'bounded-gc', 'dynamic-loadout-v1']);\n"],
+      ]) {
+        const bytes = Buffer.from(content, 'utf8');
+        writeFileSync(join(dir, name), bytes);
+        files[name] = digest(bytes);
+      }
+      writeJson(join(dir, 'manifest.json'), {
+        format: 1,
+        version: dir.endsWith('111111111111') ? 'git-111111111111' : 'git-222222222222',
+        commit: null,
+        files,
+      });
+    }
+    const localProdDir = join(rRoot, 'local-prod');
+    const localSuiteDir = join(rRoot, 'local-suite');
+    mkdirSync(localProdDir, { recursive: true });
+    mkdirSync(localSuiteDir, { recursive: true });
+    writeJson(join(rRoot, 'config.json'), {
+      schemaVersion: 1,
+      registerPath: false,
+      product: { mode: 'local-folder', folder: localProdDir },
+      suites: { demo: { mode: 'local-folder', folder: localSuiteDir } },
+    });
+    writeJson(join(rRoot, 'current-manager.json'), {
+      schemaVersion: 1,
+      version: 'git-222222222222', commit: null, slotPath: vCur, previousVersion: 'git-111111111111',
+      futurePointerMeta: { canary: true },
+      selectedAt: new Date().toISOString(),
+    });
+
+    const rb = rollbackManager(rRoot, { selfCheckFn: (_slot, root) => selfCheck(root) });
+    assert.equal(rb.event, 'rolled-back');
+    assert.equal(rb.scope, 'manager');
+    assert.equal(rb.previousVersion, 'git-222222222222');
+    assert.equal(rb.version, 'git-111111111111');
+    const afterRb = readJson(join(rRoot, 'current-manager.json'));
+    assert.equal(afterRb.version, 'git-111111111111');
+    assert.equal(afterRb.schemaVersion, 1);
+    assert.deepEqual(afterRb.futurePointerMeta, { canary: true }, 'Unknown N+1 pointer fields must survive rollback');
+
+    // Retrying explicit rollback to the already-active slot is repeat-safe (unchanged).
+    const retrySame = rollbackManager(rRoot, { targetVersion: 'git-111111111111', selfCheckFn: (_slot, root) => selfCheck(root) });
+    assert.equal(retrySame.event, 'unchanged');
+    assert.equal(retrySame.version, 'git-111111111111');
+
+    // Mismatched manifest.version inside target slot is rejected before flipping pointer!
+    const badManifest = readJson(join(vCur, 'manifest.json'));
+    badManifest.version = 'git-wrongversion';
+    writeJson(join(vCur, 'manifest.json'), badManifest);
+    assert.throws(
+      () => rollbackManager(rRoot, { targetVersion: 'git-222222222222', selfCheckFn: (_slot, root) => selfCheck(root) }),
+      /does not match slot/u,
+    );
+    assert.equal(status(rRoot).health.manager.rollbackReady, false, 'Mismatched alternate manager slot must not report rollbackReady');
+
+    // Tampered target slot is rejected with full SHA-256 verification before flipping pointer!
+    badManifest.version = 'git-222222222222';
+    writeJson(join(vCur, 'manifest.json'), badManifest);
+    writeFileSync(join(vCur, 'cli.mjs'), '// tampered\n');
+    assert.throws(() => rollbackManager(rRoot, { targetVersion: 'git-222222222222', selfCheckFn: (_slot, root) => selfCheck(root) }), /mismatch|tampered|Invalid|digest/iu);
+    assert.equal(readJson(join(rRoot, 'current-manager.json')).version, 'git-111111111111');
+    // Missing declared file marks passive rollbackReady false without full-file hashing!
+    rmSync(join(vCur, 'cli.mjs'));
+    assert.equal(status(rRoot).health.manager.rollbackReady, false, 'Incomplete alternate manager slot must not report rollbackReady');
+
+    // Unsupported pointer schemaVersion fails closed before selection!
+    writeJson(join(rRoot, 'current-manager.json'), { ...afterRb, schemaVersion: 2 });
+    assert.throws(() => rollbackManager(rRoot, { selfCheckFn: (_slot, root) => selfCheck(root) }), /Unsupported schemaVersion 2/u);
+
+    // Unsupported gates.json schemaVersion also fails closed before manager rollback!
+    writeJson(join(rRoot, 'current-manager.json'), afterRb);
+    writeJson(join(rRoot, 'gates.json'), { format: 1, schemaVersion: 99, completed: {}, pending: {}, dedupe: {} });
+    assert.throws(() => rollbackManager(rRoot, { selfCheckFn: (_slot, root) => selfCheck(root) }), /Unsupported schemaVersion 99/u);
+    assert.equal(status(rRoot).health.overall, 'failing');
+    assert.match(status(rRoot).health.gateLedgerError, /Unsupported schemaVersion 99/u);
+    rmSync(join(rRoot, 'gates.json'), { force: true });
+  });
+
+  test('rollbackManager enforces persistent rollbackHold and restores saved product policy on releaseHold', async () => {
+    const rRoot = join(workDir, 'mgr-rollback-hold-root');
+    const vPrev = join(rRoot, 'versions', 'git-111111111111');
+    const vCur = join(rRoot, 'versions', 'git-222222222222');
+    for (const dir of [vPrev, vCur]) {
+      mkdirSync(dir, { recursive: true });
+      const files = {};
+      for (const [name, content] of [
+        ['cli.mjs', '// stub cli\n'],
+        ['store.mjs', "export const MANAGER_FEATURES = Object.freeze(['suite-v1', 'sequenced-gates', 'flat-roots', 'bounded-gc', 'dynamic-loadout-v1']);\n"],
+      ]) {
+        const bytes = Buffer.from(content, 'utf8');
+        writeFileSync(join(dir, name), bytes);
+        files[name] = digest(bytes);
+      }
+      writeJson(join(dir, 'manifest.json'), {
+        format: 1,
+        version: dir.endsWith('111111111111') ? 'git-111111111111' : 'git-222222222222',
+        commit: null,
+        files,
+      });
+    }
+    const localProdDir = join(rRoot, 'local-prod');
+    const localSuiteDir = join(rRoot, 'local-suite');
+    mkdirSync(localProdDir, { recursive: true });
+    mkdirSync(localSuiteDir, { recursive: true });
+    writeJson(join(rRoot, 'config.json'), {
+      schemaVersion: 1,
+      registerPath: false,
+      product: { mode: 'local-folder', folder: localProdDir },
+      suites: { demo: { mode: 'local-folder', folder: localSuiteDir } },
+    });
+    writeJson(join(rRoot, 'current-manager.json'), {
+      schemaVersion: 1,
+      version: 'git-222222222222', commit: null, slotPath: vCur, previousVersion: 'git-111111111111',
+      selectedAt: new Date().toISOString(),
+    });
+
+    rollbackManager(rRoot, { selfCheckFn: (_slot, root) => selfCheck(root) });
+    const afterRb = readJson(join(rRoot, 'current-manager.json'));
+    assert.equal(afterRb.rollbackHold?.active, true);
+    assert.equal(afterRb.rollbackHold?.heldVersion, 'git-111111111111');
+    assert.equal(readJson(join(rRoot, 'config.json')).product, undefined, 'config.json.product must be suspended while rollbackHold is active');
+    const defaultRetry = rollbackManager(rRoot, { selfCheckFn: (_slot, root) => selfCheck(root) });
+    assert.equal(defaultRetry.event, 'unchanged');
+    assert.equal(defaultRetry.reason, 'already-held');
+    const recHeld = await reconcile(rRoot, {}, { localOnly: false });
+    assert.equal(readJson(join(rRoot, 'current-manager.json')).version, 'git-111111111111');
+    assert.notEqual(recHeld.manager.event, 'updated');
+    const rel = rollbackManager(rRoot, { releaseHold: true });
+    assert.equal(rel.event, 'hold-released');
+    assert.equal(readJson(join(rRoot, 'current-manager.json')).rollbackHold, null);
+    assert.deepEqual(readJson(join(rRoot, 'config.json')).product, { mode: 'local-folder', folder: localProdDir }, '--release-hold must restore saved product policy');
   });
 });

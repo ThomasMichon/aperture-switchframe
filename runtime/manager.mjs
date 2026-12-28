@@ -32,9 +32,11 @@ import {
   resolveSyncRoot, triggerLaunchdAgent, triggerSystemdUserService,
   unregisterLaunchdAgent, unregisterSystemdUserService,
 } from './os-supervisor.mjs';
+import { classifyReleaseTrack, createHealthRollbackOps } from './health-rollback.mjs';
 
+export { classifyReleaseTrack };
 export const CORE_RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'manager.mjs', 'store.mjs', 'suite-app.mjs'];
-export const RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'manager.mjs', 'os-supervisor.mjs', 'store.mjs', 'suite-app.mjs'];
+export const RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'health-rollback.mjs', 'manager.mjs', 'os-supervisor.mjs', 'store.mjs', 'suite-app.mjs'];
 const SUITE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const TASK_NAME_RE = /^[A-Za-z0-9._-]{1,80}$/u;
 const OID_RE = /^[0-9a-f]{40}$/u;
@@ -56,11 +58,12 @@ function emptyGateLedger() {
 function readGateLedger(root) {
   const path = gatesLedgerPath(root);
   if (!existsSync(path)) return emptyGateLedger();
-  const parsed = readJson(path, FILE_LIMIT);
+  const parsed = readVersionedState(path, { limit: FILE_LIMIT, label: 'gates.json' });
   if (!parsed || typeof parsed !== 'object' || parsed.format !== 1) {
     throw new Error(`Invalid gates.json ledger at ${path}`);
   }
   return {
+    schemaVersion: parsed.schemaVersion ?? 1,
     format: 1,
     completed: parsed.completed && typeof parsed.completed === 'object' ? { ...parsed.completed } : {},
     pending: parsed.pending && typeof parsed.pending === 'object' ? { ...parsed.pending } : {},
@@ -959,6 +962,8 @@ function stageManagerFiles(root, versionId, commit, filesMap) {
 
 export function selfCheck(root) {
   const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
+  assertLedgerCompatible(root);
+  readGateLedger(root);
   const probePath = join(root, `.selfcheck-${process.pid}.json`);
   const nonce = `${process.pid}-${Date.now()}`;
   try {
@@ -1603,8 +1608,20 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       checkedAt: now,
     };
 
-    // Step 1: Product self-update (skipped during local-only file-watcher events)
-    if (cfg.product && !skipSelfUpdate && (!localOnly || cfg.product.mode === 'local-folder')) {
+    // Step 1: Product self-update (skipped during local-only file-watcher events or active rollback hold)
+    let managerAttempted = false;
+    const activeRollbackHold = currentManager?.rollbackHold?.active === true
+      && currentManager.rollbackHold.heldVersion === currentManager.version;
+    if (cfg.product && !skipSelfUpdate && activeRollbackHold) {
+      managerResult = {
+        event: 'rollback-held',
+        activeVersion: currentManager.version,
+        commit: currentManager.commit ?? null,
+        heldFromVersion: currentManager.rollbackHold.rolledBackFrom ?? null,
+        checkedAt: now,
+      };
+    } else if (cfg.product && !skipSelfUpdate && (!localOnly || cfg.product.mode === 'local-folder')) {
+      managerAttempted = true;
       try {
         const prod = resolveProductCandidate(root, cfg.product, currentManager, { attended, remediate });
         if (prod && !prod.unchanged && prod.version !== currentManager.version) {
@@ -1627,13 +1644,19 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
           if ((cfg.loadout || curLedger.pendingLoadout || existsSync(loadoutPointerPath(root))) && !features.includes('dynamic-loadout-v1')) {
             throw new Error(`Refusing manager transition to ${prod.version}: incoming manager lacks dynamic-loadout-v1 support while loadout state is active`);
           }
-          writeJson(join(root, 'current-manager.json'), {
+          const nextMgrPtr = mergeVersionedState(currentManager, {
             version: prod.version,
             commit: prod.commit,
             slotPath: slotDir,
             previousVersion: currentManager.version,
+            rollbackHold: null,
             selectedAt: new Date().toISOString(),
-          });
+          }, { label: 'current-manager.json' });
+          const nextMgrBytes = Buffer.byteLength(`${JSON.stringify(nextMgrPtr, null, 2)}\n`, 'utf8');
+          if (nextMgrBytes > 8192) {
+            throw new Error(`Refusing manager transition to ${prod.version}: merged current-manager.json exceeds 8192 byte limit (${nextMgrBytes} bytes)`);
+          }
+          writeJson(join(root, 'current-manager.json'), nextMgrPtr);
           // Release lock temporarily before handing off to newly active manager? No: pass --inner-handoff
           // or invoke directly without double-locking.
           const handoffArgs = [
@@ -1660,6 +1683,34 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
             commit: prod.commit,
             checkedAt: now,
           };
+          if (delegated.health && typeof delegated.health === 'object') {
+            const effectiveProduct = cfg.product || currentManager?.rollbackHold?.savedProductPolicy || null;
+            const prevRec = delegated.health.reconcile && typeof delegated.health.reconcile === 'object' ? delegated.health.reconcile : {};
+            const hasRemainingPhaseErrors = prevRec.phaseErrors && Object.keys(prevRec.phaseErrors).length > 0;
+            const hasRemainingSuiteFailures = delegated.health.suites && Object.values(delegated.health.suites).some(s => (s?.consecutiveFailures || 0) > 0);
+            const hasRemainingErrors = hasRemainingPhaseErrors || hasRemainingSuiteFailures;
+            delegated.health = {
+              ...delegated.health,
+              reconcile: {
+                ...prevRec,
+                lastAttemptAt: now,
+                lastSuccessAt: hasRemainingErrors ? (prevRec.lastSuccessAt ?? null) : now,
+                consecutiveFailures: hasRemainingErrors ? (prevRec.consecutiveFailures || 1) : 0,
+                lastError: hasRemainingErrors ? (prevRec.lastError ?? null) : null,
+              },
+              manager: {
+                ...(delegated.health.manager || {}),
+                track: classifyReleaseTrack(effectiveProduct),
+                branch: effectiveProduct?.branch ?? null,
+                activeVersion: prod.version,
+                commit: prod.commit ?? null,
+                lastEvent: 'updated',
+                lastSuccessAt: now,
+                consecutiveFailures: 0,
+                lastError: null,
+              },
+            };
+          }
           writeJson(join(root, 'state.json'), delegated);
           return delegated;
         }
@@ -1893,6 +1944,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
     // Step 2: Reconcile enrolled suites (baseline + APPLIED tracked suites only; never unapproved candidates!)
     const enrolledPolicies = activeSuitePolicies(cfg, appliedState);
     const suiteResults = localOnly && prevState?.suites ? { ...prevState.suites } : {};
+    const attemptedSuites = new Set();
     for (const [id, policy] of Object.entries(enrolledPolicies)) {
       if (onlySuite && id !== onlySuite) {
         if (prevState?.suites?.[id]) suiteResults[id] = prevState.suites[id];
@@ -1900,6 +1952,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       }
       const isLocalSource = ['local-dev', 'local-folder', 'local-pin'].includes(policy.mode);
       if (localOnly && !isLocalSource) continue;
+      attemptedSuites.add(id);
       const suiteDir = resolveSuiteDir(root, id, policy);
       let before = null;
       try { before = readInstalledSuiteSlot(suiteDir); } catch { /* Unverified state is not usable. */ }
@@ -2056,6 +2109,22 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       }
     }
 
+    const health = computeReconcileHealth({
+      root,
+      cfg,
+      currentManager,
+      prevState,
+      managerResult,
+      managerAttempted,
+      suiteResults,
+      attemptedSuites,
+      loadoutResult,
+      effectiveLoadoutResult,
+      ledgerResult,
+      enrolledPolicies,
+      nowIso: now,
+    });
+
     const summary = {
       checkedAt: now,
       root,
@@ -2067,6 +2136,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       ...(ledgerResult ? { ledger: ledgerResult } : {}),
       suites: suiteResults,
       gc: gcResult,
+      health,
     };
     writeJson(join(root, 'state.json'), summary);
     return summary;
@@ -2881,6 +2951,19 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
   });
 }
 
+// --- Structured Update-Track Health Telemetry & Manager Rollback (runtime/health-rollback.mjs) ---
+const {
+  computeReconcileHealth,
+  buildHealthSnapshot,
+  rollbackManager,
+} = createHealthRollbackOps({
+  validateConfig,
+  recoverPendingReleases,
+  readGateLedger,
+  emptyGateLedger,
+  unmetGatesForSuite,
+});
+export { rollbackManager };
 // Strictly read-only health & prerequisite audit for Switchframe.
 export async function doctor(rootInput) {
   const root = normalizeLocalPath(rootInput);
@@ -2963,6 +3046,56 @@ export async function doctor(rootInput) {
     suites[id] = { installRoot: suiteDir, outsideSwitchframe, rootPathLength: suiteDir.length, slotOk, format, generation };
   }
 
+  const lastState = existsSync(join(root, 'state.json')) ? readJson(join(root, 'state.json'), FILE_LIMIT) : null;
+  let docGateLedger = null;
+  let docGateLedgerError = null;
+  if (existsSync(gatesLedgerPath(root))) {
+    try { docGateLedger = readGateLedger(root); }
+    catch (err) {
+      docGateLedgerError = err?.message || 'Invalid gates.json ledger';
+      findings.push({ severity: 'error', code: 'gates-ledger-invalid', detail: docGateLedgerError });
+    }
+  }
+  let docAppliedLedgerError = null;
+  try { assertLedgerCompatible(root); }
+  catch (err) {
+    docAppliedLedgerError = err?.message || 'Invalid or unsupported applied-ledger.json';
+    findings.push({ severity: 'error', code: 'applied-ledger-invalid', detail: docAppliedLedgerError });
+  }
+  const health = buildHealthSnapshot(root, cfg, curMgr, lastState, docPolicies, docGateLedger, {
+    mgrVerified,
+    gateLedgerError: docGateLedgerError,
+    appliedLedgerError: docAppliedLedgerError,
+  });
+  if (health.manager.consecutiveFailures >= 1) {
+    findings.push({
+      severity: 'warning',
+      code: 'manager-update-failures',
+      count: health.manager.consecutiveFailures,
+      detail: health.manager.lastError || 'Consecutive manager self-update failures detected',
+    });
+  }
+  for (const [sid, sh] of Object.entries(health.suites)) {
+    if (sh.consecutiveFailures >= 1) {
+      findings.push({
+        severity: 'warning',
+        code: 'suite-update-failures',
+        suiteId: sid,
+        count: sh.consecutiveFailures,
+        detail: sh.lastError || `Consecutive update failures detected for suite "${sid}"`,
+      });
+    }
+  }
+  if (health.reconcile.stale) {
+    findings.push({
+      severity: 'warning',
+      code: 'reconcile-stale',
+      ageMinutes: health.reconcile.ageMinutes,
+      staleAfterMinutes: health.reconcile.staleAfterMinutes,
+      hint: 'Last successful reconcile is older than expected cadence; inspect supervisor or OS scheduled task',
+    });
+  }
+
   const healthy = !findings.some(f => f.severity === 'error');
   return {
     healthy,
@@ -2974,6 +3107,7 @@ export async function doctor(rootInput) {
     task: taskInfo,
     cache,
     suites,
+    health,
     findings,
   };
 }
@@ -3049,10 +3183,15 @@ export function status(rootInput) {
   }
 
   let gateLedger = null;
-  try { gateLedger = readGateLedger(root); } catch { /* Report null if unreadable. */ }
+  let gateLedgerError = null;
+  if (existsSync(gatesLedgerPath(root))) {
+    try { gateLedger = readGateLedger(root); }
+    catch (err) { gateLedgerError = err?.message || 'Invalid gates.json ledger'; }
+  }
   let effectiveLoadout = null;
   try { effectiveLoadout = readEffectiveLoadout(root)?.pointer ?? null; } catch { /* Report null if unreadable. */ }
   let appliedLedger = null;
+  let appliedLedgerError = null;
   try {
     const l = readAppliedLedger(root);
     appliedLedger = {
@@ -3063,7 +3202,14 @@ export function status(rootInput) {
       pendingMaintenanceCount: Array.isArray(l.pendingMaintenance) ? l.pendingMaintenance.length : 0,
       systemDepRefcounts: l.systemDepRefcounts || {},
     };
-  } catch { /* Report null if unreadable. */ }
+  } catch (err) {
+    appliedLedgerError = err?.message || 'Invalid or unsupported applied-ledger.json';
+  }
+
+  const health = buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolicies, gateLedger, {
+    gateLedgerError,
+    appliedLedgerError,
+  });
 
   return {
     observedAt: new Date().toISOString(),
@@ -3087,6 +3233,7 @@ export function status(rootInput) {
     pendingGates: gateLedger ? gateLedger.pending : null,
     pendingLoadout: gateLedger ? gateLedger.pendingLoadout : null,
     lastGc: lastState?.gc ?? null,
+    health,
     suites,
   };
 }
