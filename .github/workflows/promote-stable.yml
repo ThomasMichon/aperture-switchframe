@@ -172,12 +172,17 @@ jobs:
               echo "::error::Refusing non-fast-forward update from origin/stable to $CANDIDATE."
               exit 1
             fi
-
-            # Mandatory N-1 -> N -> N+1 -> rollback to N upgrade/rollback compatibility gate.
-            # If the incoming candidate fails upgrade from N or rollback to N, abort and leave stable at N.
-            echo "Running mandatory N-1 -> N -> N+1 -> rollback to N compatibility gate for candidate $CANDIDATE..."
-            node tools/verify-stable-compat.mjs --resolve-from-git --n-plus-1 "$CANDIDATE" --temp-root "$RUNNER_TEMP"
+            GATE_ARGS=(--resolve-from-git --n-plus-1 "$CANDIDATE")
+          else
+            # Initial stable promotion still runs mandatory compatibility & fail-closed validation.
+            GATE_ARGS=(--bootstrap-candidate "$CANDIDATE")
           fi
+
+          # Mandatory compatibility gate (`N-1 -> N -> N+1 -> rollback to N`, or explicit single/initial
+          # stable bootstrap when fewer than 2 prior promoted/stable/* tags exist).
+          # If validation fails, abort and leave origin/stable untouched.
+          echo "Running mandatory Switchframe compatibility gate for candidate $CANDIDATE..."
+          node tools/verify-stable-compat.mjs "${GATE_ARGS[@]}" --temp-root "$RUNNER_TEMP"
 
           if [ "$DRY_RUN" = "true" ]; then
             echo "DRY RUN: $CANDIDATE ($CANDIDATE_TAG) passed compatibility gate; skipping stable branch update."

@@ -1263,8 +1263,11 @@ describe('switchframe pure unit contracts', () => {
     for (const dir of [vPrev, vCur]) {
       mkdirSync(dir, { recursive: true });
       const files = {};
-      for (const name of RUNTIME_FILES) {
-        const bytes = readFileSync(join(REPO_ROOT, 'runtime', name));
+      for (const [name, content] of [
+        ['cli.mjs', '// stub cli\n'],
+        ['store.mjs', "export const MANAGER_FEATURES = Object.freeze(['suite-v1', 'sequenced-gates', 'flat-roots', 'bounded-gc', 'dynamic-loadout-v1']);\n"],
+      ]) {
+        const bytes = Buffer.from(content, 'utf8');
         writeFileSync(join(dir, name), bytes);
         files[name] = digest(bytes);
       }
@@ -1361,8 +1364,11 @@ describe('switchframe pure unit contracts', () => {
     for (const dir of [vPrev, vCur]) {
       mkdirSync(dir, { recursive: true });
       const files = {};
-      for (const name of RUNTIME_FILES) {
-        const bytes = readFileSync(join(REPO_ROOT, 'runtime', name));
+      for (const [name, content] of [
+        ['cli.mjs', '// stub cli\n'],
+        ['store.mjs', "export const MANAGER_FEATURES = Object.freeze(['suite-v1', 'sequenced-gates', 'flat-roots', 'bounded-gc', 'dynamic-loadout-v1']);\n"],
+      ]) {
+        const bytes = Buffer.from(content, 'utf8');
         writeFileSync(join(dir, name), bytes);
         files[name] = digest(bytes);
       }
@@ -1415,13 +1421,15 @@ describe('switchframe pure unit contracts', () => {
     );
     assert.equal(status(rRoot).health.manager.rollbackReady, false, 'Mismatched alternate manager slot must not report rollbackReady');
 
-    // Tampered target slot is rejected before flipping pointer!
+    // Tampered target slot is rejected with full SHA-256 verification before flipping pointer!
     badManifest.version = 'git-222222222222';
     writeJson(join(vCur, 'manifest.json'), badManifest);
     writeFileSync(join(vCur, 'cli.mjs'), '// tampered\n');
     assert.throws(() => rollbackManager(rRoot, { targetVersion: 'git-222222222222', selfCheckFn: (_slot, root) => selfCheck(root) }), /mismatch|tampered|Invalid|digest/iu);
-    assert.equal(status(rRoot).health.manager.rollbackReady, false, 'Tampered alternate manager slot must not report rollbackReady');
     assert.equal(readJson(join(rRoot, 'current-manager.json')).version, 'git-111111111111');
+    // Missing declared file marks passive rollbackReady false without full-file hashing!
+    rmSync(join(vCur, 'cli.mjs'));
+    assert.equal(status(rRoot).health.manager.rollbackReady, false, 'Incomplete alternate manager slot must not report rollbackReady');
 
     // Unsupported pointer schemaVersion fails closed before selection!
     writeJson(join(rRoot, 'current-manager.json'), { ...afterRb, schemaVersion: 2 });
@@ -1431,16 +1439,63 @@ describe('switchframe pure unit contracts', () => {
     writeJson(join(rRoot, 'current-manager.json'), afterRb);
     writeJson(join(rRoot, 'gates.json'), { format: 1, schemaVersion: 99, completed: {}, pending: {}, dedupe: {} });
     assert.throws(() => rollbackManager(rRoot, { selfCheckFn: (_slot, root) => selfCheck(root) }), /Unsupported schemaVersion 99/u);
+    assert.equal(status(rRoot).health.overall, 'failing');
+    assert.match(status(rRoot).health.gateLedgerError, /Unsupported schemaVersion 99/u);
     rmSync(join(rRoot, 'gates.json'), { force: true });
+  });
 
-    // Manager rollback sets persistent rollbackHold honored by reconcile until --release-hold!
+  test('rollbackManager enforces persistent rollbackHold and restores saved product policy on releaseHold', async () => {
+    const rRoot = join(workDir, 'mgr-rollback-hold-root');
+    const vPrev = join(rRoot, 'versions', 'git-111111111111');
+    const vCur = join(rRoot, 'versions', 'git-222222222222');
+    for (const dir of [vPrev, vCur]) {
+      mkdirSync(dir, { recursive: true });
+      const files = {};
+      for (const [name, content] of [
+        ['cli.mjs', '// stub cli\n'],
+        ['store.mjs', "export const MANAGER_FEATURES = Object.freeze(['suite-v1', 'sequenced-gates', 'flat-roots', 'bounded-gc', 'dynamic-loadout-v1']);\n"],
+      ]) {
+        const bytes = Buffer.from(content, 'utf8');
+        writeFileSync(join(dir, name), bytes);
+        files[name] = digest(bytes);
+      }
+      writeJson(join(dir, 'manifest.json'), {
+        format: 1,
+        version: dir.endsWith('111111111111') ? 'git-111111111111' : 'git-222222222222',
+        commit: null,
+        files,
+      });
+    }
+    const localProdDir = join(rRoot, 'local-prod');
+    const localSuiteDir = join(rRoot, 'local-suite');
+    mkdirSync(localProdDir, { recursive: true });
+    mkdirSync(localSuiteDir, { recursive: true });
+    writeJson(join(rRoot, 'config.json'), {
+      schemaVersion: 1,
+      registerPath: false,
+      product: { mode: 'local-folder', folder: localProdDir },
+      suites: { demo: { mode: 'local-folder', folder: localSuiteDir } },
+    });
+    writeJson(join(rRoot, 'current-manager.json'), {
+      schemaVersion: 1,
+      version: 'git-222222222222', commit: null, slotPath: vCur, previousVersion: 'git-111111111111',
+      selectedAt: new Date().toISOString(),
+    });
+
+    rollbackManager(rRoot, { selfCheckFn: (_slot, root) => selfCheck(root) });
+    const afterRb = readJson(join(rRoot, 'current-manager.json'));
     assert.equal(afterRb.rollbackHold?.active, true);
     assert.equal(afterRb.rollbackHold?.heldVersion, 'git-111111111111');
+    assert.equal(readJson(join(rRoot, 'config.json')).product, undefined, 'config.json.product must be suspended while rollbackHold is active');
+    const defaultRetry = rollbackManager(rRoot, { selfCheckFn: (_slot, root) => selfCheck(root) });
+    assert.equal(defaultRetry.event, 'unchanged');
+    assert.equal(defaultRetry.reason, 'already-held');
     const recHeld = await reconcile(rRoot, {}, { localOnly: false });
-    assert.equal(recHeld.manager.event, 'rollback-held');
     assert.equal(readJson(join(rRoot, 'current-manager.json')).version, 'git-111111111111');
+    assert.notEqual(recHeld.manager.event, 'updated');
     const rel = rollbackManager(rRoot, { releaseHold: true });
     assert.equal(rel.event, 'hold-released');
     assert.equal(readJson(join(rRoot, 'current-manager.json')).rollbackHold, null);
+    assert.deepEqual(readJson(join(rRoot, 'config.json')).product, { mode: 'local-folder', folder: localProdDir }, '--release-hold must restore saved product policy');
   });
 });

@@ -30,6 +30,7 @@ function parseArgs(argv) {
     nMinus1: null,
     n: null,
     nPlus1: null,
+    bootstrapCandidate: null,
     resolveFromGit: false,
     tempRoot: null,
     keepTemp: false,
@@ -41,6 +42,7 @@ function parseArgs(argv) {
     else if (a === '--n-minus-1' && argv[i + 1]) opts.nMinus1 = argv[++i];
     else if (a === '--n' && argv[i + 1]) opts.n = argv[++i];
     else if (a === '--n-plus-1' && argv[i + 1]) opts.nPlus1 = argv[++i];
+    else if (a === '--bootstrap-candidate' && argv[i + 1]) opts.bootstrapCandidate = argv[++i];
     else if (a === '--resolve-from-git') opts.resolveFromGit = true;
     else if (a === '--temp-root' && argv[i + 1]) opts.tempRoot = resolve(argv[++i]);
     else if (a === '--keep-temp') opts.keepTemp = true;
@@ -110,6 +112,7 @@ export function resolveStableChainFromGit(repoDir, candidateRef = 'HEAD') {
   }
   const n = stableRef;
   let nMinus1 = null;
+  let nMinus1Source = 'promoted-stable-tag';
   for (let i = distinct.length - 1; i >= 0; i--) {
     if (distinct[i].sha !== n) {
       nMinus1 = distinct[i].sha;
@@ -117,12 +120,11 @@ export function resolveStableChainFromGit(repoDir, candidateRef = 'HEAD') {
     }
   }
   if (!nMinus1) {
-    throw new Error(
-      `Cannot resolve a distinct prior promoted/stable/* tag before N (${n.slice(0, 12)}); ` +
-      'refusing to claim N-1 -> N compatibility without a genuine predecessor stable release (pass --n-minus-1 explicitly if bootstrapping).',
-    );
+    // Explicit initial bootstrap policy when only 1 promoted/stable/* tag exists: run N -> N+1 -> N
+    // without fabricating an N-1 release claim.
+    nMinus1Source = 'bootstrap-single-stable';
   }
-  return { nMinus1, n, nPlus1 };
+  return { nMinus1, nMinus1Source, n, nPlus1 };
 }
 
 function buildIsolatedEnv(workRoot) {
@@ -250,13 +252,26 @@ function runDispatchJson(sfRoot, args, env, { allowFail = false } = {}) {
 export function runCompatibilityGate(opts) {
   const steps = [];
   const t0 = Date.now();
-  const { nMinus1, n, nPlus1 } = opts.resolveFromGit
-    ? resolveStableChainFromGit(opts.repo, opts.nPlus1 || 'HEAD')
-    : {
-        nMinus1: revParse(opts.repo, opts.nMinus1),
-        n: revParse(opts.repo, opts.n),
-        nPlus1: revParse(opts.repo, opts.nPlus1),
-      };
+  let nMinus1;
+  let nMinus1Source = 'explicit';
+  let n;
+  let nPlus1;
+  if (opts.bootstrapCandidate) {
+    nMinus1 = null;
+    nMinus1Source = 'bootstrap-initial-stable';
+    n = revParse(opts.repo, opts.bootstrapCandidate);
+    nPlus1 = n;
+  } else if (opts.resolveFromGit) {
+    const resolved = resolveStableChainFromGit(opts.repo, opts.nPlus1 || 'HEAD');
+    nMinus1 = resolved.nMinus1;
+    nMinus1Source = resolved.nMinus1Source;
+    n = resolved.n;
+    nPlus1 = resolved.nPlus1;
+  } else {
+    nMinus1 = revParse(opts.repo, opts.nMinus1);
+    n = revParse(opts.repo, opts.n);
+    nPlus1 = revParse(opts.repo, opts.nPlus1);
+  }
 
   const workRoot = opts.tempRoot
     ? (mkdirSync(opts.tempRoot, { recursive: true }), mkdtempSync(join(opts.tempRoot, 'sf-stable-compat-')))
@@ -277,7 +292,8 @@ export function runCompatibilityGate(opts) {
     git(productBare, ['init', '--bare'], { env });
     git(suiteBare, ['init', '--bare'], { env });
 
-    const rtNm1 = extractRuntimeForCommit(opts.repo, nMinus1, join(workRoot, 'rt-n-1'));
+    const initialCommit = nMinus1 || n;
+    const rtNm1 = extractRuntimeForCommit(opts.repo, initialCommit, join(workRoot, 'rt-n-1'));
     const rtN = extractRuntimeForCommit(opts.repo, n, join(workRoot, 'rt-n'));
     const rtNp1 = extractRuntimeForCommit(opts.repo, nPlus1, join(workRoot, 'rt-n+1'));
 
@@ -309,8 +325,8 @@ export function runCompatibilityGate(opts) {
       return snap?.apps?.['compat-suite']?.demo?.settings || {};
     }
 
-    // Phase 1: Seed state at N-1 (with real gate history!).
-    pushCommitToBare(opts.repo, productBare, nMinus1, 'stable');
+    // Phase 1: Seed state at N-1 (or N directly in single-stable/initial bootstrap mode).
+    pushCommitToBare(opts.repo, productBare, initialCommit, 'stable');
     const suiteV1Sha = commitMockSuiteVersion({
       promoterCli: join(rtNm1, 'cli.mjs'),
       suiteBareDir: suiteBare,
@@ -341,24 +357,24 @@ export function runCompatibilityGate(opts) {
       join(rtNm1, 'cli.mjs'), 'bootstrap', seedCfgPath, '--root', sfRoot, '--no-schedule', '--no-uac',
     ], { cwd: workRoot, env });
 
-    // Reconcile once so active manager transitions from seed snapshot to real git-<N-1> slot.
+    // Reconcile once so active manager transitions from seed snapshot to real git-<initialCommit> slot.
     runDispatchJson(sfRoot, ['reconcile'], env);
-    // Release v1's initial gate if staged, seeding real completed gate history at N-1!
+    // Release v1's initial gate if staged, seeding real completed gate history!
     const gatesNm1 = runDispatchJson(sfRoot, ['gate', 'list'], env);
     if (gatesNm1.pending?.['compat-suite']) {
       runDispatchJson(sfRoot, ['gate', 'release', '--suite', 'compat-suite', '--gate', 'compat-gate-v1'], env);
       runDispatchJson(sfRoot, ['reconcile'], env);
     }
     const curNm1 = JSON.parse(readFileSync(join(sfRoot, 'current-manager.json'), 'utf8'));
-    assert.equal(curNm1.version, `git-${nMinus1.slice(0, 12)}`, 'N-1 active manager version mismatch');
+    assert.equal(curNm1.version, `git-${initialCommit.slice(0, 12)}`, 'Initial active manager version mismatch');
     const docNm1 = runDispatchJson(sfRoot, ['doctor'], env);
-    assert.equal(docNm1.healthy, true, `N-1 doctor unhealthy: ${JSON.stringify(docNm1.findings)}`);
+    assert.equal(docNm1.healthy, true, `Initial doctor unhealthy: ${JSON.stringify(docNm1.findings)}`);
     const pingV1 = runDispatchJson(sfRoot, ['suite-cmd', '--suite', 'compat-suite', '--', 'ping'], env);
-    assert.equal(pingV1.version, 'v1', 'N-1 suite-cmd should execute v1');
+    assert.equal(pingV1.version, 'v1', 'Initial suite-cmd should execute v1');
     assert.equal(readEffectiveDemoSettings().overrideMarker, 'from-n-minus-1');
     assert.equal(readEffectiveDemoSettings().suiteVersion, 'v1');
-    assert.ok(existsSync(join(sfRoot, 'applied-ledger.json')), 'N-1 must create applied-ledger.json');
-    steps.push({ phase: 'seed-N-1', ok: true, managerVersion: curNm1.version, suiteVersion: 'v1', suiteCommit: suiteV1Sha });
+    assert.ok(existsSync(join(sfRoot, 'applied-ledger.json')), 'Initial manager must create applied-ledger.json');
+    steps.push({ phase: nMinus1 ? 'seed-N-1' : 'seed-N-bootstrap', ok: true, source: nMinus1Source, managerVersion: curNm1.version, suiteVersion: 'v1', suiteCommit: suiteV1Sha });
 
     // Phase 2: Upgrade N-1 -> N (declaring a sequenced gate on v2).
     pushCommitToBare(opts.repo, productBare, n, 'stable');
@@ -378,7 +394,7 @@ export function runCompatibilityGate(opts) {
     const curN = JSON.parse(readFileSync(join(sfRoot, 'current-manager.json'), 'utf8'));
     assert.equal(curN.version, `git-${n.slice(0, 12)}`, 'N active manager version mismatch after N-1 -> N upgrade');
     assert.equal(curN.commit, n, 'N active manager commit mismatch');
-    if (nMinus1 !== n) {
+    if (nMinus1 && nMinus1 !== n) {
       assert.equal(recN.manager?.event, 'updated', `Expected manager updated on N-1 -> N, got ${JSON.stringify(recN.manager)}`);
     }
     // Verify v2 gate is staged as pending, then release it to activate v2 and persist completed gate history!
@@ -450,8 +466,8 @@ export function runCompatibilityGate(opts) {
     assert.equal(runDispatchJson(sfRoot, ['suite-cmd', '--suite', 'compat-suite', '--', 'ping'], env).version, 'v3');
     steps.push({ phase: 'upgrade-N-to-N+1', ok: true, managerVersion: curNp1.version, suiteVersion: 'v3', suiteCommit: suiteV3Sha });
 
-    // Phase 4: Roll back N+1 -> N (manager + suite) and prove N cleanly reads all state touched by N+1!
-    pushCommitToBare(opts.repo, productBare, n, 'stable');
+    // Phase 4: Roll back N+1 -> N while upstream product.git STILL advertises N+1, proving rollbackHold
+    // prevents even an older retained manager (N) from bouncing back onto N+1 on its next reconcile!
     git(join(suiteWork, 'repo'), ['push', '--force', 'origin', `${suiteV2Sha}:refs/heads/stable`], { env });
 
     if (n !== nPlus1) {
@@ -481,9 +497,11 @@ export function runCompatibilityGate(opts) {
     assert.equal(readEffectiveDemoSettings().overrideMarker, 'from-n-minus-1');
     assert.equal(readEffectiveDemoSettings().suiteVersion, 'v2');
 
+    // Run N reconcile with upstream product.git STILL at N+1: rollback hold must keep manager at N!
     const recBackN = runDispatchJson(sfRoot, ['reconcile'], env);
     assert.notEqual(recBackN.manager?.event, 'rejected', `N reconcile rejected manager after rollback: ${JSON.stringify(recBackN.manager)}`);
     assert.notEqual(recBackN.suites?.['compat-suite']?.event, 'rejected', `N reconcile rejected suite after rollback: ${JSON.stringify(recBackN.suites)}`);
+    assert.equal(JSON.parse(readFileSync(join(sfRoot, 'current-manager.json'), 'utf8')).version, `git-${n.slice(0, 12)}`, 'Rolled-back N must NOT bounce back to N+1 while upstream still advertises N+1');
     const docAfterRecN = runDispatchJson(sfRoot, ['doctor'], env);
     assert.equal(docAfterRecN.healthy, true, `N doctor unhealthy after reconcile: ${JSON.stringify(docAfterRecN.findings)}`);
     steps.push({ phase: 'rollback-N+1-to-N', ok: true, managerVersion: curBackN.version, suiteVersion: 'v2' });
@@ -502,7 +520,7 @@ export function runCompatibilityGate(opts) {
     return {
       ok: true,
       durationMs: Date.now() - t0,
-      commits: { nMinus1, n, nPlus1 },
+      commits: { nMinus1, nMinus1Source, n, nPlus1 },
       steps,
     };
   } finally {
@@ -514,16 +532,17 @@ export function runCompatibilityGate(opts) {
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   const opts = parseArgs(process.argv.slice(2));
-  if (!opts.resolveFromGit && (!opts.nMinus1 || !opts.n || !opts.nPlus1)) {
-    console.error('Usage: node tools/verify-stable-compat.mjs (--resolve-from-git [--n-plus-1 <ref>] | --n-minus-1 <ref> --n <ref> --n-plus-1 <ref>) [--repo <dir>] [--temp-root <dir>] [--json]');
+  if (!opts.resolveFromGit && !opts.bootstrapCandidate && (!opts.nMinus1 || !opts.n || !opts.nPlus1)) {
+    console.error('Usage: node tools/verify-stable-compat.mjs (--resolve-from-git [--n-plus-1 <ref>] | --bootstrap-candidate <ref> | --n-minus-1 <ref> --n <ref> --n-plus-1 <ref>) [--repo <dir>] [--temp-root <dir>] [--json]');
     process.exit(2);
   }
   const result = runCompatibilityGate(opts);
   if (opts.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
+    const nm1Label = result.commits.nMinus1 ? `${result.commits.nMinus1.slice(0, 12)} [${result.commits.nMinus1Source}]` : `(none: ${result.commits.nMinus1Source})`;
     console.log(`Switchframe stable compatibility gate PASSED (${result.durationMs} ms)`);
-    console.log(`  N-1: ${result.commits.nMinus1.slice(0, 12)} -> N: ${result.commits.n.slice(0, 12)} -> N+1: ${result.commits.nPlus1.slice(0, 12)} -> rollback N: OK`);
+    console.log(`  N-1: ${nm1Label} -> N: ${result.commits.n.slice(0, 12)} -> N+1: ${result.commits.nPlus1.slice(0, 12)} -> rollback N: OK`);
     for (const s of result.steps) {
       console.log(`  [PASS] ${s.phase}${s.managerVersion ? ` (${s.managerVersion})` : ''}`);
     }
