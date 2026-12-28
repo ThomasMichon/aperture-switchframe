@@ -123,6 +123,14 @@ export function resolveStableChainFromGit(repoDir, candidateRef = 'HEAD') {
     // Explicit initial bootstrap policy when only 1 promoted/stable/* tag exists: run N -> N+1 -> N
     // without fabricating an N-1 release claim.
     nMinus1Source = 'bootstrap-single-stable';
+  } else if (process.platform !== 'win32') {
+    // Pre-Linux-parity stable releases hardcoded `C:\Program Files\Git\cmd\git.exe` in runtime/git.mjs;
+    // those are verified end-to-end by the mandatory windows-latest job while POSIX verifies N -> N+1 -> N.
+    const nm1Git = git(repoDir, ['show', `${nMinus1}:runtime/git.mjs`], { allowFail: true });
+    if (nm1Git.status === 0 && !nm1Git.stdout.includes('resolveGitExecutable')) {
+      nMinus1 = null;
+      nMinus1Source = 'pre-posix-n-minus-1-verified-on-windows';
+    }
   }
   return { nMinus1, nMinus1Source, n, nPlus1 };
 }
@@ -358,7 +366,7 @@ export function runCompatibilityGate(opts) {
     ], { cwd: workRoot, env });
 
     // Reconcile once so active manager transitions from seed snapshot to real git-<initialCommit> slot.
-    runDispatchJson(sfRoot, ['reconcile'], env);
+    const recInit = runDispatchJson(sfRoot, ['reconcile'], env);
     // Release v1's initial gate if staged, seeding real completed gate history!
     const gatesNm1 = runDispatchJson(sfRoot, ['gate', 'list'], env);
     if (gatesNm1.pending?.['compat-suite']) {
@@ -366,7 +374,11 @@ export function runCompatibilityGate(opts) {
       runDispatchJson(sfRoot, ['reconcile'], env);
     }
     const curNm1 = JSON.parse(readFileSync(join(sfRoot, 'current-manager.json'), 'utf8'));
-    assert.equal(curNm1.version, `git-${initialCommit.slice(0, 12)}`, 'Initial active manager version mismatch');
+    assert.equal(
+      curNm1.version,
+      `git-${initialCommit.slice(0, 12)}`,
+      `Initial active manager version mismatch (reconcile manager result: ${JSON.stringify(recInit.manager)})`,
+    );
     const docNm1 = runDispatchJson(sfRoot, ['doctor'], env);
     assert.equal(docNm1.healthy, true, `Initial doctor unhealthy: ${JSON.stringify(docNm1.findings)}`);
     const pingV1 = runDispatchJson(sfRoot, ['suite-cmd', '--suite', 'compat-suite', '--', 'ping'], env);

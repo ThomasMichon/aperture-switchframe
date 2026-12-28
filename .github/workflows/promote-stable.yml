@@ -35,16 +35,23 @@ permissions:
   contents: write
 
 jobs:
-  promote-stable:
+  select-candidate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      skip: ${{ steps.select.outputs.skip }}
+      candidate: ${{ steps.select.outputs.candidate }}
+      candidate_tag: ${{ steps.select.outputs.candidate_tag }}
+      has_stable: ${{ steps.select.outputs.has_stable }}
+      min_soak_hours: ${{ steps.select.outputs.min_soak_hours }}
+      dry_run: ${{ steps.select.outputs.dry_run }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Reflect soaked current release onto stable after N-1 -> N -> N+1 -> N gate (zero rebuild)
+      - id: select
+        name: Select soaked current release candidate
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_SOURCE_REF: ${{ inputs.source_ref }}
@@ -83,6 +90,7 @@ jobs:
           set -e
           if [ "$CUR_RC" -eq 2 ]; then
             echo "origin/current does not exist yet; nothing to reflect to stable."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           elif [ "$CUR_RC" -ne 0 ]; then
             echo "::error::Failed to query origin/current (exit $CUR_RC)."
@@ -99,7 +107,6 @@ jobs:
           HAS_STABLE=0
           if [ "$STABLE_RC" -eq 0 ]; then
             git fetch --no-tags origin stable:refs/remotes/origin/stable
-            git fetch origin '+refs/tags/promoted/stable/*:refs/tags/promoted/stable/*'
             HAS_STABLE=1
           elif [ "$STABLE_RC" -ne 2 ]; then
             echo "::error::Failed to query origin/stable (exit $STABLE_RC)."
@@ -112,8 +119,6 @@ jobs:
           CANDIDATE_EPOCH=0
           CANDIDATE_TAG=""
 
-          # Collect all promoted/current/* tags whose commit is on origin/current, ordered chronologically by epoch.
-          # Measure ACTUAL unbroken residency on current: from this tag's promotion epoch until the next promotion epoch (or NOW if latest).
           TAGS_SORTED=()
           while IFS= read -r line; do
             [ -z "$line" ] && continue
@@ -157,6 +162,7 @@ jobs:
           if [ -z "$CANDIDATE" ]; then
             if [ "$SOURCE_REF" = "current" ]; then
               echo "No promoted/current/* release meets the ${MIN_SOAK_HOURS}h soak requirement yet; skipping stable cut."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo "::error::Explicit SHA $SOURCE_REF has no eligible promoted/current/* tag on origin/current meeting ${MIN_SOAK_HOURS}h soak."
@@ -166,34 +172,92 @@ jobs:
           if [ "$HAS_STABLE" -eq 1 ]; then
             if git merge-base --is-ancestor "$CANDIDATE" origin/stable; then
               echo "stable is already at or ahead of $CANDIDATE ($CANDIDATE_TAG); nothing to do."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             if ! git merge-base --is-ancestor origin/stable "$CANDIDATE"; then
               echo "::error::Refusing non-fast-forward update from origin/stable to $CANDIDATE."
               exit 1
             fi
+          fi
+
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "candidate=$CANDIDATE" >> "$GITHUB_OUTPUT"
+          echo "candidate_tag=$CANDIDATE_TAG" >> "$GITHUB_OUTPUT"
+          echo "has_stable=$HAS_STABLE" >> "$GITHUB_OUTPUT"
+          echo "min_soak_hours=$MIN_SOAK_HOURS" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+          echo "Selected candidate $CANDIDATE ($CANDIDATE_TAG); has_stable=$HAS_STABLE; dry_run=$DRY_RUN"
+
+  validate-compat:
+    needs: [select-candidate]
+    if: needs.select-candidate.outputs.skip != 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run mandatory N-1 -> N -> N+1 -> rollback to N compatibility gate
+        shell: bash
+        env:
+          CANDIDATE: ${{ needs.select-candidate.outputs.candidate }}
+          HAS_STABLE: ${{ needs.select-candidate.outputs.has_stable }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin current:refs/remotes/origin/current
+          if [ "$HAS_STABLE" = "1" ]; then
+            git fetch --no-tags origin stable:refs/remotes/origin/stable
+            git fetch origin '+refs/tags/promoted/stable/*:refs/tags/promoted/stable/*'
             GATE_ARGS=(--resolve-from-git --n-plus-1 "$CANDIDATE")
           else
-            # Initial stable promotion still runs mandatory compatibility & fail-closed validation.
             GATE_ARGS=(--bootstrap-candidate "$CANDIDATE")
           fi
-
-          # Mandatory compatibility gate (`N-1 -> N -> N+1 -> rollback to N`, or explicit single/initial
-          # stable bootstrap when fewer than 2 prior promoted/stable/* tags exist).
-          # If validation fails, abort and leave origin/stable untouched.
-          echo "Running mandatory Switchframe compatibility gate for candidate $CANDIDATE..."
           node tools/verify-stable-compat.mjs "${GATE_ARGS[@]}" --temp-root "$RUNNER_TEMP"
 
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "DRY RUN: $CANDIDATE ($CANDIDATE_TAG) passed compatibility gate; skipping stable branch update."
-            exit 0
+  promote-stable:
+    needs: [select-candidate, validate-compat]
+    if: needs.select-candidate.outputs.skip != 'true' && needs.select-candidate.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Reflect validated current release onto stable (zero rebuild)
+        env:
+          CANDIDATE: ${{ needs.select-candidate.outputs.candidate }}
+          CANDIDATE_TAG: ${{ needs.select-candidate.outputs.candidate_tag }}
+          MIN_SOAK_HOURS: ${{ needs.select-candidate.outputs.min_soak_hours }}
+          INPUT_HOTFIX_REASON: ${{ inputs.hotfix_reason }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin current:refs/remotes/origin/current
+          if git ls-remote --exit-code --heads origin stable >/dev/null 2>&1; then
+            git fetch --no-tags origin stable:refs/remotes/origin/stable
+            if git merge-base --is-ancestor "$CANDIDATE" origin/stable; then
+              echo "stable is already at or ahead of $CANDIDATE ($CANDIDATE_TAG); nothing to do."
+              exit 0
+            fi
+            if ! git merge-base --is-ancestor origin/stable "$CANDIDATE"; then
+              echo "::error::Refusing non-fast-forward update from origin/stable to $CANDIDATE."
+              exit 1
+            fi
           fi
-
+          NOW=$(date -u +%s)
           SHORT=$(git rev-parse --short "$CANDIDATE")
           STABLE_TAG="promoted/stable/${NOW}-${SHORT}"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git tag -a "$STABLE_TAG" "$CANDIDATE" -m "Reflected $CANDIDATE_TAG onto stable (soak >= ${MIN_SOAK_HOURS}h${INPUT_HOTFIX_REASON:+; hotfix: $INPUT_HOTFIX_REASON})"
-
           git push --atomic origin "$CANDIDATE:refs/heads/stable" "refs/tags/$STABLE_TAG"
           echo "Reflected $CANDIDATE ($CANDIDATE_TAG) -> stable ($STABLE_TAG) with zero rebuild."
