@@ -331,7 +331,8 @@ export function createHealthRollbackOps({
       : null;
     const stale = ageMinutes !== null && ageMinutes > staleAfterMinutes;
 
-    const rollbackTargetVersion = findManagerRollbackTarget(root, currentManager, cfg, gateLedger);
+    const sharedLedgerInvalid = Boolean(gateLedgerError || appliedLedgerError);
+    const rollbackTargetVersion = sharedLedgerInvalid ? null : findManagerRollbackTarget(root, currentManager, cfg, gateLedger);
     const effectiveProduct = cfg.product || currentManager?.rollbackHold?.savedProductPolicy || null;
     const mgrFailures = Number.isSafeInteger(storedMgr.consecutiveFailures)
       ? storedMgr.consecutiveFailures
@@ -376,7 +377,7 @@ export function createHealthRollbackOps({
       if (failures > maxFailures) maxFailures = failures;
       const pendingGatesCount = gateLedger?.pending?.[id]?.gates?.length ?? 0;
       totalPendingGates += pendingGatesCount;
-      const rollbackTargetSlot = findSuiteRollbackTarget(suiteDir, installed?.slotId ?? null, gateLedger, id);
+      const rollbackTargetSlot = sharedLedgerInvalid ? null : findSuiteRollbackTarget(suiteDir, installed?.slotId ?? null, gateLedger, id);
       const track = classifyReleaseTrack(policy);
       trackSummary.suites[id] = track;
       suites[id] = {
@@ -435,6 +436,14 @@ export function createHealthRollbackOps({
     };
   }
 
+  function writeManagerPointerBounded(pointerPath, doc) {
+    const bytes = Buffer.byteLength(`${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+    if (bytes > 8192) {
+      throw new Error(`Refusing to write oversized current-manager.json (${bytes} bytes > 8192 byte limit)`);
+    }
+    writeJson(pointerPath, doc);
+  }
+
   function rollbackManager(rootInput, { targetVersion = null, releaseHold = false, selfCheckFn = null } = {}) {
     const root = normalizeLocalPath(rootInput);
     return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
@@ -458,7 +467,7 @@ export function createHealthRollbackOps({
           writeJson(cfgPath, mergeVersionedState(rawCfg, { product: currentManager.rollbackHold.savedProductPolicy }, { label: 'config.json' }));
         }
         const nextManager = mergeVersionedState(currentManager, { rollbackHold: null }, { label: 'current-manager.json' });
-        writeJson(pointerPath, nextManager);
+        writeManagerPointerBounded(pointerPath, nextManager);
         return { event: 'hold-released', scope: 'manager', holdReleased: true, version: activeVersion };
       }
 
@@ -577,18 +586,6 @@ export function createHealthRollbackOps({
         savedProductPolicy,
         releaseHoldCli,
       };
-      // 3-step crash-safe WAL order:
-      //  1. Durably persist savedProductPolicy & releaseHoldCli in current-manager.json while activeVersion is still selected.
-      //  2. Suspend product in config.json (before older target manager can ever execute).
-      //  3. Atomically flip current-manager.json to chosen.version with rollbackHold active.
-      if (rawCfg.product !== undefined) {
-        writeJson(pointerPath, mergeVersionedState(currentManager, {
-          rollbackHold: { ...holdRecord, active: false, pendingSuspension: true },
-        }, { label: 'current-manager.json' }));
-        const heldCfg = mergeVersionedState(rawCfg, {}, { label: 'config.json' });
-        delete heldCfg.product;
-        writeJson(cfgPath, heldCfg);
-      }
       const nextManager = mergeVersionedState(currentManager, {
         version: chosen.version,
         commit: chosen.commit ?? null,
@@ -598,7 +595,24 @@ export function createHealthRollbackOps({
         rollbackHold: holdRecord,
         selectedAt: nowIso,
       }, { label: 'current-manager.json' });
-      writeJson(pointerPath, nextManager);
+      // Pre-validate final pointer size <= 8192 bytes BEFORE mutating either current-manager.json or config.json!
+      const finalPointerBytes = Buffer.byteLength(`${JSON.stringify(nextManager, null, 2)}\n`, 'utf8');
+      if (finalPointerBytes > 8192) {
+        throw new Error(`Refusing rollback: updated current-manager.json would exceed 8192 byte limit (${finalPointerBytes} bytes)`);
+      }
+      // 3-step crash-safe WAL order:
+      //  1. Durably persist savedProductPolicy & releaseHoldCli in current-manager.json while activeVersion is still selected.
+      //  2. Suspend product in config.json (before older target manager can ever execute).
+      //  3. Atomically flip current-manager.json to chosen.version with rollbackHold active.
+      if (rawCfg.product !== undefined) {
+        writeManagerPointerBounded(pointerPath, mergeVersionedState(currentManager, {
+          rollbackHold: { ...holdRecord, active: false, pendingSuspension: true },
+        }, { label: 'current-manager.json' }));
+        const heldCfg = mergeVersionedState(rawCfg, {}, { label: 'config.json' });
+        delete heldCfg.product;
+        writeJson(cfgPath, heldCfg);
+      }
+      writeManagerPointerBounded(pointerPath, nextManager);
       return {
         event: 'rolled-back',
         scope: 'manager',
