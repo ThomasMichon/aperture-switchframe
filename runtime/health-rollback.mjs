@@ -472,8 +472,17 @@ export function createHealthRollbackOps({
     if (stale) {
       addSquawkReason('warn', 'reconcile-stale', 'reconcile', `Last successful reconcile was ${ageMinutes}m ago (> ${staleAfterMinutes}m)`);
     }
-    // Include active explicit squawks from <root>/squawks.json matching the currently active manager or suite revision/commit.
-    const explicitSquawks = readActiveExplicitSquawks(root, manager, suites);
+    if (reconcileFailures >= 3) {
+      addSquawkReason('block', 'reconcile-consecutive-failures', 'reconcile', storedRec.lastError || `${reconcileFailures} consecutive reconcile failures`, { count: reconcileFailures });
+    } else if (reconcileFailures >= 1 && squawkReasons.length === 0) {
+      addSquawkReason('warn', 'reconcile-failure', 'reconcile', storedRec.lastError || 'Reconcile phase failure', { count: reconcileFailures });
+    }
+    // Include active explicit squawks from <root>/squawks.json (fail closed with a block squawk if unreadable/unsupported!).
+    const { entries: explicitSquawks, error: squawkLedgerError } = readActiveExplicitSquawks(root, manager, suites);
+    if (squawkLedgerError) {
+      addSquawkReason('block', 'squawks-ledger-invalid', 'manager', squawkLedgerError);
+      overall = 'failing';
+    }
     for (const sq of explicitSquawks) {
       addSquawkReason(sq.severity === 'warn' ? 'warn' : 'block', 'explicit-squawk', sq.component, sq.reason, {
         ...(sq.suiteId ? { suiteId: sq.suiteId } : {}),
@@ -717,8 +726,9 @@ export function createHealthRollbackOps({
 
   function readActiveExplicitSquawks(root, managerHealth, suitesHealth) {
     let doc;
-    try { doc = readSquawkDoc(root); } catch { return []; }
-    return doc.entries.filter(e => {
+    try { doc = readSquawkDoc(root); }
+    catch (err) { return { entries: [], error: err?.message || 'Invalid or unsupported squawks.json' }; }
+    const entries = doc.entries.filter(e => {
       if (!e || typeof e !== 'object' || typeof e.reason !== 'string' || !e.reason.trim()) return false;
       if (e.suiteId) {
         const sh = suitesHealth?.[e.suiteId];
@@ -730,6 +740,7 @@ export function createHealthRollbackOps({
       if (e.version && managerHealth?.activeVersion && e.version !== managerHealth.activeVersion) return false;
       return true;
     });
+    return { entries, error: null };
   }
 
   function recordSquawk(rootInput, { suiteId = null, reason, severity = 'block', source = 'operator' } = {}) {

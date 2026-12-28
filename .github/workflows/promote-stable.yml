@@ -214,27 +214,33 @@ jobs:
           fi
 
           # Pillar 3: Live-fleet squawk gate — refuse stable promotion if any open `stable-squawk` issue
-          # applies repo-wide or references the candidate (or an unfixed commit between stable and candidate).
-          SQUAWK_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/issues?state=open&labels=stable-squawk&per_page=100")
+          # applies repo-wide (no resolved commit SHAs) or references the candidate / unfixed commit in range.
+          SQUAWK_JSON=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues?state=open&labels=stable-squawk&per_page=100")
           CANDIDATE="$CANDIDATE" HAS_STABLE="$HAS_STABLE" SQUAWK_JSON="$SQUAWK_JSON" node -e '
             const { execFileSync } = require("node:child_process");
             const candidate = process.env.CANDIDATE;
             const hasStable = process.env.HAS_STABLE === "1";
-            const issues = JSON.parse(process.env.SQUAWK_JSON || "[]").filter(i => !i.pull_request);
+            const pages = JSON.parse(process.env.SQUAWK_JSON || "[]");
+            const issues = (Array.isArray(pages[0]) ? pages.flat() : pages).filter(i => i && !i.pull_request);
             const blocking = [];
             for (const issue of issues) {
               const text = `${issue.title || ""}\n${issue.body || ""}`;
-              const shas = [...new Set((text.match(/\b[0-9a-f]{7,40}\b/gi) || []).map(s => s.toLowerCase()))];
-              if (shas.length === 0) {
+              const rawTokens = [...new Set((text.match(/\b[0-9a-f]{7,40}\b/gi) || []).map(s => s.toLowerCase()))];
+              const resolvedShas = [];
+              for (const tok of rawTokens) {
+                if (candidate.startsWith(tok)) { resolvedShas.push(candidate); continue; }
+                try {
+                  const full = execFileSync("git", ["rev-parse", "--verify", `${tok}^{commit}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+                  if (/^[0-9a-f]{40}$/.test(full)) resolvedShas.push(full);
+                } catch {}
+              }
+              if (resolvedShas.length === 0) {
                 blocking.push({ number: issue.number, title: issue.title, scope: "repo-wide" });
                 continue;
               }
               let matched = false;
-              for (const rawSha of shas) {
-                if (candidate.startsWith(rawSha)) { matched = true; break; }
-                let full = "";
-                try { full = execFileSync("git", ["rev-parse", "--verify", `${rawSha}^{commit}`], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch {}
-                if (!full) continue;
+              for (const full of resolvedShas) {
+                if (full === candidate) { matched = true; break; }
                 try {
                   execFileSync("git", ["merge-base", "--is-ancestor", full, candidate], { stdio: "ignore" });
                   if (!hasStable) { matched = true; break; }

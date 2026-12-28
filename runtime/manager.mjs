@@ -3209,7 +3209,22 @@ export function status(rootInput) {
     appliedLedgerError = err?.message || 'Invalid or unsupported applied-ledger.json';
   }
 
+  let statusMgrVerified = true;
+  if (currentManager?.slotPath && existsSync(join(currentManager.slotPath, 'manifest.json'))) {
+    try {
+      const m = readJson(join(currentManager.slotPath, 'manifest.json'), 16384);
+      if (!m || m.format !== 1 || (currentManager.version && m.version !== currentManager.version)) {
+        statusMgrVerified = false;
+      }
+    } catch {
+      statusMgrVerified = false;
+    }
+  } else if (currentManager?.slotPath && currentManager.slotPath !== root) {
+    statusMgrVerified = false;
+  }
+
   const health = buildHealthSnapshot(root, cfg, currentManager, lastState, enrolledPolicies, gateLedger, {
+    mgrVerified: statusMgrVerified,
     gateLedgerError,
     appliedLedgerError,
   });

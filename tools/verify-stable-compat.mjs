@@ -491,9 +491,10 @@ export function runCompatibilityGate(opts) {
     const peerParsed = JSON.parse(peerOut.trim().split(/\r?\n/u).filter(Boolean).pop());
     assert.equal(peerParsed.version, 'v3', 'Shared peer binstub must execute active v3 suite');
 
-    // 2. Exercise live-fleet squawk command (if supported by N+1) and verify status().health.squawk.
-    const squawkProbe = runDispatchJson(sfRoot, ['squawk', '--list'], env, { allowFail: true });
-    if (squawkProbe.status === 0) {
+    // 2. Exercise live-fleet squawk command when N+1 supports it (checked via cli.mjs capability, never silently skipping real errors!).
+    if (readFileSync(join(rtNp1, 'cli.mjs'), 'utf8').includes("command === 'squawk'")) {
+      const sqList = runDispatchJson(sfRoot, ['squawk', '--list'], env);
+      assert.equal(sqList.schemaVersion, 1);
       const sqRec = runDispatchJson(sfRoot, ['squawk', '--reason', 'gauntlet-probe-squawk', '--severity', 'block'], env);
       assert.equal(sqRec.event, 'squawk-recorded');
       const stSquawk = runDispatchJson(sfRoot, ['status'], env);
@@ -504,10 +505,13 @@ export function runCompatibilityGate(opts) {
       assert.equal(runDispatchJson(sfRoot, ['status'], env).health?.squawk?.squawking, false);
     }
 
-    // 3. Boot a real live Supervisor process on N+1, verify IPC `service ping` & `doctor().supervisor.pipeOk`, and shut down cleanly!
+    // 3. Boot a real live Supervisor process on N+1, verify IPC `service ping` & `doctor().supervisor.pipeOk`, and confirm clean exit on shutdown!
     const supChild = spawn(process.execPath, [
       join(sfRoot, 'bin', 'dispatch.mjs'), 'supervisor', '--local-only', '--skip-initial-reconcile',
     ], { cwd: sfRoot, env, stdio: 'ignore', windowsHide: true });
+    let supExited = false;
+    let supExitCode = null;
+    supChild.on('exit', code => { supExited = true; supExitCode = code; });
     try {
       let pingOk = false;
       const pingDeadline = Date.now() + 15_000;
@@ -525,6 +529,17 @@ export function runCompatibilityGate(opts) {
       assert.equal(docLiveSup.supervisor?.pipeOk, true, 'doctor must observe live Supervisor pipeOk=true');
       const sdRes = runDispatchJson(sfRoot, ['service', 'shutdown'], env, { allowFail: true });
       assert.equal(sdRes.status, 0, 'Live Supervisor service shutdown failed');
+      // Wait for clean Supervisor process exit instead of relying solely on CLI exit code.
+      const exitDeadline = Date.now() + 10_000;
+      while (!supExited && Date.now() < exitDeadline) {
+        const probe = runDispatchJson(sfRoot, ['service', 'ping'], env, { allowFail: true });
+        if (probe.status !== 0) break;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+      }
+      assert.notEqual(runDispatchJson(sfRoot, ['service', 'ping'], env, { allowFail: true }).status, 0, 'Supervisor pipe must close cleanly after service shutdown');
+      if (supExited && supExitCode !== null) {
+        assert.equal(supExitCode, 0, `Supervisor exited with non-zero code ${supExitCode}`);
+      }
     } finally {
       try { supChild.kill(); } catch {}
     }

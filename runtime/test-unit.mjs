@@ -1535,11 +1535,15 @@ describe('switchframe pure unit contracts', () => {
     assert.ok(stSq.health.squawk.reasons.some(r => r.code === 'explicit-squawk' && r.detail === 'crash on reconcile'));
 
     // Updating manager to a new commit automatically expires the old commit's explicit squawk!
+    const v2 = join(sqRoot, 'versions', 'git-222222222222');
+    mkdirSync(v2, { recursive: true });
+    writeFileSync(join(v2, 'store.mjs'), storeBytes);
+    writeJson(join(v2, 'manifest.json'), { format: 1, version: 'git-222222222222', commit: '2'.repeat(40), files: { 'store.mjs': digest(storeBytes) } });
     writeJson(join(sqRoot, 'current-manager.json'), {
       schemaVersion: 1,
       version: 'git-222222222222',
       commit: '2'.repeat(40),
-      slotPath: v1,
+      slotPath: v2,
       selectedAt: new Date().toISOString(),
     });
     assert.equal(status(sqRoot).health.squawk.squawking, false);
