@@ -684,75 +684,122 @@ function posixShellQuote(arg) {
   return `'${String(arg).replaceAll("'", "'\\''")}'`;
 }
 
+function replaceFileIfChanged(targetPath, desiredBuf, mode = null) {
+  if (existsSync(targetPath)) {
+    try {
+      const st = lstatSync(targetPath);
+      if (st.isFile() && !st.isSymbolicLink() && st.size <= FILE_LIMIT) {
+        const current = readFileSync(targetPath);
+        if (current.equals(desiredBuf)) return false;
+      }
+    } catch { /* Fall through to rewrite. */ }
+  }
+  replaceFile(targetPath, desiredBuf);
+  if (mode !== null && process.platform !== 'win32') {
+    try { chmodSync(targetPath, mode); } catch {}
+  }
+  return true;
+}
+
 function writeStableEntryStubs(root, nodeExe) {
   const binDir = ensureDir(join(root, 'bin'));
   const dispatchPath = join(binDir, 'dispatch.mjs');
   const srcDispatch = fileURLToPath(new URL('./dispatch.mjs', import.meta.url));
-  if (!existsSync(dispatchPath)) {
-    replaceFile(dispatchPath, readRegular(srcDispatch, FILE_LIMIT));
-  }
+  replaceFileIfChanged(dispatchPath, readRegular(srcDispatch, FILE_LIMIT));
+
   const ps1Path = join(binDir, 'switchframe.ps1');
-  if (!existsSync(ps1Path)) {
-    const ps1 = [
-      '$ErrorActionPreference = "Stop"',
-      `$node = "${nodeExe.replaceAll('"', '`"')}"`,
-      '$dispatch = Join-Path $PSScriptRoot "dispatch.mjs"',
-      '& $node $dispatch @args',
-      'exit $LASTEXITCODE',
-      '',
-    ].join('\r\n');
-    replaceFile(ps1Path, Buffer.from(ps1, 'utf8'));
-  }
+  const ps1 = [
+    '$ErrorActionPreference = "Stop"',
+    `$node = "${nodeExe.replaceAll('"', '`"')}"`,
+    '$dispatch = Join-Path $PSScriptRoot "dispatch.mjs"',
+    '& $node $dispatch @args',
+    'exit $LASTEXITCODE',
+    '',
+  ].join('\r\n');
+  replaceFileIfChanged(ps1Path, Buffer.from(ps1, 'utf8'));
+
   const cmdPath = join(binDir, 'switchframe.cmd');
-  if (!existsSync(cmdPath)) {
-    const cmd = `@echo off\r\n"${nodeExe}" "%~dp0dispatch.mjs" %*\r\n`;
-    replaceFile(cmdPath, Buffer.from(cmd, 'utf8'));
-  }
+  const cmd = `@echo off\r\n"${nodeExe}" "%~dp0dispatch.mjs" %*\r\n`;
+  replaceFileIfChanged(cmdPath, Buffer.from(cmd, 'utf8'));
+
   if (process.platform !== 'win32') {
     const shPath = join(binDir, 'switchframe');
-    if (!existsSync(shPath)) {
-      const sh = `#!/bin/sh\nexec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatchPath)} "$@"\n`;
-      replaceFile(shPath, Buffer.from(sh, 'utf8'));
-      try { chmodSync(shPath, 0o755); } catch {}
-    }
+    const sh = `#!/bin/sh\nexec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatchPath)} "$@"\n`;
+    replaceFileIfChanged(shPath, Buffer.from(sh, 'utf8'), 0o755);
   }
 }
 
 function writeSuiteCommandStub(root, suiteDir, suiteId, cmdName, nodeExe, mode = 'suite-cmd') {
   const binDir = ensureDir(join(suiteDir, 'bin'));
   const dispatch = join(root, 'bin', 'dispatch.mjs');
+  const expectedFiles = [];
+
   const ps1Path = join(binDir, `${cmdName}.ps1`);
-  if (!existsSync(ps1Path)) {
-    const invoke = mode === 'run-app'
-      ? `& $node $dispatch run-app --suite "${suiteId}" --app "${cmdName}" -- @args`
-      : `& $node $dispatch suite-cmd --suite "${suiteId}" -- @args`;
-    const ps1 = [
-      '$ErrorActionPreference = "Stop"',
-      `$node = "${nodeExe.replaceAll('"', '`"')}"`,
-      `$dispatch = "${dispatch.replaceAll('"', '`"')}"`,
-      invoke,
-      'exit $LASTEXITCODE',
-      '',
-    ].join('\r\n');
-    replaceFile(ps1Path, Buffer.from(ps1, 'utf8'));
-  }
+  const psInvoke = mode === 'run-app'
+    ? `& $node $dispatch run-app --suite "${suiteId}" --app "${cmdName}" -- @args`
+    : `& $node $dispatch suite-cmd --suite "${suiteId}" -- @args`;
+  const ps1 = [
+    '$ErrorActionPreference = "Stop"',
+    `$node = "${nodeExe.replaceAll('"', '`"')}"`,
+    `$dispatch = "${dispatch.replaceAll('"', '`"')}"`,
+    psInvoke,
+    'exit $LASTEXITCODE',
+    '',
+  ].join('\r\n');
+  replaceFileIfChanged(ps1Path, Buffer.from(ps1, 'utf8'));
+  expectedFiles.push(ps1Path);
+
   const cmdPath = join(binDir, `${cmdName}.cmd`);
-  if (!existsSync(cmdPath)) {
-    const invoke = mode === 'run-app'
-      ? `"${nodeExe}" "${dispatch}" run-app --suite "${suiteId}" --app "${cmdName}" -- %*`
-      : `"${nodeExe}" "${dispatch}" suite-cmd --suite "${suiteId}" -- %*`;
-    replaceFile(cmdPath, Buffer.from(`@echo off\r\n${invoke}\r\n`, 'utf8'));
-  }
+  const cmdInvoke = mode === 'run-app'
+    ? `"${nodeExe}" "${dispatch}" run-app --suite "${suiteId}" --app "${cmdName}" -- %*`
+    : `"${nodeExe}" "${dispatch}" suite-cmd --suite "${suiteId}" -- %*`;
+  replaceFileIfChanged(cmdPath, Buffer.from(`@echo off\r\n${cmdInvoke}\r\n`, 'utf8'));
+  expectedFiles.push(cmdPath);
+
   if (process.platform !== 'win32') {
     const shPath = join(binDir, cmdName);
-    if (!existsSync(shPath)) {
-      const shInvoke = mode === 'run-app'
-        ? `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatch)} run-app --suite ${posixShellQuote(suiteId)} --app ${posixShellQuote(cmdName)} -- "$@"`
-        : `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatch)} suite-cmd --suite ${posixShellQuote(suiteId)} -- "$@"`;
-      replaceFile(shPath, Buffer.from(`#!/bin/sh\n${shInvoke}\n`, 'utf8'));
-      try { chmodSync(shPath, 0o755); } catch {}
+    const shInvoke = mode === 'run-app'
+      ? `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatch)} run-app --suite ${posixShellQuote(suiteId)} --app ${posixShellQuote(cmdName)} -- "$@"`
+      : `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatch)} suite-cmd --suite ${posixShellQuote(suiteId)} -- "$@"`;
+    replaceFileIfChanged(shPath, Buffer.from(`#!/bin/sh\n${shInvoke}\n`, 'utf8'), 0o755);
+    expectedFiles.push(shPath);
+  }
+  return expectedFiles;
+}
+
+function syncSuiteBinStubs(root, suiteDir, suiteId, apps = [], nodeExe = process.execPath) {
+  const binDir = ensureDir(join(suiteDir, 'bin'));
+  const expected = new Set();
+  for (const f of writeSuiteCommandStub(root, suiteDir, suiteId, suiteId, nodeExe, 'suite-cmd')) {
+    expected.add(f.toLowerCase());
+  }
+  for (const app of Array.isArray(apps) ? apps : []) {
+    if (app?.kind !== 'command') continue;
+    for (const cmdName of Array.isArray(app.commands) ? app.commands : []) {
+      for (const f of writeSuiteCommandStub(root, suiteDir, suiteId, cmdName, nodeExe, 'run-app')) {
+        expected.add(f.toLowerCase());
+      }
     }
   }
+  // Prune stale Switchframe-managed per-suite stubs for removed/renamed commands without touching foreign files.
+  const pruned = [];
+  if (existsSync(binDir)) {
+    const suiteTokenRe = new RegExp(`--suite\\s+(?:"${suiteId.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}"|'${suiteId.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}'|${suiteId.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')})(?:\\s|$)`, 'u');
+    for (const name of readdirSync(binDir)) {
+      const full = join(binDir, name);
+      if (expected.has(full.toLowerCase())) continue;
+      try {
+        const st = lstatSync(full);
+        if (!st.isFile() || st.isSymbolicLink() || st.size > 4096) continue;
+        const head = readFileSync(full, 'utf8');
+        if (head.includes('dispatch.mjs') && suiteTokenRe.test(head)) {
+          rmSync(full, { force: true });
+          pruned.push(name);
+        }
+      } catch { /* Ignore unreadable entries. */ }
+    }
+  }
+  return { pruned };
 }
 
 const PEER_STUB_MARKER = 'switchframe-managed-peer-stub';
@@ -2084,9 +2131,21 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       effectiveLoadoutResult = { event: 'error', reason: err.message };
     }
 
-    // Step 2.6: Reconcile single shared peer bin directory (`switchframe` + per-suite root stubs).
+    // Step 2.6: Refresh outer entry stubs (`bin/dispatch.mjs`), per-suite command stubs, and
+    // reconcile single shared peer bin directory (`switchframe` + per-suite root stubs).
     let peerBinResult = null;
     try {
+      writeStableEntryStubs(root, process.execPath);
+      const activeForBins = activeSuitePolicies(cfg, appliedState);
+      for (const sid of Object.keys(activeForBins).sort()) {
+        const sDir = resolveSuiteDir(root, sid, activeForBins[sid]);
+        if (!existsSync(sDir)) continue;
+        let snap = null;
+        try { snap = readInstalledSuiteSlot(sDir); } catch { continue; }
+        if (snap?.format === 'suite-v1') {
+          syncSuiteBinStubs(root, sDir, sid, snap.apps || [], process.execPath);
+        }
+      }
       peerBinResult = syncSharedPeerBin(root, cfg, process.execPath, { appliedState });
     } catch (err) {
       peerBinResult = { ok: false, error: err.message };

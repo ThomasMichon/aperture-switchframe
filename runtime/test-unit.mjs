@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -25,7 +25,7 @@ import {
   readAppliedLedger, readJson, readVersionedState, reconcileDesiredStateLedger, resolveContainedPath,
   resolveEffectiveLoadout, resolveStateDirPath, sharedBinDir, sweepOrphanedLedgerResources, writeJson,
 } from './store.mjs';
-import { canRunInProcessNodeApp, runSuiteAppCommandAsync, runSuiteCommand } from './suite-app.mjs';
+import { canRunInProcessNodeApp, runGarbageCollection, runSuiteAppCommandAsync, runSuiteCommand } from './suite-app.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const COMPAT_FIXTURES = join(REPO_ROOT, 'fixtures', 'state-compat');
@@ -1553,5 +1553,79 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(clr.event, 'squawks-cleared');
     assert.equal(clr.clearedCount, 1);
     assert.equal(listSquawks(sqRoot).entries.length, 0);
+  });
+
+  test('reconcile refreshes outer dispatch.mjs, prunes removed per-suite command stubs, and GC sweeps bin/ orphan temps', async () => {
+    const bRoot = join(workDir, 'binstub-refresh-root');
+    const sDir = join(workDir, 'binstub-refresh-suite');
+    const draft = join(workDir, 'binstub-refresh-draft');
+    const stage = join(workDir, 'binstub-refresh-stage');
+    mkdirSync(join(bRoot, 'bin'), { recursive: true });
+    mkdirSync(join(sDir, 'bin'), { recursive: true });
+    mkdirSync(join(draft, 'apps'), { recursive: true });
+    writeFileSync(join(draft, 'apps', 'cli.mjs'), 'export async function main() {}\n');
+    writeFileSync(join(draft, 'suite.json'), JSON.stringify({
+      schemaVersion: 1,
+      suiteId: 'demo',
+      rootCommand: 'demo',
+      manifestDir: 'manifest',
+      release: { version: '1.0.0' },
+      apps: [{ id: 'cli', kind: 'command', runtime: 'node', entrypoint: 'apps/cli.mjs', commands: ['gantry'] }],
+    }, null, 2));
+    const prom = promote(draft, stage);
+
+    const slotDir = join(sDir, 'v', prom.shortSlotId);
+    mkdirSync(join(slotDir, 'apps'), { recursive: true });
+    mkdirSync(join(slotDir, 'manifest'), { recursive: true });
+    copyFileSync(join(stage, 'suite.json'), join(slotDir, 'suite.json'));
+    copyFileSync(join(stage, 'apps', 'cli.mjs'), join(slotDir, 'apps', 'cli.mjs'));
+    copyFileSync(join(stage, 'manifest', 'files.json'), join(slotDir, 'manifest', 'files.json'));
+    writeJson(join(slotDir, 'metadata.json'), { schemaVersion: 1, revision: prom.revision, envDirs: {} });
+    writeJson(join(sDir, 'current.json'), {
+      format: 'suite-v1',
+      slotLayout: 'v',
+      suiteId: 'demo',
+      generation: 1,
+      slotId: prom.shortSlotId,
+      revision: prom.revision,
+      activatedSlots: [prom.shortSlotId],
+      selectedAt: new Date().toISOString(),
+    });
+    writeJson(join(bRoot, 'config.json'), {
+      schemaVersion: 1,
+      registerPath: false,
+      suites: { demo: { mode: 'local-folder', folder: stage, installRoot: sDir } },
+    });
+    writeJson(join(bRoot, 'current-manager.json'), { schemaVersion: 1, version: 'unit-1', commit: null, slotPath: bRoot });
+
+    // Seed stale outer dispatch.mjs, obsolete per-suite command stub, foreign file, and old .tmp-* files in bin/.
+    writeFileSync(join(bRoot, 'bin', 'dispatch.mjs'), '// stale outer dispatch\n');
+    writeFileSync(join(sDir, 'bin', 'oldcmd.cmd'), '@echo off\r\n"node" "dispatch.mjs" run-app --suite "demo" --app "oldcmd" -- %*\r\n');
+    writeFileSync(join(sDir, 'bin', 'foreign.txt'), 'keep me\n');
+    const oldTmpSuite = join(sDir, 'bin', '.tmp-deadbeef-1234');
+    const oldTmpRoot = join(bRoot, 'bin', '.tmp-cafebabe-5678');
+    writeFileSync(oldTmpSuite, 'stale');
+    writeFileSync(oldTmpRoot, 'stale');
+    const past = new Date(Date.now() - 48 * 3600_000);
+    utimesSync(oldTmpSuite, past, past);
+    utimesSync(oldTmpRoot, past, past);
+
+    await reconcile(bRoot, { managerVersion: 'unit-1', managerSlot: bRoot }, { skipSelfUpdate: true });
+
+    const expectedDispatch = readFileSync(join(REPO_ROOT, 'runtime', 'dispatch.mjs'), 'utf8');
+    assert.equal(readFileSync(join(bRoot, 'bin', 'dispatch.mjs'), 'utf8'), expectedDispatch, 'outer dispatch.mjs must refresh on reconcile');
+    assert.equal(existsSync(join(sDir, 'bin', 'gantry.cmd')), true, 'declared command stub must exist');
+    assert.equal(existsSync(join(sDir, 'bin', 'oldcmd.cmd')), false, 'obsolete Switchframe-generated stub must be pruned');
+    assert.equal(existsSync(join(sDir, 'bin', 'foreign.txt')), true, 'foreign file in suite bin/ must never be pruned');
+    assert.equal(existsSync(oldTmpSuite), false, 'stale .tmp-* in suite bin/ must be swept by GC');
+    assert.equal(existsSync(oldTmpRoot), false, 'stale .tmp-* in root bin/ must be swept by GC');
+
+    // Direct runGarbageCollection also sweeps bin/ temps.
+    const tmpAgain = join(sDir, 'bin', '.tmp-second-9999');
+    writeFileSync(tmpAgain, 'stale2');
+    utimesSync(tmpAgain, past, past);
+    const gcOut = runGarbageCollection(bRoot, validateConfig(readJson(join(bRoot, 'config.json'))));
+    assert.ok(gcOut.removed.orphanTemps.includes('.tmp-second-9999'));
+    assert.equal(existsSync(tmpAgain), false);
   });
 });
