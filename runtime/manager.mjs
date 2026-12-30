@@ -736,6 +736,18 @@ function writeSuiteCommandStub(root, suiteDir, suiteId, cmdName, nodeExe, mode =
   const dispatch = join(root, 'bin', 'dispatch.mjs');
   const expectedFiles = [];
 
+  const writeOwnedStub = (targetPath, desiredBuf, mode = null) => {
+    if (existsSync(targetPath)) {
+      try {
+        const st = lstatSync(targetPath);
+        if (!st.isFile() || st.isSymbolicLink() || st.size > 4096) return;
+        const cur = readFileSync(targetPath, 'utf8');
+        if (!isOwnedSuiteCommandStub(cur, dispatch, suiteId)) return;
+      } catch { return; }
+    }
+    replaceFileIfChanged(targetPath, desiredBuf, mode);
+  };
+
   const ps1Path = join(binDir, `${cmdName}.ps1`);
   const psInvoke = mode === 'run-app'
     ? `& $node $dispatch run-app --suite "${suiteId}" --app "${cmdName}" -- @args`
@@ -749,14 +761,14 @@ function writeSuiteCommandStub(root, suiteDir, suiteId, cmdName, nodeExe, mode =
     'exit $LASTEXITCODE',
     '',
   ].join('\r\n');
-  replaceFileIfChanged(ps1Path, Buffer.from(ps1, 'utf8'));
+  writeOwnedStub(ps1Path, Buffer.from(ps1, 'utf8'));
   expectedFiles.push(ps1Path);
 
   const cmdPath = join(binDir, `${cmdName}.cmd`);
   const cmdInvoke = mode === 'run-app'
     ? `"${nodeExe}" "${dispatch}" run-app --suite "${suiteId}" --app "${cmdName}" -- %*`
     : `"${nodeExe}" "${dispatch}" suite-cmd --suite "${suiteId}" -- %*`;
-  replaceFileIfChanged(cmdPath, Buffer.from(`@echo off\r\n@rem ${SUITE_STUB_MARKER} suite=${suiteId}\r\n${cmdInvoke}\r\n`, 'utf8'));
+  writeOwnedStub(cmdPath, Buffer.from(`@echo off\r\n@rem ${SUITE_STUB_MARKER} suite=${suiteId}\r\n${cmdInvoke}\r\n`, 'utf8'));
   expectedFiles.push(cmdPath);
 
   if (process.platform !== 'win32') {
@@ -764,19 +776,19 @@ function writeSuiteCommandStub(root, suiteDir, suiteId, cmdName, nodeExe, mode =
     const shInvoke = mode === 'run-app'
       ? `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatch)} run-app --suite ${posixShellQuote(suiteId)} --app ${posixShellQuote(cmdName)} -- "$@"`
       : `exec ${posixShellQuote(nodeExe)} ${posixShellQuote(dispatch)} suite-cmd --suite ${posixShellQuote(suiteId)} -- "$@"`;
-    replaceFileIfChanged(shPath, Buffer.from(`#!/bin/sh\n# ${SUITE_STUB_MARKER} suite=${suiteId}\n${shInvoke}\n`, 'utf8'), 0o755);
+    writeOwnedStub(shPath, Buffer.from(`#!/bin/sh\n# ${SUITE_STUB_MARKER} suite=${suiteId}\n${shInvoke}\n`, 'utf8'), 0o755);
     expectedFiles.push(shPath);
   }
   return expectedFiles;
 }
 
 function isOwnedSuiteCommandStub(content, dispatchPath, suiteId) {
-  if (content.includes(`${SUITE_STUB_MARKER} suite=${suiteId}`)) return true;
-  // Recognize complete legacy Switchframe stubs targeting this root's exact dispatch.mjs.
   const norm = content.replace(/\r\n/gu, '\n').trim();
   const lines = norm.split('\n');
   const suiteEsc = suiteId.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
   const suiteArgRe = new RegExp(`(?:run-app|suite-cmd) --suite (?:"${suiteEsc}"|'${suiteEsc}'|${suiteEsc})(?: --app (?:"[^"]+"|'[^']+'|\\S+))? -- `, 'u');
+  // Require both marker AND target dispatcher path (or exact legacy Switchframe template targeting this root).
+  if (content.includes(`${SUITE_STUB_MARKER} suite=${suiteId}`) && content.includes(dispatchPath)) return true;
   if (lines.length === 2 && lines[0] === '@echo off' && lines[1].includes(`"${dispatchPath}"`) && suiteArgRe.test(lines[1])) return true;
   if (lines.length === 2 && lines[0] === '#!/bin/sh' && lines[1].startsWith('exec ') && lines[1].includes(dispatchPath) && suiteArgRe.test(lines[1])) return true;
   if (
@@ -792,12 +804,12 @@ function isOwnedSuiteCommandStub(content, dispatchPath, suiteId) {
 function syncSuiteBinStubs(root, suiteDir, suiteId, apps = [], nodeExe = process.execPath) {
   const binDir = ensureDir(join(suiteDir, 'bin'));
   const dispatchPath = join(root, 'bin', 'dispatch.mjs');
-  // Resolve command-name collisions before writing so a command matching suiteId is emitted once.
+  // Preserve suite-cmd dispatcher precedence when a suite also declares a command matching suiteId.
   const desiredCommands = new Map([[suiteId, 'suite-cmd']]);
   for (const app of Array.isArray(apps) ? apps : []) {
     if (app?.kind !== 'command') continue;
     for (const cmdName of Array.isArray(app.commands) ? app.commands : []) {
-      desiredCommands.set(cmdName, 'run-app');
+      if (!desiredCommands.has(cmdName)) desiredCommands.set(cmdName, 'run-app');
     }
   }
   const expected = new Set();
