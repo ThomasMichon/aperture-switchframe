@@ -16,7 +16,7 @@ import {
   loadoutDir, loadoutPointerPath, publishNewFolder, readEffectiveLoadout,
   readInstalledSuiteSlot, readJson, readRegular, reconcileDesiredStateLedger,
   resolveCachePaths, resolveContainedPath, resolveSuiteDir, setBelowNormalPriority,
-  sweepOrphanedLedgerResources, writeJson,
+  sharedBinDir, sweepOrphanedLedgerResources, writeJson,
 } from './store.mjs';
 
 const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
@@ -823,6 +823,8 @@ export function runGarbageCollection(root, cfg) {
   const tempCutoffMs = Date.now() - cachePaths.tempMaxAgeMs;
   const tempScanDirs = new Set([
     root,
+    join(root, 'bin'),
+    sharedBinDir(root),
     join(root, 'versions'),
     join(root, 'sources'),
     loadoutDir(root),
@@ -835,6 +837,7 @@ export function runGarbageCollection(root, cfg) {
   for (const entryMeta of gcSuiteEntries) {
     const suiteDir = entryMeta.suiteDir;
     tempScanDirs.add(suiteDir);
+    tempScanDirs.add(join(suiteDir, 'bin'));
     tempScanDirs.add(join(suiteDir, 'v'));
     tempScanDirs.add(join(suiteDir, 'versions'));
     tempScanDirs.add(join(suiteDir, 'runtime', 'peers'));
@@ -842,6 +845,9 @@ export function runGarbageCollection(root, cfg) {
   for (const dir of tempScanDirs) {
     if (!existsSync(dir)) continue;
     try {
+      // Never follow symlinked/junctioned directories when sweeping orphan temp files.
+      const dirSt = lstatSync(dir, { throwIfNoEntry: false });
+      if (!dirSt || !dirSt.isDirectory() || dirSt.isSymbolicLink()) continue;
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         if (!orphanTempRe.test(entry.name)) continue;
         const full = join(dir, entry.name);
