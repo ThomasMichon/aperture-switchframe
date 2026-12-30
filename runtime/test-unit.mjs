@@ -1598,9 +1598,12 @@ describe('switchframe pure unit contracts', () => {
     });
     writeJson(join(bRoot, 'current-manager.json'), { schemaVersion: 1, version: 'unit-1', commit: null, slotPath: bRoot });
 
-    // Seed stale outer dispatch.mjs, obsolete per-suite command stub, foreign file, and old .tmp-* files in bin/.
+    // Seed stale outer dispatch.mjs, obsolete per-suite command stub (legacy template targeting this root),
+    // foreign script invoking a different dispatcher, and old .tmp-* files in bin/.
     writeFileSync(join(bRoot, 'bin', 'dispatch.mjs'), '// stale outer dispatch\n');
-    writeFileSync(join(sDir, 'bin', 'oldcmd.cmd'), '@echo off\r\n"node" "dispatch.mjs" run-app --suite "demo" --app "oldcmd" -- %*\r\n');
+    const rootDispatch = join(bRoot, 'bin', 'dispatch.mjs');
+    writeFileSync(join(sDir, 'bin', 'oldcmd.cmd'), `@echo off\r\n"node" "${rootDispatch}" run-app --suite "demo" --app "oldcmd" -- %*\r\n`);
+    writeFileSync(join(sDir, 'bin', 'foreign.cmd'), '@echo off\r\n"node" "C:\\other\\dispatch.mjs" suite-cmd --suite "demo" -- %*\r\n');
     writeFileSync(join(sDir, 'bin', 'foreign.txt'), 'keep me\n');
     const oldTmpSuite = join(sDir, 'bin', '.tmp-deadbeef-1234');
     const oldTmpRoot = join(bRoot, 'bin', '.tmp-cafebabe-5678');
@@ -1616,6 +1619,7 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(readFileSync(join(bRoot, 'bin', 'dispatch.mjs'), 'utf8'), expectedDispatch, 'outer dispatch.mjs must refresh on reconcile');
     assert.equal(existsSync(join(sDir, 'bin', 'gantry.cmd')), true, 'declared command stub must exist');
     assert.equal(existsSync(join(sDir, 'bin', 'oldcmd.cmd')), false, 'obsolete Switchframe-generated stub must be pruned');
+    assert.equal(existsSync(join(sDir, 'bin', 'foreign.cmd')), true, 'user script targeting another root dispatcher must never be pruned');
     assert.equal(existsSync(join(sDir, 'bin', 'foreign.txt')), true, 'foreign file in suite bin/ must never be pruned');
     assert.equal(existsSync(oldTmpSuite), false, 'stale .tmp-* in suite bin/ must be swept by GC');
     assert.equal(existsSync(oldTmpRoot), false, 'stale .tmp-* in root bin/ must be swept by GC');

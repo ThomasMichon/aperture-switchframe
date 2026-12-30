@@ -845,6 +845,9 @@ export function runGarbageCollection(root, cfg) {
   for (const dir of tempScanDirs) {
     if (!existsSync(dir)) continue;
     try {
+      // Never follow symlinked/junctioned directories when sweeping orphan temp files.
+      const dirSt = lstatSync(dir, { throwIfNoEntry: false });
+      if (!dirSt || !dirSt.isDirectory() || dirSt.isSymbolicLink()) continue;
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         if (!orphanTempRe.test(entry.name)) continue;
         const full = join(dir, entry.name);
