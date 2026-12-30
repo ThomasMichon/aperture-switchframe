@@ -1,5 +1,6 @@
 [
   "cli.mjs",
+  "dispatch.mjs",
   "git.mjs",
   "health-rollback.mjs",
   "manager.mjs",

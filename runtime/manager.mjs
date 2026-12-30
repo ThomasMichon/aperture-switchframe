@@ -36,7 +36,7 @@ import { classifyReleaseTrack, createHealthRollbackOps } from './health-rollback
 
 export { classifyReleaseTrack };
 export const CORE_RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'manager.mjs', 'store.mjs', 'suite-app.mjs'];
-export const RUNTIME_FILES = ['cli.mjs', 'git.mjs', 'health-rollback.mjs', 'manager.mjs', 'os-supervisor.mjs', 'store.mjs', 'suite-app.mjs'];
+export const RUNTIME_FILES = ['cli.mjs', 'dispatch.mjs', 'git.mjs', 'health-rollback.mjs', 'manager.mjs', 'os-supervisor.mjs', 'store.mjs', 'suite-app.mjs'];
 const SUITE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const TASK_NAME_RE = /^[A-Za-z0-9._-]{1,80}$/u;
 const OID_RE = /^[0-9a-f]{40}$/u;
