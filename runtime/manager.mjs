@@ -3914,6 +3914,22 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   const jobTimers = new Map();
   const jobRunners = new Map();
   const observedSlots = new Map();
+  // Seed observedSlots from the prior Supervisor's persisted state (if any) so a manager
+  // self-update handoff occurring alongside a suite slot change never loses a slot-diff event.
+  try {
+    const prevSup = existsSync(supFile) ? readJson(supFile, FILE_LIMIT) : null;
+    if (prevSup?.observedSlots && typeof prevSup.observedSlots === 'object') {
+      for (const [sid, info] of Object.entries(prevSup.observedSlots)) {
+        if (info && typeof info.revision === 'string' && /^[a-f0-9]{64}$/u.test(info.revision)) {
+          observedSlots.set(sid, {
+            generation: Number.isSafeInteger(info.generation) ? info.generation : 1,
+            revision: info.revision,
+            commit: typeof info.commit === 'string' ? info.commit : null,
+          });
+        }
+      }
+    }
+  } catch { /* Fresh startup seeds observedSlots from current slots. */ }
   const jobCoordinator = createJobDispatchCoordinator({
     runOnce: async (jKey, triggerInfo) => {
       if (shuttingDown) return { launched: false, retryable: false };
@@ -3972,23 +3988,30 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         cleanupPin();
         return { launched: false, retryable: lockContended && triggerInfo?.trigger === 'slot-change' };
       }
-      const launch = resolveAppLaunch(suiteDir, latest, latestApp, [], { root, loadoutSnapshotPath: jobLoadoutSnapPath });
-      const triggerEnv = triggerInfo?.trigger === 'slot-change'
-        ? {
-            SWITCHFRAME_TRIGGER: 'slot-change',
-            SWITCHFRAME_DIFF_SUITE: String(triggerInfo.suiteId || ''),
-            SWITCHFRAME_DIFF_REVISION: String(triggerInfo.revision || ''),
-            SWITCHFRAME_DIFF_PREVIOUS_REVISION: String(triggerInfo.previousRevision || ''),
-            SWITCHFRAME_DIFF_COMMIT: String(triggerInfo.commit || ''),
-          }
-        : { SWITCHFRAME_TRIGGER: 'interval' };
-      const jChild = spawn(launch.exe, launch.args, {
-        cwd: launch.dataDir,
-        env: { ...launch.env, ...triggerEnv },
-        windowsHide: true,
-        shell: false,
-        stdio: 'ignore',
-      });
+      let launch;
+      let jChild;
+      try {
+        launch = resolveAppLaunch(suiteDir, latest, latestApp, [], { root, loadoutSnapshotPath: jobLoadoutSnapPath });
+        const triggerEnv = triggerInfo?.trigger === 'slot-change'
+          ? {
+              SWITCHFRAME_TRIGGER: 'slot-change',
+              SWITCHFRAME_DIFF_SUITE: String(triggerInfo.suiteId || ''),
+              SWITCHFRAME_DIFF_REVISION: String(triggerInfo.revision || ''),
+              SWITCHFRAME_DIFF_PREVIOUS_REVISION: String(triggerInfo.previousRevision || ''),
+              SWITCHFRAME_DIFF_COMMIT: String(triggerInfo.commit || ''),
+            }
+          : { SWITCHFRAME_TRIGGER: 'interval' };
+        jChild = spawn(launch.exe, launch.args, {
+          cwd: launch.dataDir,
+          env: { ...launch.env, ...triggerEnv },
+          windowsHide: true,
+          shell: false,
+          stdio: 'ignore',
+        });
+      } catch (err) {
+        cleanupPin();
+        throw err;
+      }
       if (jobPinPath && Number.isSafeInteger(jChild.pid)) {
         try {
           writeJson(jobPinPath, {
@@ -4112,6 +4135,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       localTriggers,
       nudgeTriggers,
       slotDiffTriggers,
+      observedSlots: Object.fromEntries(observedSlots.entries()),
       configReloads,
       configPolls,
       services: Object.fromEntries([...managedServices.entries()].map(([k, v]) => [k, {
