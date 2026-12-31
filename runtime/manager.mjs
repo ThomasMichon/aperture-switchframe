@@ -3921,22 +3921,6 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   const jobTimers = new Map();
   const jobRunners = new Map();
   const observedSlots = new Map();
-  // Seed observedSlots from the prior Supervisor's persisted state (if any) so a manager
-  // self-update handoff occurring alongside a suite slot flip still detects and dispatches the diff once.
-  try {
-    const prevSup = existsSync(supFile) ? readJson(supFile, FILE_LIMIT) : null;
-    if (prevSup?.observedSlots && typeof prevSup.observedSlots === 'object') {
-      for (const [sid, info] of Object.entries(prevSup.observedSlots)) {
-        if (info && typeof info.revision === 'string' && /^[a-f0-9]{64}$/u.test(info.revision)) {
-          observedSlots.set(sid, {
-            generation: Number.isSafeInteger(info.generation) ? info.generation : 1,
-            revision: info.revision,
-            commit: typeof info.commit === 'string' ? info.commit : null,
-          });
-        }
-      }
-    }
-  } catch { /* Fresh startup seeds observedSlots from current slots. */ }
   const jobCoordinator = createJobDispatchCoordinator({
     runOnce: async (jKey, triggerInfo) => {
       if (shuttingDown) return { launched: false, retryable: false };
@@ -4142,7 +4126,6 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       localTriggers,
       nudgeTriggers,
       slotDiffTriggers,
-      observedSlots: Object.fromEntries(observedSlots.entries()),
       configReloads,
       configPolls,
       services: Object.fromEntries([...managedServices.entries()].map(([k, v]) => [k, {
