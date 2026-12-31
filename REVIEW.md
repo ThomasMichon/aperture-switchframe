@@ -2,6 +2,12 @@
 
 This file guides automated (Copilot) and human pull-request reviews for `aperture-switchframe`. Apply standard high-signal code-review rigor (logic bugs, concurrency races, security/injection flaws, resource leaks, error paths) **and** enforce the system invariants below with a strong hand.
 
+## 0. Review the outcome and converge
+
+- **First pass:** Check the [intended outcome](CONTRIBUTING.md#bring-one-complete-outcome-to-review) against the owning vision. Trace the actual caller, failure behavior and tests. For a handover, distinguish slot selection from the running generation and recovery behavior. Group all known in-scope defects by cause across affected callers. Give the location, trigger, impact and smallest useful correction or proof. Avoid speculative redesign or style churn.
+- **Follow-up:** Recheck every prior finding against the current head and tests, not just the overview. A moved line or outdated thread alone proves nothing. Continue the same discussion for the same cause and remedy where supported. Focus on the delta and affected callers; report material regressions and earlier misses, explaining why each matters now.
+- **Verdict:** Distinguish fixed, still blocking, newly blocking and optional items. Zero new findings does not mean zero open issues. Do not force a clean verdict, or spend another round on wording when the existing review requirements are met.
+
 ## 1. Branch & governance checks
 
 - **Target branch:** Flag any human/feature PR targeting `main`, `current`, or `stable` directly. Routine changes must target `dev`; `.github/workflows/validate-and-promote.yml` promotes validated `dev` commits to `current` (atomically aliasing `main`), and `.github/workflows/promote-stable.yml` reflects soaked `current` releases onto `stable` weekly (or via explicit hotfix dispatch) with zero rebuild.
