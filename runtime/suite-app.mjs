@@ -965,9 +965,11 @@ export function runGarbageCollection(root, cfg) {
 
   // 8. Reconcile Desired-State Ledger against current selections FIRST (so gate releases / rollbacks
   // never leave a stale orphan), then run two-phase mark-and-sweep GC for orphaned Class A/B/C resources!
+  const ledgerPath = join(root, 'applied-ledger.json');
   try {
-    if (existsSync(join(root, 'applied-ledger.json'))) {
-      reconcileDesiredStateLedger(root, cfg, { appliedState: effectiveLoadout?.snapshot || appliedLoadout });
+    if (existsSync(ledgerPath)) {
+      const ledger = reconcileDesiredStateLedger(root, cfg, { appliedState: effectiveLoadout?.snapshot || appliedLoadout });
+      if (ledger.event === 'ledger-error') deferred.push({ path: ledgerPath, reason: ledger.reason });
     }
     const ledgerSweep = sweepOrphanedLedgerResources(root, {
       protectedRevisionsBySuite,
@@ -979,7 +981,7 @@ export function runGarbageCollection(root, cfg) {
     archivedLedgerStateDirs.push(...ledgerSweep.archivedStateDirs);
     reapedLedgerEphemeral.push(...ledgerSweep.reapedEphemeral);
   } catch (err) {
-    deferred.push({ path: join(root, 'applied-ledger.json'), reason: err.message });
+    deferred.push({ path: ledgerPath, reason: err.message });
   }
 
   return {

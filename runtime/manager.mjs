@@ -332,6 +332,11 @@ function buildActivatedSlotsHistory(beforePtr, newSlotId) {
   return arr.length > 32 ? arr.slice(arr.length - 32) : arr;
 }
 
+function reconcileTransitionLedger(root, cfg, options) {
+  const { event, reason, marketplaceErrors } = reconcileDesiredStateLedger(root, cfg, options);
+  return event === 'ledger-error' ? { ledger: { event, reason, marketplaceErrors } } : {};
+}
+
 // Crash-recovery helper: if a prior `gate release` crashed after flipping current.json but
 // before finalizing gates.json (or vice versa), complete the transition idempotently without
 // bumping generation a second time.
@@ -372,6 +377,7 @@ function recoverPendingReleases(root, cfg) {
             activatedSuites: rel.activatedSuites || {},
             snapshotHash: pub?.snapshotHash ?? null,
             dedupeKey: rel.dedupeKey,
+            ...reconcileTransitionLedger(root, cfg, { appliedState: rel.nextAppliedState }),
           },
         };
       }
@@ -431,6 +437,7 @@ function recoverPendingReleases(root, cfg) {
                 commit: curPtr.commit ?? null,
               },
             },
+            ...reconcileTransitionLedger(root, cfg, { appliedState: freshApplied }),
           },
         };
       }
@@ -2720,7 +2727,7 @@ function releaseGatesLocked(root, {
 
       writeAppliedLoadoutState(root, nextAppliedState);
       const pub = publishCurrentLoadoutSnapshot(root, cfg, nextAppliedState);
-      reconcileDesiredStateLedger(root, cfg, { appliedState: nextAppliedState, nowIso: now });
+      const ledgerOutcome = reconcileTransitionLedger(root, cfg, { appliedState: nextAppliedState, nowIso: now });
 
       ledger.pendingLoadout = null;
       ledger.completedLoadouts.push({
@@ -2742,6 +2749,7 @@ function releaseGatesLocked(root, {
         removed: pend.remove,
         activatedSuites,
         snapshotHash: pub?.snapshotHash ?? null,
+        ...ledgerOutcome,
         ...(dedupeKey ? { dedupeKey } : {}),
       };
       if (dedupeKey) {
@@ -2823,14 +2831,7 @@ function releaseGatesLocked(root, {
           remainingGates: stillUnmet,
           stagedRevision: rec.revision,
         };
-        if (dedupeKey && targetSuiteIds.length === 1) {
-          ledger.dedupe[dedupeKey] = {
-            requestSig,
-            recordedAt: now,
-            result: { event: 'released', releasedSuites: { ...results }, dedupeKey },
-          };
-        }
-        writeGateLedger(root, ledger);
+        if (!dedupeKey || targetSuiteIds.length !== 1) writeGateLedger(root, ledger);
         continue;
       }
 
@@ -2906,24 +2907,19 @@ function releaseGatesLocked(root, {
         revision: rec.revision,
         commit: rec.commit ?? null,
       };
-      if (dedupeKey && targetSuiteIds.length === 1) {
-        ledger.dedupe[dedupeKey] = {
-          requestSig,
-          recordedAt: now,
-          result: { event: 'released', releasedSuites: { ...results }, dedupeKey },
-        };
-      }
-      writeGateLedger(root, ledger);
+      if (!dedupeKey || targetSuiteIds.length !== 1) writeGateLedger(root, ledger);
     }
 
+    let ledgerOutcome;
     if (anyChanged) {
       try { publishCurrentLoadoutSnapshot(root, cfg, appliedState); } catch { /* Best-effort snapshot refresh. */ }
-      reconcileDesiredStateLedger(root, cfg, { appliedState, nowIso: now });
+      ledgerOutcome = reconcileTransitionLedger(root, cfg, { appliedState, nowIso: now });
     }
 
     const summary = {
       event: anyChanged ? 'released' : 'unchanged',
       releasedSuites: results,
+      ...ledgerOutcome,
       ...(dedupeKey ? { dedupeKey } : {}),
     };
     if (dedupeKey) {
@@ -3051,7 +3047,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
     const verified = readInstalledSuiteSlot(suiteDir);
     if (!verified || verified.revision !== revision) throw new Error(`Rollback verification failed for ${suiteId}`);
     const pub = publishCurrentLoadoutSnapshot(root, cfg, appliedState);
-    reconcileDesiredStateLedger(root, cfg, { appliedState });
+    const ledgerOutcome = reconcileTransitionLedger(root, cfg, { appliedState });
     return {
       event: 'rolled-back',
       suiteId,
@@ -3060,6 +3056,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
       slotId: chosen.name,
       revision,
       commit: nextPointer.commit,
+      ...ledgerOutcome,
       ...(pub ? { loadoutSnapshotHash: pub.snapshotHash } : {}),
     };
   });

@@ -5,7 +5,7 @@ import {
   watch as fsWatch, writeFileSync,
 } from 'node:fs';
 import { constants as osConstants, homedir, setPriority } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
 export const FILE_LIMIT = 256 * 1024;
 export const CATALOG_LIMIT = 65536;
@@ -333,6 +333,12 @@ export function checkMarketplaceDestination(path, target) {
 }
 
 function syncMarketplaceLink(suiteDir, target) {
+  if (target === null) {
+    const root = normalizeLocalPath(suiteDir);
+    const check = inspectContainedNoSymlinkPath(parse(root).root, root);
+    if (!check.safe) throw new Error(`Refusing marketplace retirement through unsafe suite path ${root}: ${check.reason}`);
+    if (!check.exists) return undefined;
+  }
   const path = join(suiteDir, 'marketplace');
   const existing = checkMarketplaceDestination(path, target);
   if (target === null && !existing?.isSymbolicLink()) return undefined;
@@ -1924,7 +1930,7 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
       marketplaceErrors[suiteId] = err.message;
       if (spec === undefined) {
         // A damaged slot can make a previously valid projection point outside the slot.
-        try { unlinkMarketplaceLink(join(suiteDir, 'marketplace')); }
+        try { syncMarketplaceLink(suiteDir, null); }
         catch (unlinkError) { marketplaceErrors[suiteId] += `; link removal failed: ${unlinkError.message}`; }
       }
     }

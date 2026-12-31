@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -1555,10 +1555,10 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(listSquawks(sqRoot).entries.length, 0);
   });
 
-  function marketplaceFixture(name) {
-    const dir = join(workDir, name);
+  function marketplaceFixture(name, suitePath = 'demo') {
+    const dir = join(realpathSync(workDir), name);
     const root = join(dir, 'sf');
-    const suiteDir = join(dir, 'demo');
+    const suiteDir = join(dir, suitePath);
     const outer = join(suiteDir, 'marketplace');
     const configPath = join(root, 'config.json');
     const linkType = process.platform === 'win32' ? 'junction' : 'dir';
@@ -1776,6 +1776,90 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(recovered.phaseErrors.ledger, undefined);
     assert.equal(recovered.consecutiveFailures, 0);
     assert.notEqual(recovered.lastSuccessAt, success);
+  });
+
+  test('marketplace retirement defers withdrawn roots and ancestors that redirect to unrelated files', async () => {
+    const { dir, root, suiteDir, outer, linkType, release, setSource, check } = marketplaceFixture('market-redirect', 'nested/demo');
+    setSource(release('one', { marketplace: { path: 'plugins' } }).stage);
+    await check();
+    setSource(null);
+    const cfg = validateConfig(readJson(join(root, 'config.json')));
+    const key = 'demo:marketplace:marketplace';
+    const owned = readAppliedLedger(root).active[key];
+    const unrelated = join(dir, 'unrelated');
+    const unrelatedSuite = join(unrelated, 'demo');
+    const unrelatedLink = join(unrelatedSuite, 'marketplace');
+    mkdirSync(unrelatedSuite, { recursive: true });
+    const target = join(dir, 'user-plugins');
+    mkdirSync(target);
+    symlinkSync(target, unrelatedLink, linkType);
+
+    for (const [redirected, destination] of [[suiteDir, unrelatedSuite], [dirname(suiteDir), unrelated]]) {
+      renameSync(redirected, `${redirected}-saved`);
+      symlinkSync(destination, redirected, linkType);
+      try {
+        const result = reconcileDesiredStateLedger(root, cfg);
+        assert.equal(result.event, 'ledger-error');
+        assert.match(result.marketplaceErrors.demo, /symlink/u);
+        assert.deepEqual(readAppliedLedger(root).active[key], owned);
+        const gc = runGarbageCollection(root, cfg);
+        assert.ok(gc.deferred.some(entry => entry.path === appliedLedgerPath(root) && entry.reason === result.reason));
+        assert.equal(realpathSync(unrelatedLink), realpathSync(target));
+      } finally {
+        unlinkSync(redirected);
+        renameSync(`${redirected}-saved`, redirected);
+      }
+    }
+
+    assert.ok(reconcileDesiredStateLedger(root, cfg).retired.includes(key));
+    assert.equal(lstatSync(outer, { throwIfNoEntry: false }), undefined);
+  });
+
+  test('marketplace cleanup failures survive loadout release, suite release replay, and rollback', async () => {
+    const { dir, root, outer, release, setSource, check } = marketplaceFixture('market-transition');
+    setSource(release('one', { marketplace: { path: 'plugins' } }).stage);
+    await check();
+    unlinkSync(outer);
+    mkdirSync(outer);
+
+    const extra = release('extra', { suiteId: 'extra' }, null);
+    const tracked = join(dir, 'tracked');
+    mkdirSync(tracked);
+    writeJson(join(tracked, 'loadout.json'), { format: 1, machines: { 'test-box': { suites: ['extra'] } } });
+    const cfgPath = join(root, 'config.json');
+    const cfg = readJson(cfgPath);
+    cfg.loadout = {
+      machineId: 'test-box',
+      source: { mode: 'local-folder', folder: tracked },
+      allowedSuites: { extra: { mode: 'local-folder', folder: extra.stage } },
+    };
+    writeJson(cfgPath, cfg);
+
+    const { loadout } = await check();
+    assert.equal(loadout.event, 'gated', loadout.reason);
+    const loadoutArgs = { loadout: true, expectedRevision: loadout.revision, dedupeKey: 'loadout-release' };
+    const added = releaseGates(root, loadoutArgs);
+    assert.equal(added.event, 'loadout-released');
+    const failure = added.ledger;
+    assert.equal(failure?.event, 'ledger-error');
+    assert.match(failure.marketplaceErrors.demo, /non-link marketplace path/u);
+    assert.deepEqual(releaseGates(root, loadoutArgs), { ...added, event: 'already-released' });
+
+    const update = release('extra-update', {
+      suiteId: 'extra', gates: [{ id: 'confirm', kind: 'disruptive', title: 'Confirm activation' }],
+    }, null);
+    copyFileSync(join(update.stage, 'suite.json'), join(extra.stage, 'suite.json'));
+    const staged = (await check()).suites.extra;
+    assert.equal(staged.event, 'gated', staged.reason);
+    const suiteArgs = { suiteId: 'extra', expectedRevision: staged.stagedRevision, dedupeKey: 'suite-release' };
+    const released = releaseGates(root, suiteArgs);
+    assert.equal(released.releasedSuites.extra.event, 'released-and-activated');
+    assert.deepEqual(released.ledger, failure);
+    assert.deepEqual(releaseGates(root, suiteArgs), { ...released, event: 'already-released' });
+
+    const rolledBack = rollbackSuite(root, 'extra');
+    assert.equal(rolledBack.event, 'rolled-back');
+    assert.deepEqual(rolledBack.ledger, failure);
   });
 
   test('reconcile refreshes outer dispatch.mjs, prunes removed per-suite command stubs, and GC sweeps bin/ orphan temps', async () => {

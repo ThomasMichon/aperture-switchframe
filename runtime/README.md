@@ -83,7 +83,7 @@ To publish a local plugin marketplace, include its files in the release and add 
 
 `path` uses forward slashes and names a directory inside the installed slot. `stableId` is optional. Give consumers `<suiteDir>/marketplace` as the registration path. It follows the active release through upgrades and rollbacks. `switchframe status --json` reports the path, stable ID, and current target under `suites.<suiteId>.marketplace`, or `null` if there is no active projection.
 
-When a release omits the declaration, Switchframe removes only a link it owns.
+When a release omits the declaration, Switchframe removes only a link it owns. If an unsafe path blocks retirement, Switchframe keeps the ownership record for retry. Garbage collection lists the failure in `deferred`. A gate release or rollback that selects a slot but cannot finish marketplace cleanup reports the failure in `ledger`.
 
 ## Qualification
 

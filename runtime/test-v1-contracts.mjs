@@ -324,19 +324,27 @@ async function exercise(root) {
       cwd: installRoot, env: poisonedEnv, windowsHide: true, shell: false, stdio: 'ignore',
     });
 
-    const waitPeer = async (appId, gen, expectedStatus = 'ready', timeoutMs = 15_000) => {
+    const peerWaitMs = 15_000;
+    const waitPeer = async (appId, gen, expectedStatus = 'ready') => {
       const p = join(suiteRoot, 'runtime', 'peers', `${appId}-gen${gen}.json`);
       const t0 = performance.now();
-      while (performance.now() - t0 < timeoutMs) {
+      while (performance.now() - t0 < peerWaitMs) {
         if (existsSync(p)) {
           try {
             const j = readJson(p, 8192);
-            if (j.status === expectedStatus) return j;
+            if (j.status === expectedStatus && (expectedStatus !== 'retired' || !isProcessAlive(j.pid))) return j;
           } catch {}
         }
         await sleep(60);
       }
       throw new Error(`Timed out waiting for ${appId} gen ${gen} status=${expectedStatus}`);
+    };
+    const waitForPeerExit = async (pid) => {
+      const deadline = performance.now() + peerWaitMs;
+      while (isProcessAlive(pid)) {
+        if (performance.now() >= deadline) throw new Error(`Timed out waiting for peer PID ${pid} to exit`);
+        await sleep(60);
+      }
     };
 
     const jsGen1 = await waitPeer('js-svc', 1, 'ready');
@@ -419,6 +427,7 @@ async function exercise(root) {
     const jsGen3 = await waitPeer('js-svc', 3, 'ready');
     assert.equal(jsGen3.pkg, 'js-archive-2.0.0-sim-release', 'Simulated gh-release asset was not consumed');
     await waitPeer('aux-svc', 2, 'retired');
+    await waitForPeerExit(restarted.pid);
 
     const jsPkgV2Ref = { name: 'aperture-js', version: '2.0.0', filename: jsV2SimName, sha256: jsV2SimSha, sources: [`gh-release:acme/multi-demo@v2.0.0/${jsV2SimName}`] };
     makeSuiteDraft(draftDir, { version: '2.1.0', platform, auxPkg: auxPkgV2, jsPkg: jsPkgV2Ref, auxGreeting: 'hello-aux-4', jsGreeting: 'hello-js-4' });
@@ -426,6 +435,7 @@ async function exercise(root) {
     const r4 = await runNode(dispatch, ['check'], installRoot);
     await waitPeer('aux-svc', 4, 'ready');
     await waitPeer('aux-svc', 3, 'retired');
+    await waitForPeerExit(jsGen3.pid);
 
     // Trigger explicit GC once old peers finished draining; verify obsolete slots (Gen 1 & 2),
     // old v1 envHashes, and expired stale blob are purged while active + keepSlots=2 remain!
