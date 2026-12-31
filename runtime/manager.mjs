@@ -1542,7 +1542,7 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
       envDirs: prov.envDirs,
       selectedAt: new Date().toISOString(),
     };
-    selectSuiteSlot(suiteDir, pointer, marketplace);
+    selectSuiteSlot(root, suiteDir, pointer, marketplace);
     const verified = readInstalledSuiteSlot(suiteDir);
     if (!verified || verified.revision !== fp.revision) throw new Error(`Suite verification failed for ${suiteId}`);
     // Clear any obsolete pending gated release now that an ungated/satisfied release activated cleanly.
@@ -1592,7 +1592,7 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
     installedByManager: managerVersion,
     selectedAt: new Date().toISOString(),
   };
-  selectSuiteSlot(suiteDir, pointer, null);
+  selectSuiteSlot(root, suiteDir, pointer, null);
   const verified = readInstalledSuiteSlot(suiteDir);
   if (!verified || verified.revision !== fp.revision) throw new Error(`Suite verification failed for ${suiteId}`);
   clearPendingGateForSuite(root, suiteId);
@@ -2702,7 +2702,7 @@ function releaseGatesLocked(root, {
           envDirs,
           selectedAt: now,
         };
-        selectSuiteSlot(addDir, pointer, marketplace);
+        selectSuiteSlot(root, addDir, pointer, marketplace);
         delete ledger.pending[addId];
         activatedSuites[addId] = { generation: nextGeneration, slotId: stagedRec.slotId, revision: stagedRec.revision };
       }
@@ -2879,7 +2879,7 @@ function releaseGatesLocked(root, {
         envDirs,
         selectedAt: now,
       };
-      selectSuiteSlot(suiteDir, pointer, marketplace);
+      selectSuiteSlot(root, suiteDir, pointer, marketplace);
       const verified = readInstalledSuiteSlot(suiteDir);
       if (!verified || verified.revision !== rec.revision) {
         throw new Error(`Post-release verification failed for ${sid}`);
@@ -3047,7 +3047,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
       rolledBackFrom: current.revision,
       selectedAt: new Date().toISOString(),
     }, { label: `${suiteId}/current.json` });
-    selectSuiteSlot(suiteDir, nextPointer, marketplace);
+    selectSuiteSlot(root, suiteDir, nextPointer, marketplace);
     const verified = readInstalledSuiteSlot(suiteDir);
     if (!verified || verified.revision !== revision) throw new Error(`Rollback verification failed for ${suiteId}`);
     const pub = publishCurrentLoadoutSnapshot(root, cfg, appliedState);

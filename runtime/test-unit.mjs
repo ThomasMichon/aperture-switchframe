@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -1735,6 +1735,47 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(readAppliedLedger(root).active[key], undefined);
 
     assert.deepEqual(readJson(join(target, 'plugin.json')), { version: 'one' });
+  });
+
+  test('marketplace activation and reconciliation preserve an unowned link without a declaration', async () => {
+    const { dir, root, suiteDir, outer, linkType, release, setSource, check } = marketplaceFixture('market-unowned');
+    const target = join(dir, 'user-plugins');
+    mkdirSync(target);
+    mkdirSync(suiteDir);
+    symlinkSync(target, outer, linkType);
+    setSource(release('plain', {}, null).stage);
+
+    assert.equal((await check()).suites.demo.event, 'updated');
+    assert.equal(realpathSync(outer), realpathSync(target));
+    assert.equal((await check()).suites.demo.event, 'unchanged');
+    assert.equal(realpathSync(outer), realpathSync(target));
+    assert.equal(readAppliedLedger(root).active['demo:marketplace:marketplace'], undefined);
+  });
+
+  test('marketplace repair failures keep reconcile unhealthy until repair succeeds', async () => {
+    const { outer, release, setSource, check } = marketplaceFixture('market-health');
+    setSource(release('one', { marketplace: { path: 'plugins' } }).stage);
+    const success = (await check()).health.reconcile.lastSuccessAt;
+    assert.ok(success);
+    unlinkSync(outer);
+    mkdirSync(outer);
+
+    for (const failures of [1, 2]) {
+      const { ledger, health, suites } = await check();
+      assert.equal(suites.demo.event, 'unchanged');
+      assert.equal(ledger.event, 'ledger-error');
+      assert.match(ledger.marketplaceErrors.demo, /non-link marketplace path/u);
+      assert.ok(ledger.reason.includes(ledger.marketplaceErrors.demo));
+      assert.equal(health.reconcile.phaseErrors.ledger, ledger.reason);
+      assert.equal(health.reconcile.lastSuccessAt, success);
+      assert.equal(health.reconcile.consecutiveFailures, failures);
+    }
+
+    rmdirSync(outer);
+    const recovered = (await check()).health.reconcile;
+    assert.equal(recovered.phaseErrors.ledger, undefined);
+    assert.equal(recovered.consecutiveFailures, 0);
+    assert.notEqual(recovered.lastSuccessAt, success);
   });
 
   test('reconcile refreshes outer dispatch.mjs, prunes removed per-suite command stubs, and GC sweeps bin/ orphan temps', async () => {

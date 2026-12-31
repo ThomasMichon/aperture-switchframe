@@ -367,8 +367,24 @@ function syncMarketplaceLink(suiteDir, target) {
   return previous;
 }
 
-export function selectSuiteSlot(suiteDir, pointer, marketplace) {
-  const previous = syncMarketplaceLink(suiteDir, marketplace?.target ?? null);
+function ownsSuiteMarketplace(root, suiteDir, suiteId) {
+  try {
+    const selected = readInstalledSuiteSlot(suiteDir);
+    if (selected?.suiteId === suiteId && selected?.marketplace) return true;
+  } catch { /* An unreadable selection cannot establish ownership. */ }
+  const { active, orphaned } = readAppliedLedger(root);
+  const rootKey = normPathKey(suiteDir);
+  return [active, orphaned].some(records => Object.values(records).some(item =>
+    isOwnedMarketplace(item) && item.suiteId === suiteId && normPathKey(item.suiteDir) === rootKey,
+  ));
+}
+
+export function selectSuiteSlot(root, suiteDir, pointer, marketplace) {
+  const target = marketplace?.target ?? null;
+  const removeOwned = target === null
+    && lstatSync(join(suiteDir, 'marketplace'), { throwIfNoEntry: false })?.isSymbolicLink()
+    && ownsSuiteMarketplace(root, suiteDir, pointer.suiteId);
+  const previous = target !== null || removeOwned ? syncMarketplaceLink(suiteDir, target) : undefined;
   try { writeJson(join(suiteDir, 'current.json'), pointer); }
   catch (err) {
     if (previous !== undefined) syncMarketplaceLink(suiteDir, previous);
@@ -1814,7 +1830,7 @@ export function collectDesiredResources(root, cfg, appliedState = null) {
       unreadableSuites.add(suiteId);
       continue;
     }
-    marketplaces.set(suiteId, { suiteDir, snap });
+    if (snap.marketplace) marketplaces.set(suiteId, { suiteDir, snap });
     if (snap.format !== 'suite-v1') continue;
 
     suiteRevisions[suiteId] = { revision: snap.revision, slotId: snap.shortSlotId, suiteDir };
@@ -1898,14 +1914,12 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
     let spec;
     try {
       spec = resolveSuiteMarketplace(snap.slotDir, snap.marketplace);
-      syncMarketplaceLink(suiteDir, spec?.target ?? null);
-      if (spec) {
-        const k = resourceKey(suiteId, 'marketplace', 'marketplace');
-        desired[k] = {
-          key: k, suiteId, kind: 'marketplace', id: 'marketplace', retentionClass: 'A',
-          ownershipMode: 'managed', suiteDir, revision: snap.revision, specHash: specHashOf(spec), spec,
-        };
-      }
+      syncMarketplaceLink(suiteDir, spec.target);
+      const k = resourceKey(suiteId, 'marketplace', 'marketplace');
+      desired[k] = {
+        key: k, suiteId, kind: 'marketplace', id: 'marketplace', retentionClass: 'A',
+        ownershipMode: 'managed', suiteDir, revision: snap.revision, specHash: specHashOf(spec), spec,
+      };
     } catch (err) {
       marketplaceErrors[suiteId] = err.message;
       if (spec === undefined) {
@@ -1916,7 +1930,7 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
     }
   }
 
-  // An older manager can carry an unknown Class A resource in its orphan map.
+  // Only retire ledger-owned links here, including records orphaned by an older manager.
   const projectedRoots = new Set(Object.values(desired).filter(isOwnedMarketplace).map(item => normPathKey(item.suiteDir)));
   for (const [k, item] of Object.entries({ ...prev.orphaned, ...prev.active })) {
     if (!isOwnedMarketplace(item) || unreadableSuites.has(item.suiteId) || Object.hasOwn(marketplaceErrors, item.suiteId)) continue;
@@ -2099,12 +2113,17 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
     completedRetirements: nextCompletedRetirements,
   });
 
+  const marketplaceFailures = Object.entries(marketplaceErrors);
   return {
     schemaVersion: LEDGER_SCHEMA_VERSION,
     activeCount: Object.keys(nextActive).length,
     orphanedCount: Object.keys(nextOrphaned).length,
     ...(unreadableSuites.size ? { unreadableSuites: [...unreadableSuites].sort() } : {}),
-    ...(Object.keys(marketplaceErrors).length ? { marketplaceErrors } : {}),
+    ...(marketplaceFailures.length ? {
+      event: 'ledger-error',
+      reason: `Marketplace reconciliation failed: ${marketplaceFailures.map(([id, error]) => `${id}: ${error}`).join('; ')}`,
+      marketplaceErrors,
+    } : {}),
     added, updated, restored, retired, orphaned,
     pendingMaintenanceCount: pendingMaintenance.length,
     pendingMaintenance,
