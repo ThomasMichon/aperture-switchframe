@@ -3800,7 +3800,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   let peerSweepTimer = null;
   let localDebounce = null;
   let cfgDebounce = null;
-  let loadoutDebounce = null;
+  let runtimeSyncDebounce = null;
   let ipcServer = null;
   let reconcilePending = null;
   let nextLaunchSeq = 0;
@@ -3814,8 +3814,18 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   const jobTimers = new Map();
   const jobRunners = new Map();
   const pendingSlotDiffJobs = new Map();
+  const retrySlotDiffTimers = new Map();
   const observedSlots = new Map();
   const runningJobs = new Set();
+
+  const scheduleRuntimeSync = (delayMs = 50) => {
+    if (shuttingDown) return;
+    if (runtimeSyncDebounce) clearTimeout(runtimeSyncDebounce);
+    runtimeSyncDebounce = setTimeout(() => {
+      runtimeSyncDebounce = null;
+      reconcileAllEnrolledRuntimes();
+    }, delayMs);
+  };
 
   function readCommittedLoadoutSafe() {
     if (!existsSync(loadoutPointerPath(root))) return null;
@@ -4091,11 +4101,12 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
           detectedAt: new Date().toISOString(),
         }
       : null;
-    const activeAppKeys = new Set();
+    const activeServiceKeys = new Set();
+    const activeJobKeys = new Set();
     for (const app of snap.apps) {
       if (app.kind === 'service') {
         const key = `${suiteId}/${app.id}`;
-        activeAppKeys.add(key);
+        activeServiceKeys.add(key);
         let state = managedServices.get(key);
         if (!state) {
           state = {
@@ -4235,11 +4246,13 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         });
       } else if (app.kind === 'job') {
         const jKey = `${suiteId}/${app.id}`;
-        activeAppKeys.add(jKey);
+        activeJobKeys.add(jKey);
         const enabled = isServiceDesiredEnabled(suiteId, app.id, lo, snap);
         if (!enabled) {
           const existingTimer = jobTimers.get(jKey);
           if (existingTimer) { clearInterval(existingTimer.timer); jobTimers.delete(jKey); }
+          const existingRetry = retrySlotDiffTimers.get(jKey);
+          if (existingRetry) { clearTimeout(existingRetry); retrySlotDiffTimers.delete(jKey); }
           jobRunners.delete(jKey);
           pendingSlotDiffJobs.delete(jKey);
           continue;
@@ -4251,6 +4264,11 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
             if (!currentActivePolicies()[suiteId] || !isServiceDesiredEnabled(suiteId, app.id)) return;
             const currentRunner = jobRunners.get(jKey);
             const overlapMode = currentRunner?.overlap || app.job.overlap;
+            // Cancel any superseded lock-contention retry timer when a fresh slot-change arrives.
+            if (triggerInfo?.trigger === 'slot-change' && attempt === 0 && retrySlotDiffTimers.has(jKey)) {
+              clearTimeout(retrySlotDiffTimers.get(jKey));
+              retrySlotDiffTimers.delete(jKey);
+            }
             if (runningJobs.has(jKey)) {
               if (triggerInfo?.trigger === 'slot-change') {
                 pendingSlotDiffJobs.set(jKey, triggerInfo);
@@ -4265,17 +4283,22 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
             const releaseJob = () => {
               if (jobPinPath) { try { rmSync(jobPinPath, { force: true }); } catch {} jobPinPath = null; }
               runningJobs.delete(jKey);
-              if (!shuttingDown && retryTrigger) {
-                const nextRetry = retryTrigger;
-                retryTrigger = null;
-                const retryT = setTimeout(() => { void runJobOnce(nextRetry.info, nextRetry.attempt); }, 500);
-                retryT.unref();
-                return;
-              }
               if (!shuttingDown && pendingSlotDiffJobs.has(jKey)) {
                 const queued = pendingSlotDiffJobs.get(jKey);
                 pendingSlotDiffJobs.delete(jKey);
                 setImmediate(() => { void runJobOnce(queued, 0); });
+                return;
+              }
+              if (!shuttingDown && retryTrigger) {
+                const nextRetry = retryTrigger;
+                retryTrigger = null;
+                if (retrySlotDiffTimers.has(jKey)) clearTimeout(retrySlotDiffTimers.get(jKey));
+                const retryT = setTimeout(() => {
+                  retrySlotDiffTimers.delete(jKey);
+                  void runJobOnce(nextRetry.info, nextRetry.attempt);
+                }, 500);
+                retryT.unref();
+                retrySlotDiffTimers.set(jKey, retryT);
               }
             };
             try {
@@ -4283,6 +4306,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
               let latestApp = null;
               let jobLoadoutSnapPath = null;
               let jobSnapshotHash = null;
+              let pinPublished = false;
               let lockContended = false;
               try {
                 await withSingleFlightLock(join(root, '.reconcile.lock'), () => {
@@ -4297,7 +4321,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
                     jobLoadoutSnapPath = jobLo.snapshotPath;
                     jobSnapshotHash = jobLo.pointer.snapshotHash;
                   }
-                  latestApp = latest.apps?.find(a => a.id === app.id) || null;
+                  latestApp = latest.apps?.find(a => a.id === app.id && a.kind === 'job') || null;
                   if (!latestApp || !isServiceDesiredEnabled(suiteId, app.id, jobLo, latest)) { latestApp = null; return; }
                   const pinsDir = ensureDir(join(loadoutDir(root), 'pins'));
                   const pinSeq = ++nextLaunchSeq;
@@ -4310,11 +4334,15 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
                     revision: latest.revision ?? null,
                     createdAt: new Date().toISOString(),
                   });
+                  pinPublished = true;
                 }, { timeoutMs: 5_000 });
               } catch {
                 lockContended = true;
+                latest = null;
+                latestApp = null;
+                pinPublished = false;
               }
-              if (latest && latestApp) {
+              if (pinPublished && latest && latestApp) {
                 const launch = resolveAppLaunch(suiteDir, latest, latestApp, [], { root, loadoutSnapshotPath: jobLoadoutSnapPath });
                 const triggerEnv = triggerInfo?.trigger === 'slot-change'
                   ? {
@@ -4377,19 +4405,21 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         }
       }
     }
-    // Retire any managed services removed from this suite's app list
+    // Retire any managed services removed from this suite's service list (including kind changes!)
     for (const [sKey, st] of [...managedServices.entries()]) {
-      if (sKey.startsWith(`${suiteId}/`) && !activeAppKeys.has(sKey)) {
+      if (sKey.startsWith(`${suiteId}/`) && !activeServiceKeys.has(sKey)) {
         st.desiredEnabled = false;
         retireServicePeer(st);
         managedServices.delete(sKey);
       }
     }
-    // Clear timers and runners for removed jobs of this suite
+    // Clear timers and runners for removed jobs of this suite (including kind changes!)
     for (const [jKey, entry] of [...jobTimers.entries()]) {
-      if (jKey.startsWith(`${suiteId}/`) && !activeAppKeys.has(jKey)) {
+      if (jKey.startsWith(`${suiteId}/`) && !activeJobKeys.has(jKey)) {
         clearInterval(entry.timer);
         jobTimers.delete(jKey);
+        const existingRetry = retrySlotDiffTimers.get(jKey);
+        if (existingRetry) { clearTimeout(existingRetry); retrySlotDiffTimers.delete(jKey); }
         jobRunners.delete(jKey);
         pendingSlotDiffJobs.delete(jKey);
       }
@@ -4473,6 +4503,8 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       if (!activeIds.has(sid)) {
         clearInterval(entry.timer);
         jobTimers.delete(jKey);
+        const existingRetry = retrySlotDiffTimers.get(jKey);
+        if (existingRetry) { clearTimeout(existingRetry); retrySlotDiffTimers.delete(jKey); }
         jobRunners.delete(jKey);
         pendingSlotDiffJobs.delete(jKey);
       }
@@ -4493,14 +4525,9 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       const suiteDir = ensureDir(resolveSuiteDir(root, id, policy));
       if (!suiteWatchers.has(id)) {
         try {
-          let sDebounce = null;
           const sw = fsWatch(suiteDir, { persistent: true }, (_ev, name) => {
             if (name && name !== 'current.json') return;
-            if (sDebounce) clearTimeout(sDebounce);
-            sDebounce = setTimeout(() => {
-              sDebounce = null;
-              reconcileAllEnrolledRuntimes();
-            }, 40);
+            scheduleRuntimeSync(50);
           });
           sw.on('error', () => {});
           suiteWatchers.set(id, sw);
@@ -4590,11 +4617,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       const loDir = ensureDir(loadoutDir(root));
       loadoutWatcher = fsWatch(loDir, { persistent: true }, (_ev, name) => {
         if (name && name !== 'current.json') return;
-        if (loadoutDebounce) clearTimeout(loadoutDebounce);
-        loadoutDebounce = setTimeout(() => {
-          loadoutDebounce = null;
-          reconcileAllEnrolledRuntimes();
-        }, 50);
+        scheduleRuntimeSync(50);
       });
       loadoutWatcher.on('error', () => {});
     } catch { /* Backup poll still refreshes committed loadout. */ }
@@ -4663,9 +4686,11 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     if (peerSweepTimer) clearInterval(peerSweepTimer);
     if (localDebounce) clearTimeout(localDebounce);
     if (cfgDebounce) clearTimeout(cfgDebounce);
-    if (loadoutDebounce) clearTimeout(loadoutDebounce);
+    if (runtimeSyncDebounce) clearTimeout(runtimeSyncDebounce);
     for (const entry of jobTimers.values()) clearInterval(entry.timer);
     jobTimers.clear();
+    for (const t of retrySlotDiffTimers.values()) clearTimeout(t);
+    retrySlotDiffTimers.clear();
     jobRunners.clear();
     pendingSlotDiffJobs.clear();
     for (const s of managedServices.values()) {
