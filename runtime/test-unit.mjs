@@ -10,7 +10,7 @@ import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
 import {
   RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, classifyReleaseTrack, clearSquawks, drainGates, exportGates,
   formatInitConfirmationSummary, ledger as readLedgerFromManager, listSquawks, parseSuiteFlagEntry,
-  promote, reconcile, recordSquawk, releaseGates, rollbackManager, rollbackSuite, runInteractiveInit, selfCheck, shouldAllowCommittedServiceLaunch, status,
+  promote, reconcile, recordSquawk, releaseGates, rollbackManager, rollbackSuite, runInteractiveInit, selfCheck, sendSupervisorCommand, shouldAllowCommittedServiceLaunch, status,
   suggestDefaultMachineId, sweepSupersededServicePeers, syncSharedPeerBin, validateConfig,
 } from './manager.mjs';
 import {
@@ -21,8 +21,8 @@ import {
 } from './os-supervisor.mjs';
 import {
   appliedLedgerPath, assertLedgerCompatible, assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv,
-  decodeLocalOverrides, decodeSuiteManifest, decodeTrackedLoadout, digest, mergeVersionedState,
-  readAppliedLedger, readJson, readVersionedState, reconcileDesiredStateLedger, resolveContainedPath,
+  decodeLocalOverrides, decodeSuiteManifest, decodeTrackedLoadout, digest, jobMatchesSlotChange, mergeVersionedState,
+  normalizeJobOnSlotChange, readAppliedLedger, readJson, readVersionedState, reconcileDesiredStateLedger, resolveContainedPath,
   resolveEffectiveLoadout, resolveStateDirPath, sharedBinDir, sweepOrphanedLedgerResources, writeJson,
 } from './store.mjs';
 import { canRunInProcessNodeApp, runGarbageCollection, runSuiteAppCommandAsync, runSuiteCommand } from './suite-app.mjs';
@@ -1938,5 +1938,35 @@ describe('switchframe pure unit contracts', () => {
     const gcOut = runGarbageCollection(bRoot, validateConfig(readJson(join(bRoot, 'config.json'))));
     assert.ok(gcOut.removed.orphanTemps.includes('.tmp-second-9999'));
     assert.equal(existsSync(tmpAgain), false);
+  });
+
+  test('job.onSlotChange normalizes boolean, self, any, and suite allowlists and rejects invalid declarations', () => {
+    assert.equal(normalizeJobOnSlotChange(undefined, 'j'), false);
+    assert.equal(normalizeJobOnSlotChange(false, 'j'), false);
+    assert.equal(normalizeJobOnSlotChange(true, 'j'), 'self');
+    assert.equal(normalizeJobOnSlotChange('self', 'j'), 'self');
+    assert.equal(normalizeJobOnSlotChange('any', 'j'), 'any');
+    assert.deepEqual(normalizeJobOnSlotChange(['alpha', 'beta', 'alpha'], 'j'), ['alpha', 'beta']);
+    assert.equal(normalizeJobOnSlotChange([], 'j'), false);
+    assert.throws(() => normalizeJobOnSlotChange('invalid-mode', 'j'), /onSlotChange/u);
+    assert.throws(() => normalizeJobOnSlotChange(['../bad'], 'j'), /onSlotChange/u);
+
+    assert.equal(jobMatchesSlotChange(false, 'alpha', 'alpha'), false);
+    assert.equal(jobMatchesSlotChange('self', 'alpha', 'alpha'), true);
+    assert.equal(jobMatchesSlotChange('self', 'alpha', 'beta'), false);
+    assert.equal(jobMatchesSlotChange('any', 'alpha', 'beta'), true);
+    assert.equal(jobMatchesSlotChange(['beta'], 'alpha', 'beta'), true);
+    assert.equal(jobMatchesSlotChange(['beta'], 'alpha', 'gamma'), false);
+
+    const decoded = decodeSuiteManifest(
+      Buffer.from(JSON.stringify({
+        schemaVersion: 1,
+        suiteId: 'demo',
+        apps: [{ id: 'sync', kind: 'job', runtime: 'node', entrypoint: 'job.mjs', job: { intervalSec: 1800, onSlotChange: 'any' } }],
+      })),
+      (_rel, optional) => optional ? null : Buffer.from('{"files":{"job.mjs":"' + 'a'.repeat(64) + '"}}'),
+    );
+    assert.equal(decoded.apps[0].job.intervalSec, 1800);
+    assert.equal(decoded.apps[0].job.onSlotChange, 'any');
   });
 });

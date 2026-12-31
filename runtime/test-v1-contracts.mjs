@@ -75,11 +75,28 @@ function makeSuiteDraft(draftDir, {
   jsPkg,
   auxGreeting,
   jsGreeting,
+  diffMarkerFile = null,
 }) {
   rmSync(draftDir, { recursive: true, force: true });
   mkdirSync(join(draftDir, 'manifest', 'envs'), { recursive: true });
   mkdirSync(join(draftDir, 'apps', 'aux-app'), { recursive: true });
   mkdirSync(join(draftDir, 'apps', 'js-app'), { recursive: true });
+
+  const apps = [
+    { id: 'aux-cli', kind: 'command', runtime: 'node', environment: 'aux-env', entrypoint: 'apps/aux-app/cli.mjs', commands: ['aux-demo'] },
+    { id: 'js-cli', kind: 'command', runtime: 'node', environment: 'js-env', entrypoint: 'apps/js-app/cli.mjs', commands: ['js-demo'] },
+    { id: 'js-svc', kind: 'service', runtime: 'node', environment: 'js-env', entrypoint: 'apps/js-app/service.mjs', service: { switchoverMode: 'peer-restart', drainGraceSec: 5 } },
+    { id: 'aux-svc', kind: 'service', runtime: 'node', environment: 'aux-env', entrypoint: 'apps/aux-app/service.mjs', service: { switchoverMode: 'peer-restart', drainGraceSec: 5 } },
+  ];
+  if (diffMarkerFile) {
+    apps.push({
+      id: 'slot-diff-job',
+      kind: 'job',
+      runtime: 'node',
+      entrypoint: 'apps/js-app/slot-diff-job.mjs',
+      job: { intervalSec: 3600, onSlotChange: 'self', timeoutSec: 30 },
+    });
+  }
 
   // Compact top-level suite.json (< 5 KB!) with locked archive assets split under manifest/
   writeFileSync(join(draftDir, 'suite.json'), JSON.stringify({
@@ -88,12 +105,7 @@ function makeSuiteDraft(draftDir, {
     manifestDir: 'manifest',
     release: { version },
     budgets: { maxFileCount: 500 },
-    apps: [
-      { id: 'aux-cli', kind: 'command', runtime: 'node', environment: 'aux-env', entrypoint: 'apps/aux-app/cli.mjs', commands: ['aux-demo'] },
-      { id: 'js-cli', kind: 'command', runtime: 'node', environment: 'js-env', entrypoint: 'apps/js-app/cli.mjs', commands: ['js-demo'] },
-      { id: 'js-svc', kind: 'service', runtime: 'node', environment: 'js-env', entrypoint: 'apps/js-app/service.mjs', service: { switchoverMode: 'peer-restart', drainGraceSec: 5 } },
-      { id: 'aux-svc', kind: 'service', runtime: 'node', environment: 'aux-env', entrypoint: 'apps/aux-app/service.mjs', service: { switchoverMode: 'peer-restart', drainGraceSec: 5 } },
-    ],
+    apps,
   }, null, 2));
 
   writeFileSync(join(draftDir, 'manifest', 'runtimes.json'), JSON.stringify({
@@ -187,6 +199,18 @@ setTimeout(() => { clearInterval(timer); writePeer('retired'); process.exit(0); 
   writeFileSync(join(draftDir, 'apps', 'aux-app', 'service.mjs'), makeSvcCode('aux-svc'));
   writeFileSync(join(draftDir, 'apps', 'js-app', 'cli.mjs'), makeCliCode('js-cli', jsGreeting));
   writeFileSync(join(draftDir, 'apps', 'js-app', 'service.mjs'), makeSvcCode('js-svc'));
+  if (diffMarkerFile) {
+    writeFileSync(join(draftDir, 'apps', 'js-app', 'slot-diff-job.mjs'), `
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(diffMarkerFile)}, JSON.stringify({
+  version: ${JSON.stringify(version)},
+  trigger: process.env.SWITCHFRAME_TRIGGER || null,
+  diffSuite: process.env.SWITCHFRAME_DIFF_SUITE || null,
+  diffRevision: process.env.SWITCHFRAME_DIFF_REVISION || null,
+  prevRevision: process.env.SWITCHFRAME_DIFF_PREVIOUS_REVISION || null,
+}) + '\\n');
+`.trimStart());
+  }
 }
 
 async function exercise(root) {
@@ -751,6 +775,38 @@ console.log(JSON.stringify({ ok: true, loadoutHash: lo?.snapshotHash || null, se
     });
     assert.notEqual(staleStubRun.status, 0, 'Withdrawn suite outer stub must fail closed');
     assert.match(staleStubRun.stderr, /not currently enrolled/iu);
+
+    // Verify Supervisor IPC `service reconcile` nudge + immediate `onSlotChange` slot-diff job trigger!
+    const unknownNudge = await runNode(dispatch, ['service', 'reconcile', '--suite', 'not-enrolled'], installRoot);
+    assert.equal(unknownNudge.ok, true);
+    assert.equal(unknownNudge.accepted, false);
+    assert.equal(unknownNudge.reason, 'suite-not-enrolled');
+
+    const diffMarkerFile = join(root, 'slot-diff-events.jsonl');
+    const draftV5 = join(root, 'draft-v5-slotdiff');
+    makeSuiteDraft(draftV5, {
+      version: '5.0.0',
+      platform,
+      auxPkg: auxPkgV2,
+      jsPkg: jsPkgV1,
+      auxGreeting: 'hello-aux-v5',
+      jsGreeting: 'hello-js-v5',
+      diffMarkerFile,
+    });
+    const promV5 = await runNode(CLI, ['promote', draftV5, stagingDir], root);
+    const nudgeOk = await runNode(dispatch, ['service', 'reconcile', '--suite', 'multi-demo', '--local-only'], installRoot);
+    assert.equal(nudgeOk.ok, true);
+    assert.equal(nudgeOk.accepted, true);
+    await waitFor(() => existsSync(diffMarkerFile) && readFileSync(diffMarkerFile, 'utf8').trim().length > 0, 10_000, 'onSlotChange slot-diff job trigger');
+    const diffRecords = readFileSync(diffMarkerFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(diffRecords[0].trigger, 'slot-change');
+    assert.equal(diffRecords[0].diffSuite, 'multi-demo');
+    assert.equal(diffRecords[0].diffRevision, promV5.revision);
+    assert.equal(diffRecords[0].version, '5.0.0');
+    await waitFor(async () => {
+      const st = await runNode(dispatch, ['service', 'status'], installRoot);
+      return st.nudgeTriggers >= 1 && st.slotDiffTriggers >= 1;
+    }, 10_000, 'nudgeTriggers and slotDiffTriggers counters');
 
     // Cleanly shut down Supervisor via Named Pipe!
     const shut = await runNode(dispatch, ['service', 'shutdown'], installRoot);
