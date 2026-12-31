@@ -3743,6 +3743,106 @@ export function sweepSupersededServicePeers(suiteDir, {
   return result;
 }
 
+export function createJobDispatchCoordinator({
+  runOnce,
+  retryDelayMs = 500,
+  maxRetries = 5,
+  scheduleImmediate = fn => setImmediate(fn),
+  scheduleTimeout = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; },
+  clearScheduledTimeout = t => clearTimeout(t),
+} = {}) {
+  const running = new Set();
+  const pending = new Map();
+  const retryTimers = new Map();
+  const handoffPending = new Set();
+
+  const cancel = key => {
+    const t = retryTimers.get(key);
+    if (t) {
+      clearScheduledTimeout(t);
+      retryTimers.delete(key);
+      running.delete(key);
+    }
+    if (handoffPending.has(key)) {
+      handoffPending.delete(key);
+      running.delete(key);
+    }
+    pending.delete(key);
+  };
+
+  const trigger = async (key, triggerInfo = null, { overlapMode = 'skip', attempt = 0, reserved = false } = {}) => {
+    if (!reserved && running.has(key)) {
+      if (triggerInfo?.trigger === 'slot-change') {
+        pending.set(key, triggerInfo);
+      } else if (overlapMode === 'queue' && !pending.has(key)) {
+        pending.set(key, { trigger: 'interval' });
+      }
+      return { status: 'coalesced' };
+    }
+    running.add(key);
+    let outcome = { launched: false, retryable: false };
+    try {
+      outcome = (await runOnce(key, triggerInfo, attempt)) || { launched: false, retryable: false };
+    } catch {
+      outcome = { launched: false, retryable: triggerInfo?.trigger === 'slot-change' };
+    }
+    const release = () => {
+      if (pending.has(key)) {
+        handoffPending.add(key);
+        scheduleImmediate(() => {
+          if (!handoffPending.has(key)) return;
+          handoffPending.delete(key);
+          const queued = pending.get(key);
+          pending.delete(key);
+          if (!queued) { running.delete(key); return; }
+          void trigger(key, queued, { overlapMode, attempt: 0, reserved: true });
+        });
+        return;
+      }
+      if (!outcome.launched && outcome.retryable && triggerInfo?.trigger === 'slot-change' && attempt < maxRetries) {
+        const nextAttempt = attempt + 1;
+        if (retryTimers.has(key)) clearScheduledTimeout(retryTimers.get(key));
+        const t = scheduleTimeout(() => {
+          retryTimers.delete(key);
+          if (pending.has(key)) {
+            const newer = pending.get(key);
+            pending.delete(key);
+            void trigger(key, newer, { overlapMode, attempt: 0, reserved: true });
+            return;
+          }
+          void trigger(key, triggerInfo, { overlapMode, attempt: nextAttempt, reserved: true });
+        }, retryDelayMs);
+        retryTimers.set(key, t);
+        return;
+      }
+      running.delete(key);
+    };
+    if (outcome.launched && typeof outcome.onComplete === 'function') {
+      outcome.onComplete(release);
+      return { status: 'launched' };
+    }
+    release();
+    return { status: outcome.launched ? 'launched' : 'settled' };
+  };
+
+  const clearAll = () => {
+    for (const t of retryTimers.values()) clearScheduledTimeout(t);
+    retryTimers.clear();
+    handoffPending.clear();
+    pending.clear();
+    running.clear();
+  };
+
+  return {
+    trigger,
+    cancel,
+    clearAll,
+    isRunning: key => running.has(key),
+    hasPending: key => pending.has(key),
+    hasRetry: key => retryTimers.has(key),
+  };
+}
+
 export async function runSupervisor(rootInput, { localWatchOnly = false, configPollMs = null, skipInitialReconcile = false } = {}) {
   const root = normalizeLocalPath(rootInput);
   const runtimeDir = ensureDir(join(root, 'runtime'));
@@ -3813,10 +3913,114 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   const supersededDrainTracker = new Map();
   const jobTimers = new Map();
   const jobRunners = new Map();
-  const pendingSlotDiffJobs = new Map();
-  const retrySlotDiffTimers = new Map();
   const observedSlots = new Map();
-  const runningJobs = new Set();
+  const jobCoordinator = createJobDispatchCoordinator({
+    runOnce: async (jKey, triggerInfo) => {
+      if (shuttingDown) return { launched: false, retryable: false };
+      const runner = jobRunners.get(jKey);
+      if (!runner) return { launched: false, retryable: false };
+      const { suiteId, appId, suiteDir } = runner;
+      if (!currentActivePolicies()[suiteId] || !isServiceDesiredEnabled(suiteId, appId)) {
+        return { launched: false, retryable: false };
+      }
+      let latest = null;
+      let latestApp = null;
+      let jobLoadoutSnapPath = null;
+      let jobSnapshotHash = null;
+      let jobPinPath = null;
+      let pinPublished = false;
+      let lockContended = false;
+      const cleanupPin = () => {
+        if (jobPinPath) { try { rmSync(jobPinPath, { force: true }); } catch {} jobPinPath = null; }
+      };
+      try {
+        await withSingleFlightLock(join(root, '.reconcile.lock'), () => {
+          const jobLo = readCommittedLoadoutSafe();
+          if (jobLo?.corrupt) return;
+          if (!activeSuitePolicies(activeCfg, jobLo?.snapshot || readAppliedLoadoutState(root))[suiteId]) return;
+          latest = readInstalledSuiteSlot(suiteDir);
+          if (!latest) return;
+          if (jobLo?.snapshot) {
+            const committedS = jobLo.snapshot.suites?.[suiteId];
+            if (!committedS || committedS.revision !== latest.revision) { latest = null; return; }
+            jobLoadoutSnapPath = jobLo.snapshotPath;
+            jobSnapshotHash = jobLo.pointer.snapshotHash;
+          }
+          latestApp = latest.apps?.find(a => a.id === appId && a.kind === 'job') || null;
+          if (!latestApp || !isServiceDesiredEnabled(suiteId, appId, jobLo, latest)) { latestApp = null; return; }
+          const pinsDir = ensureDir(join(loadoutDir(root), 'pins'));
+          const pinSeq = ++nextLaunchSeq;
+          jobPinPath = join(pinsDir, `job-${process.pid}-${pinSeq}.json`);
+          writeJson(jobPinPath, {
+            pid: process.pid,
+            snapshotHash: jobSnapshotHash,
+            suiteDir,
+            slotId: latest.shortSlotId ?? null,
+            revision: latest.revision ?? null,
+            createdAt: new Date().toISOString(),
+          });
+          pinPublished = true;
+        }, { timeoutMs: 5_000 });
+      } catch {
+        lockContended = true;
+        latest = null;
+        latestApp = null;
+        pinPublished = false;
+        cleanupPin();
+      }
+      if (!pinPublished || !latest || !latestApp) {
+        cleanupPin();
+        return { launched: false, retryable: lockContended && triggerInfo?.trigger === 'slot-change' };
+      }
+      const launch = resolveAppLaunch(suiteDir, latest, latestApp, [], { root, loadoutSnapshotPath: jobLoadoutSnapPath });
+      const triggerEnv = triggerInfo?.trigger === 'slot-change'
+        ? {
+            SWITCHFRAME_TRIGGER: 'slot-change',
+            SWITCHFRAME_DIFF_SUITE: String(triggerInfo.suiteId || ''),
+            SWITCHFRAME_DIFF_REVISION: String(triggerInfo.revision || ''),
+            SWITCHFRAME_DIFF_PREVIOUS_REVISION: String(triggerInfo.previousRevision || ''),
+            SWITCHFRAME_DIFF_COMMIT: String(triggerInfo.commit || ''),
+          }
+        : { SWITCHFRAME_TRIGGER: 'interval' };
+      const jChild = spawn(launch.exe, launch.args, {
+        cwd: launch.dataDir,
+        env: { ...launch.env, ...triggerEnv },
+        windowsHide: true,
+        shell: false,
+        stdio: 'ignore',
+      });
+      if (jobPinPath && Number.isSafeInteger(jChild.pid)) {
+        try {
+          writeJson(jobPinPath, {
+            pid: jChild.pid,
+            snapshotHash: jobSnapshotHash,
+            suiteDir,
+            slotId: latest.shortSlotId ?? null,
+            revision: latest.revision ?? null,
+            createdAt: new Date().toISOString(),
+          });
+        } catch { /* Keep Supervisor-PID pin if update fails. */ }
+      }
+      return {
+        launched: true,
+        retryable: false,
+        onComplete: done => {
+          let finished = false;
+          const finish = () => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(killT);
+            cleanupPin();
+            done();
+          };
+          const killT = setTimeout(() => { try { jChild.kill(); } catch {} }, (latestApp.job?.timeoutSec ?? 60) * 1000);
+          killT.unref();
+          jChild.once('exit', finish);
+          jChild.once('error', finish);
+        },
+      };
+    },
+  });
 
   const scheduleRuntimeSync = (delayMs = 50) => {
     if (shuttingDown) return;
@@ -4254,174 +4458,26 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         if (!enabled) {
           const existingTimer = jobTimers.get(jKey);
           if (existingTimer) { clearInterval(existingTimer.timer); jobTimers.delete(jKey); }
-          const existingRetry = retrySlotDiffTimers.get(jKey);
-          if (existingRetry) { clearTimeout(existingRetry); retrySlotDiffTimers.delete(jKey); runningJobs.delete(jKey); }
+          jobCoordinator.cancel(jKey);
           jobRunners.delete(jKey);
-          pendingSlotDiffJobs.delete(jKey);
           continue;
         }
-        let runner = jobRunners.get(jKey);
-        if (!runner) {
-          const runJobOnce = async (triggerInfo = null, attempt = 0, { reserved = false } = {}) => {
-            if (shuttingDown) {
-              if (reserved) runningJobs.delete(jKey);
-              return;
-            }
-            if (!currentActivePolicies()[suiteId] || !isServiceDesiredEnabled(suiteId, app.id)) {
-              if (reserved) runningJobs.delete(jKey);
-              return;
-            }
-            const currentRunner = jobRunners.get(jKey);
-            const overlapMode = currentRunner?.overlap || app.job.overlap;
-            if (!reserved && runningJobs.has(jKey)) {
-              if (triggerInfo?.trigger === 'slot-change') {
-                pendingSlotDiffJobs.set(jKey, triggerInfo);
-              } else if (overlapMode === 'queue' && !pendingSlotDiffJobs.has(jKey)) {
-                pendingSlotDiffJobs.set(jKey, { trigger: 'interval' });
-              }
-              return;
-            }
-            runningJobs.add(jKey);
-            let jobPinPath = null;
-            let retryTrigger = null;
-            const releaseJob = () => {
-              if (jobPinPath) { try { rmSync(jobPinPath, { force: true }); } catch {} jobPinPath = null; }
-              if (shuttingDown) {
-                runningJobs.delete(jKey);
-                return;
-              }
-              if (pendingSlotDiffJobs.has(jKey)) {
-                // Keep runningJobs reserved across setImmediate so no newer trigger can overtake this handoff,
-                // and read pendingSlotDiffJobs inside the callback so the newest diff metadata always wins.
-                setImmediate(() => {
-                  if (shuttingDown) { runningJobs.delete(jKey); return; }
-                  const queued = pendingSlotDiffJobs.get(jKey);
-                  pendingSlotDiffJobs.delete(jKey);
-                  if (!queued) { runningJobs.delete(jKey); return; }
-                  void runJobOnce(queued, 0, { reserved: true });
-                });
-                return;
-              }
-              if (retryTrigger) {
-                const nextRetry = retryTrigger;
-                retryTrigger = null;
-                if (retrySlotDiffTimers.has(jKey)) clearTimeout(retrySlotDiffTimers.get(jKey));
-                const retryT = setTimeout(() => {
-                  retrySlotDiffTimers.delete(jKey);
-                  if (shuttingDown) { runningJobs.delete(jKey); return; }
-                  if (pendingSlotDiffJobs.has(jKey)) {
-                    const newer = pendingSlotDiffJobs.get(jKey);
-                    pendingSlotDiffJobs.delete(jKey);
-                    void runJobOnce(newer, 0, { reserved: true });
-                    return;
-                  }
-                  void runJobOnce(nextRetry.info, nextRetry.attempt, { reserved: true });
-                }, 500);
-                retryT.unref();
-                retrySlotDiffTimers.set(jKey, retryT);
-                return;
-              }
-              runningJobs.delete(jKey);
-            };
-            try {
-              let latest = null;
-              let latestApp = null;
-              let jobLoadoutSnapPath = null;
-              let jobSnapshotHash = null;
-              let pinPublished = false;
-              let lockContended = false;
-              try {
-                await withSingleFlightLock(join(root, '.reconcile.lock'), () => {
-                  const jobLo = readCommittedLoadoutSafe();
-                  if (jobLo?.corrupt) return;
-                  if (!activeSuitePolicies(activeCfg, jobLo?.snapshot || readAppliedLoadoutState(root))[suiteId]) return;
-                  latest = readInstalledSuiteSlot(suiteDir);
-                  if (!latest) return;
-                  if (jobLo?.snapshot) {
-                    const committedS = jobLo.snapshot.suites?.[suiteId];
-                    if (!committedS || committedS.revision !== latest.revision) { latest = null; return; }
-                    jobLoadoutSnapPath = jobLo.snapshotPath;
-                    jobSnapshotHash = jobLo.pointer.snapshotHash;
-                  }
-                  latestApp = latest.apps?.find(a => a.id === app.id && a.kind === 'job') || null;
-                  if (!latestApp || !isServiceDesiredEnabled(suiteId, app.id, jobLo, latest)) { latestApp = null; return; }
-                  const pinsDir = ensureDir(join(loadoutDir(root), 'pins'));
-                  const pinSeq = ++nextLaunchSeq;
-                  jobPinPath = join(pinsDir, `job-${process.pid}-${pinSeq}.json`);
-                  writeJson(jobPinPath, {
-                    pid: process.pid,
-                    snapshotHash: jobSnapshotHash,
-                    suiteDir,
-                    slotId: latest.shortSlotId ?? null,
-                    revision: latest.revision ?? null,
-                    createdAt: new Date().toISOString(),
-                  });
-                  pinPublished = true;
-                }, { timeoutMs: 5_000 });
-              } catch {
-                lockContended = true;
-                latest = null;
-                latestApp = null;
-                pinPublished = false;
-              }
-              if (pinPublished && latest && latestApp) {
-                const launch = resolveAppLaunch(suiteDir, latest, latestApp, [], { root, loadoutSnapshotPath: jobLoadoutSnapPath });
-                const triggerEnv = triggerInfo?.trigger === 'slot-change'
-                  ? {
-                      SWITCHFRAME_TRIGGER: 'slot-change',
-                      SWITCHFRAME_DIFF_SUITE: String(triggerInfo.suiteId || ''),
-                      SWITCHFRAME_DIFF_REVISION: String(triggerInfo.revision || ''),
-                      SWITCHFRAME_DIFF_PREVIOUS_REVISION: String(triggerInfo.previousRevision || ''),
-                      SWITCHFRAME_DIFF_COMMIT: String(triggerInfo.commit || ''),
-                    }
-                  : { SWITCHFRAME_TRIGGER: 'interval' };
-                const jChild = spawn(launch.exe, launch.args, {
-                  cwd: launch.dataDir,
-                  env: { ...launch.env, ...triggerEnv },
-                  windowsHide: true,
-                  shell: false,
-                  stdio: 'ignore',
-                });
-                if (jobPinPath && Number.isSafeInteger(jChild.pid)) {
-                  // Tie pin liveness to the actual job child PID so GC protects its files even across Supervisor handoff!
-                  try {
-                    writeJson(jobPinPath, {
-                      pid: jChild.pid,
-                      snapshotHash: jobSnapshotHash,
-                      suiteDir,
-                      slotId: latest.shortSlotId ?? null,
-                      revision: latest.revision ?? null,
-                      createdAt: new Date().toISOString(),
-                    });
-                  } catch { /* Keep Supervisor-PID pin if update fails. */ }
-                }
-                const killT = setTimeout(() => { try { jChild.kill(); } catch {} }, (latestApp.job?.timeoutSec ?? 60) * 1000);
-                killT.unref();
-                jChild.once('exit', () => { clearTimeout(killT); releaseJob(); });
-                jChild.once('error', () => { clearTimeout(killT); releaseJob(); });
-              } else {
-                if (lockContended && triggerInfo?.trigger === 'slot-change' && attempt < 5) {
-                  retryTrigger = { info: triggerInfo, attempt: attempt + 1 };
-                }
-                releaseJob();
-              }
-            } catch {
-              if (triggerInfo?.trigger === 'slot-change' && attempt < 5) {
-                retryTrigger = { info: triggerInfo, attempt: attempt + 1 };
-              }
-              releaseJob();
-            }
-          };
-          runner = { suiteId, appId: app.id, onSlotChange: app.job.onSlotChange, overlap: app.job.overlap, run: runJobOnce };
-          jobRunners.set(jKey, runner);
-        } else {
-          runner.onSlotChange = app.job.onSlotChange;
-          runner.overlap = app.job.overlap;
-        }
+        const runner = {
+          suiteId,
+          appId: app.id,
+          suiteDir,
+          onSlotChange: app.job.onSlotChange,
+          overlap: app.job.overlap,
+          run: triggerInfo => jobCoordinator.trigger(jKey, triggerInfo, { overlapMode: app.job.overlap }),
+        };
+        jobRunners.set(jKey, runner);
         const existingTimer = jobTimers.get(jKey);
         if (!existingTimer || existingTimer.intervalSec !== app.job.intervalSec) {
           if (existingTimer) clearInterval(existingTimer.timer);
-          const t = setInterval(() => { void runner.run(null); }, app.job.intervalSec * 1000);
+          const t = setInterval(() => {
+            const current = jobRunners.get(jKey);
+            if (current) void current.run(null);
+          }, app.job.intervalSec * 1000);
           t.unref();
           jobTimers.set(jKey, { timer: t, intervalSec: app.job.intervalSec });
         }
@@ -4440,10 +4496,8 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       if (jKey.startsWith(`${suiteId}/`) && !activeJobKeys.has(jKey)) {
         clearInterval(entry.timer);
         jobTimers.delete(jKey);
-        const existingRetry = retrySlotDiffTimers.get(jKey);
-        if (existingRetry) { clearTimeout(existingRetry); retrySlotDiffTimers.delete(jKey); }
+        jobCoordinator.cancel(jKey);
         jobRunners.delete(jKey);
-        pendingSlotDiffJobs.delete(jKey);
       }
     }
     if (slotDiffEvent) {
@@ -4525,10 +4579,8 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       if (!activeIds.has(sid)) {
         clearInterval(entry.timer);
         jobTimers.delete(jKey);
-        const existingRetry = retrySlotDiffTimers.get(jKey);
-        if (existingRetry) { clearTimeout(existingRetry); retrySlotDiffTimers.delete(jKey); }
+        jobCoordinator.cancel(jKey);
         jobRunners.delete(jKey);
-        pendingSlotDiffJobs.delete(jKey);
       }
     }
     for (const sid of [...observedSlots.keys()]) {
@@ -4711,10 +4763,8 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     if (runtimeSyncDebounce) clearTimeout(runtimeSyncDebounce);
     for (const entry of jobTimers.values()) clearInterval(entry.timer);
     jobTimers.clear();
-    for (const t of retrySlotDiffTimers.values()) clearTimeout(t);
-    retrySlotDiffTimers.clear();
+    jobCoordinator.clearAll();
     jobRunners.clear();
-    pendingSlotDiffJobs.clear();
     for (const s of managedServices.values()) {
       if (s.backoffTimer) clearTimeout(s.backoffTimer);
       if (s.adoptPollTimer) clearInterval(s.adoptPollTimer);

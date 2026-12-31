@@ -8,7 +8,8 @@ import v8 from 'node:v8';
 import vm from 'node:vm';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
 import {
-  RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, classifyReleaseTrack, clearSquawks, drainGates, exportGates,
+  RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, classifyReleaseTrack, clearSquawks,
+  createJobDispatchCoordinator, drainGates, exportGates,
   formatInitConfirmationSummary, ledger as readLedgerFromManager, listSquawks, parseSuiteFlagEntry,
   promote, reconcile, recordSquawk, releaseGates, rollbackManager, rollbackSuite, runInteractiveInit, selfCheck, sendSupervisorCommand, shouldAllowCommittedServiceLaunch, status,
   suggestDefaultMachineId, sweepSupersededServicePeers, syncSharedPeerBin, validateConfig,
@@ -1968,5 +1969,68 @@ describe('switchframe pure unit contracts', () => {
     );
     assert.equal(decoded.apps[0].job.intervalSec, 1800);
     assert.equal(decoded.apps[0].job.onSlotChange, 'any');
+  });
+
+  test('createJobDispatchCoordinator coalesces active-job slot-diffs, retries lock contention, and releases reservations on cancel', async () => {
+    const launches = [];
+    let releaseFirst = null;
+    let contendCount = 0;
+    const coord = createJobDispatchCoordinator({
+      retryDelayMs: 10,
+      maxRetries: 3,
+      runOnce: async (key, triggerInfo, attempt) => {
+        launches.push({ key, trigger: triggerInfo?.trigger || 'interval', rev: triggerInfo?.revision || null, attempt });
+        if (triggerInfo?.revision === 'rev-1') {
+          return { launched: true, retryable: false, onComplete: done => { releaseFirst = done; } };
+        }
+        if (triggerInfo?.revision === 'rev-contend' && contendCount < 1) {
+          contendCount++;
+          return { launched: false, retryable: true };
+        }
+        if (triggerInfo?.revision === 'rev-cancel') {
+          return { launched: false, retryable: true };
+        }
+        return { launched: true, retryable: false, onComplete: done => done() };
+      },
+    });
+
+    const waitUntil = async (pred, timeoutMs = 1500) => {
+      const end = Date.now() + timeoutMs;
+      while (Date.now() < end) {
+        if (pred()) return;
+        await new Promise(r => setTimeout(r, 10));
+      }
+      throw new Error('Timed out waiting for coordinator condition');
+    };
+
+    // 1. Active-job coalescing: two slot-change triggers while running collapse to one trailing run with latest diff metadata.
+    await coord.trigger('demo/j', { trigger: 'slot-change', revision: 'rev-1' });
+    assert.equal(coord.isRunning('demo/j'), true);
+    await coord.trigger('demo/j', { trigger: 'slot-change', revision: 'rev-2' });
+    await coord.trigger('demo/j', { trigger: 'slot-change', revision: 'rev-3' });
+    assert.equal(coord.hasPending('demo/j'), true);
+    releaseFirst();
+    await waitUntil(() => !coord.isRunning('demo/j'));
+    assert.equal(coord.hasPending('demo/j'), false);
+    assert.deepEqual(launches.map(l => l.rev), ['rev-1', 'rev-3']);
+
+    // 2. Lock-contention retry runs bounded retry and eventually releases reservation.
+    await coord.trigger('demo/j', { trigger: 'slot-change', revision: 'rev-contend' });
+    assert.equal(coord.hasRetry('demo/j'), true);
+    assert.equal(coord.isRunning('demo/j'), true);
+    await waitUntil(() => !coord.isRunning('demo/j'));
+    assert.equal(coord.hasRetry('demo/j'), false);
+    assert.equal(launches.filter(l => l.rev === 'rev-contend').length, 2);
+
+    // 3. Cancel during pending retry immediately releases reservation so restored job key executes cleanly.
+    await coord.trigger('demo/j', { trigger: 'slot-change', revision: 'rev-cancel' });
+    assert.equal(coord.hasRetry('demo/j'), true);
+    assert.equal(coord.isRunning('demo/j'), true);
+    coord.cancel('demo/j');
+    assert.equal(coord.hasRetry('demo/j'), false);
+    assert.equal(coord.isRunning('demo/j'), false);
+    await coord.trigger('demo/j', { trigger: 'slot-change', revision: 'rev-restored' });
+    assert.equal(coord.isRunning('demo/j'), false);
+    assert.equal(launches.at(-1).rev, 'rev-restored');
   });
 });
