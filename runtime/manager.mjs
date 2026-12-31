@@ -4246,24 +4246,36 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         }
         let runner = jobRunners.get(jKey);
         if (!runner) {
-          const runJobOnce = async (triggerInfo = null) => {
+          const runJobOnce = async (triggerInfo = null, attempt = 0) => {
             if (shuttingDown) return;
             if (!currentActivePolicies()[suiteId] || !isServiceDesiredEnabled(suiteId, app.id)) return;
+            const currentRunner = jobRunners.get(jKey);
+            const overlapMode = currentRunner?.overlap || app.job.overlap;
             if (runningJobs.has(jKey)) {
               if (triggerInfo?.trigger === 'slot-change') {
                 pendingSlotDiffJobs.set(jKey, triggerInfo);
+              } else if (overlapMode === 'queue' && !pendingSlotDiffJobs.has(jKey)) {
+                pendingSlotDiffJobs.set(jKey, { trigger: 'interval' });
               }
               return;
             }
             runningJobs.add(jKey);
             let jobPinPath = null;
+            let retryTrigger = null;
             const releaseJob = () => {
               if (jobPinPath) { try { rmSync(jobPinPath, { force: true }); } catch {} jobPinPath = null; }
               runningJobs.delete(jKey);
+              if (!shuttingDown && retryTrigger) {
+                const nextRetry = retryTrigger;
+                retryTrigger = null;
+                const retryT = setTimeout(() => { void runJobOnce(nextRetry.info, nextRetry.attempt); }, 500);
+                retryT.unref();
+                return;
+              }
               if (!shuttingDown && pendingSlotDiffJobs.has(jKey)) {
                 const queued = pendingSlotDiffJobs.get(jKey);
                 pendingSlotDiffJobs.delete(jKey);
-                setImmediate(() => { void runJobOnce(queued); });
+                setImmediate(() => { void runJobOnce(queued, 0); });
               }
             };
             try {
@@ -4271,32 +4283,37 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
               let latestApp = null;
               let jobLoadoutSnapPath = null;
               let jobSnapshotHash = null;
-              await withSingleFlightLock(join(root, '.reconcile.lock'), () => {
-                const jobLo = readCommittedLoadoutSafe();
-                if (jobLo?.corrupt) return;
-                if (!activeSuitePolicies(activeCfg, jobLo?.snapshot || readAppliedLoadoutState(root))[suiteId]) return;
-                latest = readInstalledSuiteSlot(suiteDir);
-                if (!latest) return;
-                if (jobLo?.snapshot) {
-                  const committedS = jobLo.snapshot.suites?.[suiteId];
-                  if (!committedS || committedS.revision !== latest.revision) { latest = null; return; }
-                  jobLoadoutSnapPath = jobLo.snapshotPath;
-                  jobSnapshotHash = jobLo.pointer.snapshotHash;
-                }
-                latestApp = latest.apps?.find(a => a.id === app.id) || null;
-                if (!latestApp || !isServiceDesiredEnabled(suiteId, app.id, jobLo, latest)) { latestApp = null; return; }
-                const pinsDir = ensureDir(join(loadoutDir(root), 'pins'));
-                const pinSeq = ++nextLaunchSeq;
-                jobPinPath = join(pinsDir, `job-${process.pid}-${pinSeq}.json`);
-                writeJson(jobPinPath, {
-                  pid: process.pid,
-                  snapshotHash: jobSnapshotHash,
-                  suiteDir,
-                  slotId: latest.shortSlotId ?? null,
-                  revision: latest.revision ?? null,
-                  createdAt: new Date().toISOString(),
-                });
-              }, { timeoutMs: 5_000 });
+              let lockContended = false;
+              try {
+                await withSingleFlightLock(join(root, '.reconcile.lock'), () => {
+                  const jobLo = readCommittedLoadoutSafe();
+                  if (jobLo?.corrupt) return;
+                  if (!activeSuitePolicies(activeCfg, jobLo?.snapshot || readAppliedLoadoutState(root))[suiteId]) return;
+                  latest = readInstalledSuiteSlot(suiteDir);
+                  if (!latest) return;
+                  if (jobLo?.snapshot) {
+                    const committedS = jobLo.snapshot.suites?.[suiteId];
+                    if (!committedS || committedS.revision !== latest.revision) { latest = null; return; }
+                    jobLoadoutSnapPath = jobLo.snapshotPath;
+                    jobSnapshotHash = jobLo.pointer.snapshotHash;
+                  }
+                  latestApp = latest.apps?.find(a => a.id === app.id) || null;
+                  if (!latestApp || !isServiceDesiredEnabled(suiteId, app.id, jobLo, latest)) { latestApp = null; return; }
+                  const pinsDir = ensureDir(join(loadoutDir(root), 'pins'));
+                  const pinSeq = ++nextLaunchSeq;
+                  jobPinPath = join(pinsDir, `job-${process.pid}-${pinSeq}.json`);
+                  writeJson(jobPinPath, {
+                    pid: process.pid,
+                    snapshotHash: jobSnapshotHash,
+                    suiteDir,
+                    slotId: latest.shortSlotId ?? null,
+                    revision: latest.revision ?? null,
+                    createdAt: new Date().toISOString(),
+                  });
+                }, { timeoutMs: 5_000 });
+              } catch {
+                lockContended = true;
+              }
               if (latest && latestApp) {
                 const launch = resolveAppLaunch(suiteDir, latest, latestApp, [], { root, loadoutSnapshotPath: jobLoadoutSnapPath });
                 const triggerEnv = triggerInfo?.trigger === 'slot-change'
@@ -4333,14 +4350,23 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
                 jChild.once('exit', () => { clearTimeout(killT); releaseJob(); });
                 jChild.once('error', () => { clearTimeout(killT); releaseJob(); });
               } else {
+                if (lockContended && triggerInfo?.trigger === 'slot-change' && attempt < 5) {
+                  retryTrigger = { info: triggerInfo, attempt: attempt + 1 };
+                }
                 releaseJob();
               }
-            } catch { releaseJob(); }
+            } catch {
+              if (triggerInfo?.trigger === 'slot-change' && attempt < 5) {
+                retryTrigger = { info: triggerInfo, attempt: attempt + 1 };
+              }
+              releaseJob();
+            }
           };
-          runner = { suiteId, appId: app.id, onSlotChange: app.job.onSlotChange, run: runJobOnce };
+          runner = { suiteId, appId: app.id, onSlotChange: app.job.onSlotChange, overlap: app.job.overlap, run: runJobOnce };
           jobRunners.set(jKey, runner);
         } else {
           runner.onSlotChange = app.job.onSlotChange;
+          runner.overlap = app.job.overlap;
         }
         const existingTimer = jobTimers.get(jKey);
         if (!existingTimer || existingTimer.intervalSec !== app.job.intervalSec) {
@@ -4473,8 +4499,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
             if (sDebounce) clearTimeout(sDebounce);
             sDebounce = setTimeout(() => {
               sDebounce = null;
-              const curPol = currentActivePolicies()[id];
-              if (curPol) reconcileSuiteRuntime(id, curPol);
+              reconcileAllEnrolledRuntimes();
             }, 40);
           });
           sw.on('error', () => {});
@@ -4714,9 +4739,12 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
           checkConfigAndManager(false);
           response = { ok: true, configReloads };
         } else if (req.cmd === 'reconcile') {
-          const suiteId = typeof req.suiteId === 'string' && req.suiteId.trim() ? req.suiteId.trim() : null;
-          if (suiteId && !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(suiteId)) {
-            throw new Error(`Invalid suiteId: "${suiteId}"`);
+          let suiteId = null;
+          if (req.suiteId !== undefined && req.suiteId !== null) {
+            if (typeof req.suiteId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(req.suiteId.trim())) {
+              throw new Error(`Invalid suiteId: "${String(req.suiteId)}"`);
+            }
+            suiteId = req.suiteId.trim();
           }
           const enrolled = currentActivePolicies();
           if (suiteId && !Object.prototype.hasOwnProperty.call(enrolled, suiteId)) {

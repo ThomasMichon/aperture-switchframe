@@ -311,9 +311,16 @@ export async function main(argv, context = {}) {
       return;
     }
     if (sub === 'reconcile') {
+      let suiteId = null;
+      if (flags.suite !== undefined) {
+        if (typeof flags.suite !== 'string' || !flags.suite.trim()) {
+          throw new Error('Flag --suite requires a non-empty suite ID');
+        }
+        suiteId = flags.suite.trim();
+      }
       console.log(JSON.stringify(await sendSupervisorCommand(root, {
         cmd: 'reconcile',
-        ...(typeof flags.suite === 'string' && flags.suite.trim() ? { suiteId: flags.suite.trim() } : {}),
+        ...(suiteId !== null ? { suiteId } : {}),
         ...(flags['local-only'] ? { localOnly: true } : {}),
         ...(typeof flags.reason === 'string' && flags.reason.trim() ? { reason: flags.reason.trim() } : {}),
       })));
