@@ -331,10 +331,12 @@ export async function main(argv, context = {}) {
   }
 
   if (command === 'uninstall') {
-    console.log(JSON.stringify(uninstall(root, {
+    const result = uninstall(root, {
       removeFiles: Boolean(flags['remove-files']),
       removeSuiteFiles: Boolean(flags['remove-suites']),
-    })));
+    });
+    console.log(JSON.stringify(result));
+    if (result.event === 'uninstall-incomplete') process.exitCode = 1;
     return;
   }
 

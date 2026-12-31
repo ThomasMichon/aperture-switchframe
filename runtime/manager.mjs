@@ -14,7 +14,7 @@ import {
 } from './git.mjs';
 import {
   CATALOG_LIMIT, DEFAULT_CONFIG_POLL_MS, FILE_LIMIT, MANAGER_FEATURES, MANIFEST_LIMIT, STAGE_BUDGETS,
-  activeSuitePolicies, assertLedgerCompatible, assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, checkCatalogNames,
+  activeSuitePolicies, appliedLedgerPath, assertLedgerCompatible, assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, checkCatalogNames,
   checkMarketplaceDestination, currentPlatform,
   decodeCatalog, decodeFootprint, decodeLocalOverrides, decodeSuiteManifest, decodeTrackedLoadout,
   defaultRoot, defaultSuiteInstallRoot, digest, ensureDir, inspectSuiteMarketplace, installImmutableSlot, isProcessAlive,
@@ -22,6 +22,7 @@ import {
   readAppliedLedger, readEffectiveLoadout, readInstalledSuiteSlot, readJson, readRegular, readVersionedState,
   reconcileDesiredStateLedger, replaceFile,
   resolveCachePaths, resolveContainedPath, resolveEffectiveLoadout, resolveSuiteDir, resolveSuiteMarketplace,
+  retireInstalledMarketplaceDropins,
   selectSuiteSlot, setBelowNormalPriority, sharedBinDir, supervisorPipePath, verifyManagerSlot, withSingleFlightLock,
   withSingleFlightLockSync, writeJson,
 } from './store.mjs';
@@ -1757,10 +1758,9 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
             join(root, 'bin', 'dispatch.mjs'), 'reconcile', '--skip-self-update', '--unlocked',
             ...(attended ? ['--attended'] : []),
           ];
-          const marketplaceHome = homeDir ?? process.env.AGENT_HOME;
           const handoff = spawnSync(process.execPath, handoffArgs, {
             cwd: root,
-            env: marketplaceHome ? { ...cleanEnv, AGENT_HOME: resolve(marketplaceHome) } : cleanEnv,
+            env: homeDir === undefined ? cleanEnv : { ...cleanEnv, HOME: normalizeLocalPath(homeDir) },
             stdio: attended ? ['inherit', 'pipe', 'inherit'] : 'pipe',
             windowsHide: !attended,
             shell: false,
@@ -4837,7 +4837,7 @@ export function startResidentApp(rootInput, suiteId) {
   return { started: true, taskName: appTask, suiteId };
 }
 
-export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = false } = {}) {
+export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = false, homeDir } = {}) {
   const root = normalizeLocalPath(rootInput);
   let taskResult = { removed: false };
   const removedAppTasks = [];
@@ -4917,15 +4917,28 @@ export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = f
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     }
   }
-  if (removeFiles && existsSync(root)) {
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  const result = { root, task: taskResult, removedAppTasks, stoppedPids };
+  if ((removeFiles || removeSuiteFiles) && existsSync(root)) {
+    return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+      let pendingCleanup;
+      try {
+        pendingCleanup = retireInstalledMarketplaceDropins(root, {
+          homeDir, suiteDirs: removeFiles ? undefined : suiteDirsToClean,
+        });
+      } catch (err) {
+        pendingCleanup = [{ path: appliedLedgerPath(root), reason: err.message }];
+      }
+      if (pendingCleanup.length) {
+        return { event: 'uninstall-incomplete', ...result, filesRemoved: false, suitesRemoved: [], pendingCleanup };
+      }
+      if (removeFiles) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      for (const sDir of suiteDirsToClean) {
+        rmSync(sDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      }
+      return { event: 'uninstalled', ...result, filesRemoved: removeFiles, suitesRemoved: suiteDirsToClean };
+    });
   }
-  for (const sDir of suiteDirsToClean) {
-    if (existsSync(sDir)) {
-      rmSync(sDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    }
-  }
-  return { event: 'uninstalled', root, task: taskResult, removedAppTasks, stoppedPids, filesRemoved: removeFiles, suitesRemoved: suiteDirsToClean };
+  return { event: 'uninstalled', ...result, filesRemoved: removeFiles, suitesRemoved: suiteDirsToClean };
 }
 
 // --- Interactive Cold-README Bootstrap (`switchframe init`) ---

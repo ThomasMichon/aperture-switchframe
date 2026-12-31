@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import { copyFileSync, cpSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
+import { dirname, join, resolve, sep } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import v8 from 'node:v8';
@@ -12,7 +14,7 @@ import {
   RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, classifyReleaseTrack, clearSquawks, drainGates, exportGates,
   formatInitConfirmationSummary, ledger as readLedgerFromManager, listSquawks, parseSuiteFlagEntry,
   promote, reconcile, recordSquawk, releaseGates, rollbackManager, rollbackSuite, runInteractiveInit, selfCheck, shouldAllowCommittedServiceLaunch, status,
-  suggestDefaultMachineId, sweepSupersededServicePeers, syncSharedPeerBin, validateConfig,
+  suggestDefaultMachineId, sweepSupersededServicePeers, syncSharedPeerBin, uninstall, validateConfig,
 } from './manager.mjs';
 import {
   launchdLabel, launchdPlistPath, queryLaunchdAgent, querySystemdUserService,
@@ -1636,11 +1638,11 @@ describe('switchframe pure unit contracts', () => {
       if (process.platform !== 'win32') assert.equal(lstatSync(dropin).mode & 0o777, 0o600);
       let cliStatus;
       t.mock.method(console, 'log', text => { cliStatus = JSON.parse(text); });
-      const previousHome = process.env.AGENT_HOME;
-      process.env.AGENT_HOME = homeDir;
+      const previousHome = process.env.HOME;
+      process.env.HOME = homeDir;
       try { await cliMain(['status', '--json', '--root', root]); }
       finally {
-        if (previousHome === undefined) delete process.env.AGENT_HOME; else process.env.AGENT_HOME = previousHome;
+        if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
       }
       assert.deepEqual(cliStatus.suites.demo.marketplace, {
         path: outer, stableId: 'demo-local', target: realpathSync(join(one.slot, 'plugins')), dropinPath: dropin,
@@ -1650,9 +1652,10 @@ describe('switchframe pure unit contracts', () => {
     });
     await t.test('upgrade and rollback keep the version-blind path and preserve additive fields', async () => {
       const descriptor = readJson(dropin);
-      writeJson(dropin, { ...descriptor, path: join(homeDir, 'old'), future: true, owner: { ...descriptor.owner, future: 'keep' } });
-      assert.equal(status(root, { homeDir }).suites.demo.marketplace.dropinPath, undefined);
-      assert.equal(readJson(dropin).path, join(homeDir, 'old'), 'status must not repair the descriptor');
+      const unnormalized = `${dirname(outer)}${sep}.${sep}marketplace`;
+      writeJson(dropin, { ...descriptor, path: unnormalized, future: true, owner: { ...descriptor.owner, future: 'keep' } });
+      assert.equal(status(root, { homeDir }).suites.demo.marketplace.dropinPath, dropin);
+      assert.equal(readJson(dropin).path, unnormalized, 'status must not rewrite the descriptor');
       setSource(two.stage, 'local-dev');
       assert.equal((await check()).suites.demo.event, 'updated');
       expectMarketplace('two', two.slot, 'nested/plugins', 'demo-local');
@@ -1679,6 +1682,103 @@ describe('switchframe pure unit contracts', () => {
       assert.equal(status(root, { homeDir }).suites.demo.marketplace.dropinPath, undefined);
       assert.equal(readAppliedLedger(root).active[key].dropinPath, null);
     });
+  });
+
+  test('marketplace drop-ins refuse takeover and preserve another installation when the old ledger retires', () => {
+    const a = marketplaceFixture('market-install-a');
+    const b = marketplaceFixture('market-install-b');
+    const stableId = 'shared';
+    const fields = { marketplace: { path: 'plugins', stableId } };
+    a.select(a.release('one', fields));
+    b.select(b.release('two', fields));
+    assert.equal(a.applyLedger().event, undefined);
+    const dropin = join(a.registry, `${stableId}.json`);
+    const aDescriptor = readJson(dropin);
+    const checkB = () => reconcileDesiredStateLedger(b.root, b.cfg(), { homeDir: a.homeDir });
+    const conflict = checkB();
+    assert.equal(conflict.event, 'ledger-error');
+    assert.match(conflict.marketplaceErrors.demo, /another installation/u);
+    assert.deepEqual(readJson(dropin), aDescriptor);
+
+    // Simulate a descriptor already reassigned by an older manager that allowed takeover.
+    const bDescriptor = { ...aDescriptor, path: b.outer };
+    writeJson(dropin, bDescriptor);
+    assert.equal(checkB().event, undefined);
+    assert.match(a.applyLedger().marketplaceErrors.demo, /another installation/u);
+    a.setSource(null);
+    const retirement = a.applyLedger();
+    assert.equal(retirement.event, undefined);
+    assert.ok(retirement.retired.includes('demo:marketplace:marketplace'));
+    assert.deepEqual(readJson(dropin), bDescriptor);
+    assert.equal(status(b.root, { homeDir: a.homeDir }).suites.demo.marketplace.dropinPath, dropin);
+
+    writeJson(dropin, { ...bDescriptor, path: `${b.suiteDir}${sep}.${sep}marketplace` });
+    b.setSource(null);
+    assert.equal(checkB().event, undefined);
+    assert.equal(existsSync(dropin), false, 'retirement compares normalized paths');
+  });
+
+  test('marketplace registry uses the same home in the CLI and its sanitized child', () => {
+    const { dir, root, homeDir, registry, release, select, cfg } = marketplaceFixture('market-os-home');
+    const alternate = join(dir, 'agent-home');
+    mkdirSync(alternate);
+    const env = { HOME: homeDir, USERPROFILE: homeDir, AGENT_HOME: alternate };
+    const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+    try {
+      Object.assign(process.env, env);
+      select(release('one', { marketplace: { path: 'plugins', stableId: 'original' } }));
+      assert.equal(reconcileDesiredStateLedger(root, cfg()).event, undefined);
+      const original = join(registry, 'original.json');
+      assert.ok(existsSync(original));
+      assert.equal(existsSync(join(alternate, '.copilot-extensions')), false);
+
+      const childEnv = buildMinimalEnv();
+      assert.equal(childEnv.AGENT_HOME, undefined);
+      delete process.env.AGENT_HOME;
+      select(release('two', { marketplace: { path: 'plugins', stableId: 'replacement' } }));
+      assert.equal(reconcileDesiredStateLedger(root, cfg()).event, undefined);
+      assert.equal(existsSync(original), false);
+      assert.ok(existsSync(join(registry, 'replacement.json')));
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
+  });
+
+  test('destructive uninstall preserves the marketplace ledger on failure and cleans up on retry', (t) => {
+    const { root, homeDir, registry, suiteDir, release, select, applyLedger } = marketplaceFixture('market-uninstall');
+    select(release('one', { marketplace: { path: 'plugins', stableId: 'uninstall' } }));
+    assert.equal(applyLedger().event, undefined);
+    const descriptor = join(registry, 'uninstall.json');
+    const owned = readFileSync(descriptor, 'utf8');
+    const ledgerFile = appliedLedgerPath(root);
+    const ledger = readFileSync(ledgerFile, 'utf8');
+    writeFileSync(descriptor, '{}');
+    const mock = t.mock.method(childProcess, 'spawnSync', () => ({ status: 1 }));
+    syncBuiltinESMExports();
+    try {
+      const options = { removeFiles: true, removeSuiteFiles: true, homeDir };
+      const failed = uninstall(root, options);
+      assert.equal(failed.event, 'uninstall-incomplete');
+      assert.equal(failed.filesRemoved, false);
+      assert.deepEqual(failed.suitesRemoved, []);
+      assert.equal(failed.pendingCleanup[0]?.path, descriptor);
+      assert.match(failed.pendingCleanup[0]?.reason, /not owned/u);
+      assert.equal(readFileSync(descriptor, 'utf8'), '{}');
+      assert.equal(readFileSync(ledgerFile, 'utf8'), ledger);
+      assert.ok(existsSync(join(suiteDir, 'current.json')));
+
+      writeFileSync(descriptor, owned);
+      const retried = uninstall(root, options);
+      assert.equal(retried.event, 'uninstalled');
+      assert.equal(existsSync(descriptor), false);
+      assert.equal(existsSync(root), false);
+      assert.equal(existsSync(suiteDir), false);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
   });
 
   test('marketplace drop-in refuses linked registry directories and entries', async (t) => {
@@ -1829,6 +1929,19 @@ describe('switchframe pure unit contracts', () => {
     assert.match(reconcileDesiredStateLedger(root, config).marketplaceErrors.demo, /outside the slot/u);
     assert.equal(lstatSync(outer, { throwIfNoEntry: false }), undefined);
     assert.equal(readFileSync(join(outside, 'plugin.json'), 'utf8'), 'keep');
+  });
+
+  test('marketplace stable IDs reject Windows device names on every platform', () => {
+    const decodeId = stableId => decodeSuiteManifest(
+      Buffer.from(JSON.stringify({ schemaVersion: 1, suiteId: 'demo', apps: [], marketplace: { path: 'plugins', stableId } })),
+      (_rel, optional) => optional ? null : Buffer.from('{"files":{}}'),
+    );
+    for (const stableId of ['con', 'prn', 'aux', 'nul', 'com1', 'com9', 'lpt1', 'lpt9']) {
+      assert.throws(() => decodeId(stableId), /reserved Windows device name/u);
+    }
+    for (const stableId of ['con-local', 'com0', 'com10', 'lpt0', 'lpt10']) {
+      assert.equal(decodeId(stableId).marketplace.stableId, stableId);
+    }
   });
 
   test('marketplace reconciliation repairs links and sweeps only stale temp links', async () => {

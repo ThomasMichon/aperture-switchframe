@@ -286,7 +286,12 @@ export function resolveContainedPath(baseDir, relPath) {
 }
 
 const MARKETPLACE_STABLE_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/u;
+const WINDOWS_DEVICE_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu;
 const MARKETPLACE_INSTALLER = 'aperture-switchframe';
+
+function isMarketplaceStableId(value) {
+  return typeof value === 'string' && MARKETPLACE_STABLE_ID_RE.test(value) && !WINDOWS_DEVICE_NAME_RE.test(value);
+}
 
 function decodeSuiteMarketplace(marketplace) {
   if (marketplace === undefined) return null;
@@ -297,8 +302,8 @@ function decodeSuiteMarketplace(marketplace) {
   }
   try { assertSafeRelPath(path); }
   catch { throw new Error('suite.json marketplace.path must be a relative POSIX path inside the slot'); }
-  if (stableId !== undefined && (typeof stableId !== 'string' || !MARKETPLACE_STABLE_ID_RE.test(stableId))) {
-    throw new Error('suite.json marketplace.stableId must be a lowercase slug');
+  if (stableId !== undefined && !isMarketplaceStableId(stableId)) {
+    throw new Error('suite.json marketplace.stableId must be a lowercase slug and not a reserved Windows device name');
   }
   return marketplace;
 }
@@ -402,10 +407,10 @@ export function selectSuiteSlot(root, suiteDir, pointer, marketplace) {
 }
 
 function marketplaceDropinPath(stableId, homeDir) {
-  if (typeof stableId !== 'string' || !MARKETPLACE_STABLE_ID_RE.test(stableId)) {
+  if (!isMarketplaceStableId(stableId)) {
     throw new Error('Invalid marketplace drop-in stable ID');
   }
-  const home = homeDir ?? (process.env.AGENT_HOME || process.env.HOME || process.env.USERPROFILE || homedir());
+  const home = homeDir ?? (process.env.HOME || process.env.USERPROFILE || homedir());
   return join(normalizeLocalPath(home), '.copilot-extensions', 'local-marketplaces.d', `${stableId}.json`);
 }
 
@@ -446,21 +451,28 @@ function readOwnedDropin(path, stableId, suiteId) {
   if (record.schemaVersion !== 1 || record.id !== stableId) {
     throw new Error(`Refusing marketplace drop-in ${path}: unsupported schema or mismatched ID`);
   }
+  if (typeof record.path !== 'string' || !isAbsolute(record.path)) {
+    throw new Error(`Refusing marketplace drop-in ${path}: expected an absolute marketplace path`);
+  }
   return { record, mode: st.mode };
 }
 
-function syncMarketplaceDropin(path, stableId, suiteId, projectedPath, nowIso) {
-  if (!checkDropinDirectories(path, projectedPath !== null)) return;
+function syncMarketplaceDropin(path, stableId, suiteId, { projectedPath, nowIso, retire = false, previousPath = projectedPath }) {
+  if (!checkDropinDirectories(path, !retire)) return;
   // Different Switchframe roots still share this registry, so lock per ID, not per install root.
   withSingleFlightLockSync(join(dirname(path), `.${MARKETPLACE_INSTALLER}-${stableId}.lock`), () => {
     if (!checkDropinDirectories(path)) throw new Error(`Marketplace drop-in directory disappeared: ${dirname(path)}`);
     const existing = readOwnedDropin(path, stableId, suiteId);
-    if (projectedPath === null) {
-      if (existing) unlinkSync(path);
+    const record = existing?.record;
+    const sameProjection = record && normPathKey(record.path) === normPathKey(projectedPath);
+    if (retire) {
+      if (sameProjection) unlinkSync(path);
       return;
     }
+    if (record && !sameProjection && normPathKey(record.path) !== normPathKey(previousPath)) {
+      throw new Error(`Refusing marketplace drop-in ${path}: it points to another installation at ${record.path}`);
+    }
     const mode = process.platform === 'win32' ? undefined : 0o600;
-    const record = existing?.record;
     if (record?.path === projectedPath && typeof record.updatedAt === 'string'
       && (mode === undefined || (existing.mode & 0o7777) === mode)) return;
     const bytes = Buffer.from(`${JSON.stringify({
@@ -485,9 +497,9 @@ export function inspectSuiteMarketplace(suiteDir, slot, { homeDir } = {}) {
   if (projection.stableId) {
     try {
       const dropinPath = marketplaceDropinPath(projection.stableId, homeDir);
-      if (checkDropinDirectories(dropinPath)
-        && readOwnedDropin(dropinPath, projection.stableId, slot.suiteId)?.record.path === resolve(path)) {
-        projection.dropinPath = dropinPath;
+      if (checkDropinDirectories(dropinPath)) {
+        const existing = readOwnedDropin(dropinPath, projection.stableId, slot.suiteId);
+        if (existing && normPathKey(existing.record.path) === normPathKey(path)) projection.dropinPath = dropinPath;
       }
     } catch { /* An absent or unsafe descriptor does not invalidate the link. */ }
   }
@@ -1832,6 +1844,28 @@ function isOwnedMarketplace(item) {
     && item.ownershipMode === 'managed' && typeof item.suiteDir === 'string' && isAbsolute(item.suiteDir);
 }
 
+function retireMarketplaceDropin(item, homeDir) {
+  const path = marketplaceDropinPath(item.dropinStableId, homeDir);
+  if (!isAbsolute(item.dropinPath) || normPathKey(item.dropinPath) !== normPathKey(path)) {
+    throw new Error(`Refusing marketplace drop-in retirement outside the current registry: ${item.dropinPath}`);
+  }
+  syncMarketplaceDropin(path, item.dropinStableId, item.suiteId, {
+    projectedPath: resolve(item.suiteDir, 'marketplace'), retire: true,
+  });
+}
+
+export function retireInstalledMarketplaceDropins(root, { homeDir, suiteDirs } = {}) {
+  const { active, orphaned } = readAppliedLedger(root);
+  const roots = suiteDirs && new Set(suiteDirs.map(normPathKey));
+  const deferred = [];
+  for (const item of [...Object.values(active), ...Object.values(orphaned)]) {
+    if (!isOwnedMarketplace(item) || !item.dropinPath || (roots && !roots.has(normPathKey(item.suiteDir)))) continue;
+    try { retireMarketplaceDropin(item, homeDir); }
+    catch (err) { deferred.push({ suiteId: item.suiteId, path: item.dropinPath, reason: err.message }); }
+  }
+  return deferred;
+}
+
 function specHashOf(spec) {
   return digest(Buffer.from(JSON.stringify(spec), 'utf8')).slice(0, 16);
 }
@@ -2038,15 +2072,12 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
         syncMarketplaceLink(item.suiteDir, null);
       }
       if (item.dropinPath && (!next?.dropinPath || normPathKey(item.dropinPath) !== normPathKey(next.dropinPath))) {
-        const path = marketplaceDropinPath(item.dropinStableId, homeDir);
-        if (normPathKey(item.dropinPath) !== normPathKey(path)) {
-          throw new Error(`Refusing marketplace drop-in retirement outside the current registry: ${item.dropinPath}`);
-        }
-        syncMarketplaceDropin(path, item.dropinStableId, item.suiteId, null, nowIso);
+        retireMarketplaceDropin(item, homeDir);
       }
-      if (next?.suiteDir === item.suiteDir) continue;
-      delete nextOrphaned[k];
-      if (!Object.hasOwn(desired, k)) retired.push(k);
+      if (!next) {
+        delete nextOrphaned[k];
+        retired.push(k);
+      }
     } catch (err) {
       marketplaceErrors[item.suiteId] = err.message;
       delete desired[k];
@@ -2057,13 +2088,21 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
     const existedActive = prev.active[k];
     const existedOrphan = nextOrphaned[k];
     if (isOwnedMarketplace(item) && item.dropinPath) {
+      const prevItem = existedActive ?? existedOrphan;
+      const previousPath = prevItem?.dropinPath && normPathKey(prevItem.dropinPath) === normPathKey(item.dropinPath)
+        ? resolve(prevItem.suiteDir, 'marketplace') : undefined;
       try {
-        syncMarketplaceDropin(item.dropinPath, item.dropinStableId, item.suiteId, resolve(item.suiteDir, 'marketplace'), nowIso);
+        syncMarketplaceDropin(item.dropinPath, item.dropinStableId, item.suiteId, {
+          projectedPath: resolve(item.suiteDir, 'marketplace'), nowIso, previousPath,
+        });
       } catch (err) {
         marketplaceErrors[item.suiteId] = err.message;
-        const prevItem = existedActive ?? existedOrphan;
+        if (previousPath && normPathKey(prevItem.suiteDir) !== normPathKey(item.suiteDir)) {
+          delete desired[k];
+          continue;
+        }
         // The link is already applied. Keep its ownership, but do not claim a new descriptor that failed to publish.
-        if (prevItem?.dropinPath !== item.dropinPath) {
+        if (!previousPath) {
           item.dropinStableId = null;
           item.dropinPath = null;
           item.specHash = specHashOf(item.spec);
