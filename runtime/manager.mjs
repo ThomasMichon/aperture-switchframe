@@ -31,7 +31,7 @@ import {
   findHostExecutable, linkSlotEnvironments, provisionSuiteEnvironments, resolveAppLaunch, runGarbageCollection,
 } from './suite-app.mjs';
 import {
-  queryLaunchdAgent, querySystemdUserService, registerLaunchdAgent, registerSystemdUserService,
+  ensureSystemdUserKillMode, queryLaunchdAgent, querySystemdUserService, registerLaunchdAgent, registerSystemdUserService,
   resolveSyncRoot, triggerLaunchdAgent, triggerSystemdUserService,
   unregisterLaunchdAgent, unregisterSystemdUserService,
 } from './os-supervisor.mjs';
@@ -1752,6 +1752,11 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
           if (nextMgrBytes > 8192) {
             throw new Error(`Refusing manager transition to ${prod.version}: merged current-manager.json exceeds 8192 byte limit (${nextMgrBytes} bytes)`);
           }
+          // Self-heal Linux systemd KillMode=process BEFORE publishing current-manager.json so the
+          // running Supervisor's handoff restart never kills detached peers or container network helpers.
+          if (process.platform === 'linux' && cfg.taskMode === 'supervisor' && cfg.taskName) {
+            try { ensureSystemdUserKillMode(cfg.taskName, { homeDir }); } catch { /* Best-effort pre-handoff heal. */ }
+          }
           writeJson(join(root, 'current-manager.json'), nextMgrPtr);
           // Release lock temporarily before handing off to newly active manager? No: pass --inner-handoff
           // or invoke directly without double-locking.
@@ -2214,6 +2219,11 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       if (Object.keys(stubErrors).length > 0) peerBinResult = { ...peerBinResult, stubErrors };
     } catch (err) {
       peerBinResult = { ok: false, error: err.message, ...(Object.keys(stubErrors).length > 0 ? { stubErrors } : {}) };
+    }
+
+    // Step 2.6b: Ensure Linux systemd --user Supervisor units preserve detached peers/container network helpers across restarts.
+    if (process.platform === 'linux' && cfg.taskMode === 'supervisor' && cfg.taskName) {
+      try { ensureSystemdUserKillMode(cfg.taskName, { homeDir }); } catch { /* Best-effort unit self-heal. */ }
     }
 
     // Step 2.7: Reconcile level-triggered Desired-State Ledger (`applied-ledger.json`).
@@ -3137,6 +3147,15 @@ export async function doctor(rootInput) {
     taskInfo = queryLaunchdAgent(cfg.taskName);
   } else if (process.platform === 'linux') {
     taskInfo = querySystemdUserService(cfg.taskName, { taskMode: cfg.taskMode });
+    if (cfg.taskMode === 'supervisor' && taskInfo.registered && taskInfo.killMode && taskInfo.killMode !== 'process') {
+      findings.push({
+        severity: 'warning',
+        code: 'systemd-killmode-not-process',
+        unit: taskInfo.name,
+        killMode: taskInfo.killMode,
+        hint: 'Set KillMode=process under [Service] and run systemctl --user daemon-reload so Supervisor restarts never kill detached suite peers or container network helpers.',
+      });
+    }
   }
 
   const cachePaths = resolveCachePaths(root, cfg);
@@ -4819,6 +4838,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       } else if (process.platform === 'darwin') {
         triggered = triggerLaunchdAgent(activeCfg.taskName).ok;
       } else if (process.platform === 'linux') {
+        try { ensureSystemdUserKillMode(activeCfg.taskName); } catch { /* Best-effort pre-restart heal. */ }
         triggered = triggerSystemdUserService(activeCfg.taskName).ok;
       }
     }
