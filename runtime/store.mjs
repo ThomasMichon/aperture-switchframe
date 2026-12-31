@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
+  closeSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
   openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync,
   watch as fsWatch, writeFileSync,
 } from 'node:fs';
@@ -285,6 +285,9 @@ export function resolveContainedPath(baseDir, relPath) {
   return full;
 }
 
+const MARKETPLACE_STABLE_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/u;
+const MARKETPLACE_INSTALLER = 'aperture-switchframe';
+
 function decodeSuiteMarketplace(marketplace) {
   if (marketplace === undefined) return null;
   if (!isPlainObject(marketplace)) throw new Error('suite.json marketplace must be a plain object');
@@ -294,7 +297,7 @@ function decodeSuiteMarketplace(marketplace) {
   }
   try { assertSafeRelPath(path); }
   catch { throw new Error('suite.json marketplace.path must be a relative POSIX path inside the slot'); }
-  if (stableId !== undefined && (typeof stableId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/u.test(stableId))) {
+  if (stableId !== undefined && (typeof stableId !== 'string' || !MARKETPLACE_STABLE_ID_RE.test(stableId))) {
     throw new Error('suite.json marketplace.stableId must be a lowercase slug');
   }
   return marketplace;
@@ -398,14 +401,97 @@ export function selectSuiteSlot(root, suiteDir, pointer, marketplace) {
   }
 }
 
-export function inspectSuiteMarketplace(suiteDir, slot) {
+function marketplaceDropinPath(stableId, homeDir) {
+  if (typeof stableId !== 'string' || !MARKETPLACE_STABLE_ID_RE.test(stableId)) {
+    throw new Error('Invalid marketplace drop-in stable ID');
+  }
+  const home = homeDir ?? (process.env.AGENT_HOME || process.env.HOME || process.env.USERPROFILE || homedir());
+  return join(normalizeLocalPath(home), '.copilot-extensions', 'local-marketplaces.d', `${stableId}.json`);
+}
+
+function checkDropinDirectories(path, create = false) {
+  const registry = dirname(path);
+  const extensions = dirname(registry);
+  const home = dirname(extensions);
+  let realHome;
+  for (const dir of [extensions, registry]) {
+    let st = lstatSync(dir, { throwIfNoEntry: false });
+    if (!st && create) {
+      try { mkdirSync(dir, { mode: 0o700 }); }
+      catch (err) { if (err.code !== 'EEXIST') throw err; }
+      st = lstatSync(dir);
+    }
+    if (!st) return false;
+    if (!st.isDirectory() || st.isSymbolicLink()
+      || relative(join(realHome ??= realpathSync.native(home), relative(home, dir)), realpathSync.native(dir)) !== '') {
+      throw new Error(`Refusing marketplace drop-in through a symlink or non-ordinary directory: ${dir}`);
+    }
+  }
+  return true;
+}
+
+function readOwnedDropin(path, stableId, suiteId) {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) return null;
+  if (!st.isFile() || st.isSymbolicLink()
+    || relative(join(realpathSync.native(dirname(path)), `${stableId}.json`), realpathSync.native(path)) !== '') {
+    throw new Error(`Refusing marketplace drop-in symlink or non-ordinary file: ${path}`);
+  }
+  let record;
+  try { record = readJson(path); }
+  catch (err) { throw new Error(`Refusing unreadable marketplace drop-in ${path}: ${err.message}`, { cause: err }); }
+  if (record?.owner?.installer !== MARKETPLACE_INSTALLER || record.owner.suiteId !== suiteId) {
+    throw new Error(`Refusing marketplace drop-in ${path}: not owned by ${MARKETPLACE_INSTALLER} suite ${suiteId}`);
+  }
+  if (record.schemaVersion !== 1 || record.id !== stableId) {
+    throw new Error(`Refusing marketplace drop-in ${path}: unsupported schema or mismatched ID`);
+  }
+  return { record, mode: st.mode };
+}
+
+function syncMarketplaceDropin(path, stableId, suiteId, projectedPath, nowIso) {
+  if (!checkDropinDirectories(path, projectedPath !== null)) return;
+  // Different Switchframe roots still share this registry, so lock per ID, not per install root.
+  withSingleFlightLockSync(join(dirname(path), `.${MARKETPLACE_INSTALLER}-${stableId}.lock`), () => {
+    if (!checkDropinDirectories(path)) throw new Error(`Marketplace drop-in directory disappeared: ${dirname(path)}`);
+    const existing = readOwnedDropin(path, stableId, suiteId);
+    if (projectedPath === null) {
+      if (existing) unlinkSync(path);
+      return;
+    }
+    const mode = process.platform === 'win32' ? undefined : 0o600;
+    const record = existing?.record;
+    if (record?.path === projectedPath && typeof record.updatedAt === 'string'
+      && (mode === undefined || (existing.mode & 0o7777) === mode)) return;
+    const bytes = Buffer.from(`${JSON.stringify({
+      ...record, schemaVersion: 1, id: stableId, path: projectedPath,
+      owner: { ...record?.owner, installer: MARKETPLACE_INSTALLER, suiteId }, updatedAt: nowIso,
+    }, null, 2)}\n`, 'utf8');
+    if (bytes.length > FILE_LIMIT) throw new Error(`Marketplace drop-in exceeds the file size limit: ${path}`);
+    replaceFile(path, bytes, { mode });
+  }, { timeoutMs: 250 });
+}
+
+export function inspectSuiteMarketplace(suiteDir, slot, { homeDir } = {}) {
   if (!slot?.marketplace) return null;
   const path = join(suiteDir, 'marketplace');
+  let projection;
   try {
     if (!lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) return null;
     const { stableId, target } = resolveSuiteMarketplace(slot.slotDir, slot.marketplace);
-    return relative(target, realpathSync.native(path)) === '' ? { path, stableId, target } : null;
+    if (relative(target, realpathSync.native(path)) !== '') return null;
+    projection = { path, stableId, target };
   } catch { return null; }
+  if (projection.stableId) {
+    try {
+      const dropinPath = marketplaceDropinPath(projection.stableId, homeDir);
+      if (checkDropinDirectories(dropinPath)
+        && readOwnedDropin(dropinPath, projection.stableId, slot.suiteId)?.record.path === resolve(path)) {
+        projection.dropinPath = dropinPath;
+      }
+    } catch { /* An absent or unsafe descriptor does not invalidate the link. */ }
+  }
+  return projection;
 }
 
 export function digest(bytes) {
@@ -443,13 +529,16 @@ export function readJson(path, limit = FILE_LIMIT) {
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readRegular(path, limit)));
 }
 
-export function replaceFile(path, bytes) {
+export function replaceFile(path, bytes, { mode } = {}) {
   ensureDir(dirname(path));
   const staging = join(dirname(path), `.tmp-${randomUUID()}`);
   const data = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes, 'utf8');
-  const fd = openSync(staging, 'wx');
+  const fd = openSync(staging, 'wx', mode);
   try {
-    try { writeFileSync(fd, data); } finally { closeSync(fd); }
+    try {
+      if (mode !== undefined) fchmodSync(fd, mode);
+      writeFileSync(fd, data);
+    } finally { closeSync(fd); }
     const end = performance.now() + 800;
     for (;;) {
       try { renameSync(staging, path); return; }
@@ -1901,7 +1990,7 @@ export function collectDesiredResources(root, cfg, appliedState = null) {
 /**
  * Pure level-triggered reconciliation: `diff(Desired(G_new), OwnedLedger)`.
  */
-export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, nowIso = new Date().toISOString() } = {}) {
+export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, nowIso = new Date().toISOString(), homeDir } = {}) {
   const prev = readAppliedLedger(root);
   const { desired, declaredRetirements, systemDepOwners, unreadableSuites, marketplaces } = collectDesiredResources(root, cfg, appliedState);
 
@@ -1922,9 +2011,12 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
       spec = resolveSuiteMarketplace(snap.slotDir, snap.marketplace);
       syncMarketplaceLink(suiteDir, spec.target);
       const k = resourceKey(suiteId, 'marketplace', 'marketplace');
+      const dropinStableId = spec.stableId;
+      const dropinPath = dropinStableId ? marketplaceDropinPath(dropinStableId, homeDir) : null;
       desired[k] = {
         key: k, suiteId, kind: 'marketplace', id: 'marketplace', retentionClass: 'A',
-        ownershipMode: 'managed', suiteDir, revision: snap.revision, specHash: specHashOf(spec), spec,
+        ownershipMode: 'managed', suiteDir, revision: snap.revision, spec,
+        specHash: specHashOf(dropinPath ? { ...spec, dropinPath } : spec), dropinStableId, dropinPath,
       };
     } catch (err) {
       marketplaceErrors[suiteId] = err.message;
@@ -1936,13 +2028,23 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
     }
   }
 
-  // Only retire ledger-owned links here, including records orphaned by an older manager.
+  // Retire old locations before publishing replacements so failed cleanup keeps the old ledger record.
   const projectedRoots = new Set(Object.values(desired).filter(isOwnedMarketplace).map(item => normPathKey(item.suiteDir)));
   for (const [k, item] of Object.entries({ ...prev.orphaned, ...prev.active })) {
     if (!isOwnedMarketplace(item) || unreadableSuites.has(item.suiteId) || Object.hasOwn(marketplaceErrors, item.suiteId)) continue;
-    if (desired[k]?.suiteDir === item.suiteDir) continue;
+    const next = desired[k];
     try {
-      if (!projectedRoots.has(normPathKey(item.suiteDir))) syncMarketplaceLink(item.suiteDir, null);
+      if (next?.suiteDir !== item.suiteDir && !projectedRoots.has(normPathKey(item.suiteDir))) {
+        syncMarketplaceLink(item.suiteDir, null);
+      }
+      if (item.dropinPath && (!next?.dropinPath || normPathKey(item.dropinPath) !== normPathKey(next.dropinPath))) {
+        const path = marketplaceDropinPath(item.dropinStableId, homeDir);
+        if (normPathKey(item.dropinPath) !== normPathKey(path)) {
+          throw new Error(`Refusing marketplace drop-in retirement outside the current registry: ${item.dropinPath}`);
+        }
+        syncMarketplaceDropin(path, item.dropinStableId, item.suiteId, null, nowIso);
+      }
+      if (next?.suiteDir === item.suiteDir) continue;
       delete nextOrphaned[k];
       if (!Object.hasOwn(desired, k)) retired.push(k);
     } catch (err) {
@@ -1954,6 +2056,20 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
   for (const [k, item] of Object.entries(desired)) {
     const existedActive = prev.active[k];
     const existedOrphan = nextOrphaned[k];
+    if (isOwnedMarketplace(item) && item.dropinPath) {
+      try {
+        syncMarketplaceDropin(item.dropinPath, item.dropinStableId, item.suiteId, resolve(item.suiteDir, 'marketplace'), nowIso);
+      } catch (err) {
+        marketplaceErrors[item.suiteId] = err.message;
+        const prevItem = existedActive ?? existedOrphan;
+        // The link is already applied. Keep its ownership, but do not claim a new descriptor that failed to publish.
+        if (prevItem?.dropinPath !== item.dropinPath) {
+          item.dropinStableId = null;
+          item.dropinPath = null;
+          item.specHash = specHashOf(item.spec);
+        }
+      }
+    }
 
     // Materialize managed suite-local stateDirs before recording them active (symlink-safe).
     if (item.kind === 'stateDir' && item.ownershipMode === 'managed' && item.suiteDir && item.spec?.path) {

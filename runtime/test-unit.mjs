@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import v8 from 'node:v8';
 import vm from 'node:vm';
+import { main as cliMain } from './cli.mjs';
 import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
 import {
   RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, classifyReleaseTrack, clearSquawks, drainGates, exportGates,
@@ -1558,11 +1559,14 @@ describe('switchframe pure unit contracts', () => {
   function marketplaceFixture(name, suitePath = 'demo') {
     const dir = join(realpathSync(workDir), name);
     const root = join(dir, 'sf');
+    const homeDir = join(dir, 'home');
+    const registry = join(homeDir, '.copilot-extensions', 'local-marketplaces.d');
     const suiteDir = join(dir, suitePath);
     const outer = join(suiteDir, 'marketplace');
     const configPath = join(root, 'config.json');
     const linkType = process.platform === 'win32' ? 'junction' : 'dir';
     mkdirSync(root, { recursive: true });
+    mkdirSync(homeDir);
     writeJson(join(root, 'current-manager.json'), { schemaVersion: 1, version: 'unit', slotPath: root });
     const setSource = (folder, mode = 'local-folder') => writeJson(configPath, {
       schemaVersion: 1,
@@ -1586,20 +1590,28 @@ describe('switchframe pure unit contracts', () => {
       writeJson(join(stage, 'manifest', 'files.json'), { files });
       const manifest = Buffer.from(JSON.stringify({ schemaVersion: 1, suiteId: 'demo', apps: [], ...fields }));
       writeFileSync(join(stage, 'suite.json'), manifest);
-      const { shortSlotId } = decodeSuiteManifest(manifest, (_, optional) => (
+      const { shortSlotId, revision } = decodeSuiteManifest(manifest, (_, optional) => (
         optional ? null : readFileSync(join(stage, 'manifest', 'files.json'))
       ));
-      return { stage, slot: join(suiteDir, 'v', shortSlotId) };
+      return { stage, slot: join(suiteDir, 'v', shortSlotId), shortSlotId, revision };
     };
-    const check = () => reconcile(root, { managerVersion: 'unit', managerSlot: root }, { skipSelfUpdate: true });
-    return { dir, root, suiteDir, outer, linkType, setSource, release, check };
+    const select = ({ stage, slot, shortSlotId, revision }) => {
+      setSource(stage);
+      cpSync(stage, slot, { recursive: true });
+      writeJson(join(suiteDir, 'current.json'), { schemaVersion: 1, suiteId: 'demo', format: 'suite-v1', slotId: shortSlotId, revision });
+    };
+    const cfg = () => validateConfig(readJson(configPath));
+    const applyLedger = () => reconcileDesiredStateLedger(root, cfg(), { homeDir });
+    const check = () => reconcile(root, { managerVersion: 'unit', managerSlot: root }, { skipSelfUpdate: true, homeDir });
+    return { dir, root, homeDir, registry, suiteDir, outer, linkType, setSource, release, select, cfg, applyLedger, check };
   }
 
-  test('marketplace follows selection through upgrade and rollback', async () => {
-    const { root, outer, setSource, release, check } = marketplaceFixture('market-life');
+  test('marketplace follows selection through upgrade and rollback', async (t) => {
+    const { root, homeDir, registry, outer, setSource, release, select, applyLedger, check } = marketplaceFixture('market-life');
     const key = 'demo:marketplace:marketplace';
+    const dropin = join(registry, 'demo-local.json');
     const one = release('one', { marketplace: { path: 'plugins', stableId: 'demo-local', future: { enabled: true } } });
-    const two = release('two', { marketplace: { path: 'nested/plugins' } }, 'nested/plugins');
+    const two = release('two', { marketplace: { path: 'nested/plugins', stableId: 'demo-local' } }, 'nested/plugins');
     const expectMarketplace = (version, slot, relativePath, stableId) => {
       const target = realpathSync(join(slot, relativePath));
       assert.equal(lstatSync(outer).isSymbolicLink(), true);
@@ -1610,21 +1622,158 @@ describe('switchframe pure unit contracts', () => {
       assert.deepEqual(entry.spec, { target, stableId, relativePath });
     };
 
-    setSource(one.stage);
-    assert.equal((await check()).suites.demo.event, 'updated');
-    expectMarketplace('one', one.slot, 'plugins', 'demo-local');
-    assert.deepEqual(status(root).suites.demo.marketplace, {
-      path: outer, stableId: 'demo-local', target: realpathSync(join(one.slot, 'plugins')),
+    await t.test('activation publishes the descriptor and CLI status reads it', async (t) => {
+      setSource(one.stage);
+      assert.equal((await check()).suites.demo.event, 'updated');
+      expectMarketplace('one', one.slot, 'plugins', 'demo-local');
+      const descriptor = readJson(dropin);
+      assert.deepEqual(descriptor, {
+        schemaVersion: 1, id: 'demo-local', path: outer,
+        owner: { installer: 'aperture-switchframe', suiteId: 'demo' }, updatedAt: new Date(descriptor.updatedAt).toISOString(),
+      });
+      assert.equal(readAppliedLedger(root).active[key].dropinStableId, 'demo-local');
+      assert.equal(readAppliedLedger(root).active[key].dropinPath, dropin);
+      if (process.platform !== 'win32') assert.equal(lstatSync(dropin).mode & 0o777, 0o600);
+      let cliStatus;
+      t.mock.method(console, 'log', text => { cliStatus = JSON.parse(text); });
+      const previousHome = process.env.AGENT_HOME;
+      process.env.AGENT_HOME = homeDir;
+      try { await cliMain(['status', '--json', '--root', root]); }
+      finally {
+        if (previousHome === undefined) delete process.env.AGENT_HOME; else process.env.AGENT_HOME = previousHome;
+      }
+      assert.deepEqual(cliStatus.suites.demo.marketplace, {
+        path: outer, stableId: 'demo-local', target: realpathSync(join(one.slot, 'plugins')), dropinPath: dropin,
+      });
+      assert.deepEqual(readJson(dropin), descriptor);
+      assert.deepEqual(readJson(join(one.slot, 'suite.json')).marketplace.future, { enabled: true });
     });
-    assert.deepEqual(readJson(join(one.slot, 'suite.json')).marketplace.future, { enabled: true });
+    await t.test('upgrade and rollback keep the version-blind path and preserve additive fields', async () => {
+      const descriptor = readJson(dropin);
+      writeJson(dropin, { ...descriptor, path: join(homeDir, 'old'), future: true, owner: { ...descriptor.owner, future: 'keep' } });
+      assert.equal(status(root, { homeDir }).suites.demo.marketplace.dropinPath, undefined);
+      assert.equal(readJson(dropin).path, join(homeDir, 'old'), 'status must not repair the descriptor');
+      setSource(two.stage, 'local-dev');
+      assert.equal((await check()).suites.demo.event, 'updated');
+      expectMarketplace('two', two.slot, 'nested/plugins', 'demo-local');
+      const repaired = readJson(dropin);
+      assert.equal(repaired.path, outer);
+      assert.equal(repaired.future, true);
+      assert.equal(repaired.owner.future, 'keep');
+      assert.equal(rollbackSuite(root, 'demo', { homeDir }).event, 'rolled-back');
+      expectMarketplace('one', one.slot, 'plugins', 'demo-local');
+      assert.deepEqual(readJson(dropin), repaired);
+      assert.deepEqual(readJson(join(two.slot, 'nested', 'plugins', 'plugin.json')), { version: 'two' });
+    });
+    await t.test('changing or removing the ID retires the old descriptor', () => {
+      select(release('three', { marketplace: { path: 'plugins', stableId: 'demo-renamed' } }));
+      assert.equal(applyLedger().event, undefined);
+      const renamed = join(registry, 'demo-renamed.json');
+      assert.equal(existsSync(dropin), false);
+      assert.equal(readJson(renamed).path, outer);
+      assert.equal(readAppliedLedger(root).active[key].dropinPath, renamed);
 
-    setSource(two.stage, 'local-dev');
-    assert.equal((await check()).suites.demo.event, 'updated');
-    expectMarketplace('two', two.slot, 'nested/plugins', null);
-    rollbackSuite(root, 'demo');
-    expectMarketplace('one', one.slot, 'plugins', 'demo-local');
-    assert.deepEqual(readJson(join(two.slot, 'nested', 'plugins', 'plugin.json')), { version: 'two' });
+      select(release('four', { marketplace: { path: 'plugins' } }));
+      assert.equal(applyLedger().event, undefined);
+      assert.equal(existsSync(renamed), false);
+      assert.equal(status(root, { homeDir }).suites.demo.marketplace.dropinPath, undefined);
+      assert.equal(readAppliedLedger(root).active[key].dropinPath, null);
+    });
+  });
 
+  test('marketplace drop-in refuses linked registry directories and entries', async (t) => {
+    const { dir, root, homeDir, registry, outer, linkType, select, release, applyLedger, check } = marketplaceFixture('market-dropin-links');
+    const extensions = dirname(registry);
+    const dropin = join(registry, 'linked.json');
+    const outside = join(dir, 'outside');
+    const target = join(outside, 'linked.json');
+    mkdirSync(outside);
+    writeJson(target, {
+      schemaVersion: 1, id: 'linked', path: join(dir, 'stale'),
+      owner: { installer: 'aperture-switchframe', suiteId: 'demo' }, updatedAt: 'old',
+    });
+    const original = readFileSync(target, 'utf8');
+    select(release('one', { marketplace: { path: 'plugins', stableId: 'linked' } }));
+
+    const fileTarget = process.platform === 'win32' ? outside : target;
+    const fileLinkType = process.platform === 'win32' ? 'junction' : 'file';
+    for (const [label, path, destination, type] of [
+      ['extensions directory', extensions, outside, linkType],
+      ['registry directory', registry, outside, linkType],
+      ['descriptor', dropin, fileTarget, fileLinkType],
+    ]) {
+      await t.test(`marketplace drop-in publication refuses a linked ${label}`, async () => {
+        symlinkSync(destination, path, type);
+        const ledger = applyLedger();
+        assert.equal(ledger.event, 'ledger-error');
+        assert.match(ledger.marketplaceErrors.demo, /symlink/u);
+        if (path === registry) assert.equal((await check()).health.reconcile.phaseErrors.ledger, ledger.reason);
+        assert.equal(status(root, { homeDir }).suites.demo.marketplace.dropinPath, undefined);
+        assert.equal(lstatSync(path).isSymbolicLink(), true);
+        assert.equal(readFileSync(target, 'utf8'), original);
+        unlinkSync(path);
+        if (path !== dropin) mkdirSync(path);
+      });
+    }
+    await t.test('marketplace drop-in retirement refuses a linked descriptor', () => {
+      assert.equal(applyLedger().event, undefined);
+      assert.equal(readJson(dropin).path, outer);
+
+      unlinkSync(dropin);
+      symlinkSync(fileTarget, dropin, fileLinkType);
+      select(release('two', {}, null));
+      const retirement = applyLedger();
+      assert.equal(retirement.event, 'ledger-error');
+      assert.match(retirement.marketplaceErrors.demo, /symlink/u);
+      assert.equal(lstatSync(dropin).isSymbolicLink(), true);
+      assert.equal(readFileSync(target, 'utf8'), original);
+    });
+  });
+
+  test('marketplace drop-in preserves foreign and corrupt files on publication and retirement', () => {
+    const { root, homeDir, registry, outer, setSource, release, select, cfg, applyLedger } = marketplaceFixture('market-dropin-owners');
+    const dropin = join(registry, 'claimed.json');
+    const key = 'demo:marketplace:marketplace';
+    mkdirSync(registry, { recursive: true });
+    const first = release('one', { marketplace: { path: 'plugins', stableId: 'claimed' } });
+    const blockers = [
+      [JSON.stringify({ owner: { installer: 'other', suiteId: 'demo' } }), /not owned/u],
+      [JSON.stringify({ owner: { installer: 'aperture-switchframe', suiteId: 'other' } }), /not owned/u],
+      ['{', /unreadable/u],
+    ];
+    select(first);
+    for (const [bytes, reason] of blockers) {
+      writeFileSync(dropin, bytes);
+      const ledger = applyLedger();
+      assert.equal(ledger.event, 'ledger-error');
+      assert.match(ledger.marketplaceErrors.demo, reason);
+      assert.equal(readFileSync(dropin, 'utf8'), bytes);
+      assert.equal(readAppliedLedger(root).active[key].dropinPath, null);
+    }
+    setSource(null);
+    assert.ok(applyLedger().retired.includes(key));
+    assert.equal(lstatSync(outer, { throwIfNoEntry: false }), undefined);
+    assert.equal(readFileSync(dropin, 'utf8'), '{');
+    unlinkSync(dropin);
+
+    setSource(first.stage);
+    assert.equal(applyLedger().event, undefined);
+    const owned = readFileSync(dropin, 'utf8');
+    select(release('two', { marketplace: { path: 'plugins', stableId: 'replacement' } }));
+    for (const [bytes, reason] of blockers) {
+      writeFileSync(dropin, bytes);
+      const ledger = applyLedger();
+      assert.equal(ledger.event, 'ledger-error');
+      assert.match(ledger.marketplaceErrors.demo, reason);
+      assert.equal(readFileSync(dropin, 'utf8'), bytes);
+      assert.equal(readAppliedLedger(root).active[key].dropinPath, dropin);
+      assert.equal(existsSync(join(registry, 'replacement.json')), false);
+      if (bytes === '{') assert.ok(runGarbageCollection(root, cfg(), { homeDir }).deferred.some(entry => entry.reason === ledger.reason));
+    }
+    writeFileSync(dropin, owned);
+    assert.equal(applyLedger().event, undefined);
+    assert.equal(existsSync(dropin), false);
+    assert.equal(readJson(join(registry, 'replacement.json')).path, outer);
   });
 
   test('marketplace refuses malformed paths, an escaping slot link, and a user directory without changing selection', async () => {
@@ -1710,27 +1859,30 @@ describe('switchframe pure unit contracts', () => {
   });
 
   test('marketplace omission and suite withdrawal retire the link and Class A entry', async () => {
-    const { root, outer, release, setSource, check } = marketplaceFixture('market-retire');
-    const { stage, slot } = release('one', { marketplace: { path: 'plugins' } });
+    const { root, registry, outer, release, select, setSource, applyLedger, check } = marketplaceFixture('market-retire');
+    const installed = release('one', { marketplace: { path: 'plugins', stableId: 'retired' } });
+    const { stage, slot } = installed;
+    const dropin = join(registry, 'retired.json');
     const target = join(slot, 'plugins');
-    setSource(stage);
-    await check();
+    select(installed);
     const key = 'demo:marketplace:marketplace';
-    const reconcileLedger = () => reconcileDesiredStateLedger(root, validateConfig(readJson(join(root, 'config.json'))));
-
+    assert.ok(applyLedger().added.includes(key));
     setSource(null);
-    assert.ok(reconcileLedger().retired.includes(key));
+    assert.ok(applyLedger().retired.includes(key));
     assert.equal(lstatSync(outer, { throwIfNoEntry: false }), undefined);
+    assert.equal(existsSync(dropin), false);
     assert.equal(readAppliedLedger(root).active[key], undefined);
     assert.deepEqual(readJson(join(target, 'plugin.json')), { version: 'one' });
 
     setSource(stage);
-    assert.ok(reconcileLedger().added.includes(key));
+    assert.ok(applyLedger().added.includes(key));
+    assert.equal(readJson(dropin).path, outer);
     setSource(release('empty', {}, null).stage);
     const omitted = await check();
     assert.equal(omitted.suites.demo.event, 'updated');
     assert.equal(status(root).suites.demo.marketplace, null);
     assert.equal(lstatSync(outer, { throwIfNoEntry: false }), undefined);
+    assert.equal(existsSync(dropin), false);
     assert.deepEqual(omitted.ledger.retired, [key]);
     assert.equal(readAppliedLedger(root).active[key], undefined);
 
@@ -1815,12 +1967,11 @@ describe('switchframe pure unit contracts', () => {
     assert.equal(lstatSync(outer, { throwIfNoEntry: false }), undefined);
   });
 
-  test('marketplace cleanup failures survive loadout release, suite release replay, and rollback', async () => {
-    const { dir, root, outer, release, setSource, check } = marketplaceFixture('market-transition');
-    setSource(release('one', { marketplace: { path: 'plugins' } }).stage);
-    await check();
-    unlinkSync(outer);
-    mkdirSync(outer);
+  test('marketplace drop-in failures cross transition boundaries', async (t) => {
+    const { dir, root, homeDir, registry, release, select, applyLedger, check } = marketplaceFixture('market-transition');
+    select(release('one', { marketplace: { path: 'plugins', stableId: 'transition' } }));
+    assert.equal(applyLedger().event, undefined);
+    writeFileSync(join(registry, 'transition.json'), '{}');
 
     const extra = release('extra', { suiteId: 'extra' }, null);
     const tracked = join(dir, 'tracked');
@@ -1835,31 +1986,36 @@ describe('switchframe pure unit contracts', () => {
     };
     writeJson(cfgPath, cfg);
 
-    const { loadout } = await check();
-    assert.equal(loadout.event, 'gated', loadout.reason);
-    const loadoutArgs = { loadout: true, expectedRevision: loadout.revision, dedupeKey: 'loadout-release' };
-    const added = releaseGates(root, loadoutArgs);
-    assert.equal(added.event, 'loadout-released');
-    const failure = added.ledger;
-    assert.equal(failure?.event, 'ledger-error');
-    assert.match(failure.marketplaceErrors.demo, /non-link marketplace path/u);
-    assert.deepEqual(releaseGates(root, loadoutArgs), { ...added, event: 'already-released' });
-
-    const update = release('extra-update', {
-      suiteId: 'extra', gates: [{ id: 'confirm', kind: 'disruptive', title: 'Confirm activation' }],
-    }, null);
-    copyFileSync(join(update.stage, 'suite.json'), join(extra.stage, 'suite.json'));
-    const staged = (await check()).suites.extra;
-    assert.equal(staged.event, 'gated', staged.reason);
-    const suiteArgs = { suiteId: 'extra', expectedRevision: staged.stagedRevision, dedupeKey: 'suite-release' };
-    const released = releaseGates(root, suiteArgs);
-    assert.equal(released.releasedSuites.extra.event, 'released-and-activated');
-    assert.deepEqual(released.ledger, failure);
-    assert.deepEqual(releaseGates(root, suiteArgs), { ...released, event: 'already-released' });
-
-    const rolledBack = rollbackSuite(root, 'extra');
-    assert.equal(rolledBack.event, 'rolled-back');
-    assert.deepEqual(rolledBack.ledger, failure);
+    let failure;
+    await t.test('loadout release and replay surface the marketplace drop-in error', async () => {
+      const { loadout } = await check();
+      assert.equal(loadout.event, 'gated', loadout.reason);
+      const loadoutArgs = { loadout: true, expectedRevision: loadout.revision, dedupeKey: 'loadout-release', homeDir };
+      const added = releaseGates(root, loadoutArgs);
+      assert.equal(added.event, 'loadout-released');
+      failure = added.ledger;
+      assert.equal(failure?.event, 'ledger-error');
+      assert.match(failure.marketplaceErrors.demo, /not owned/u);
+      assert.deepEqual(releaseGates(root, loadoutArgs), { ...added, event: 'already-released' });
+    });
+    await t.test('suite release and replay surface the marketplace drop-in error', async () => {
+      const update = release('extra-update', {
+        suiteId: 'extra', gates: [{ id: 'confirm', kind: 'disruptive', title: 'Confirm activation' }],
+      }, null);
+      copyFileSync(join(update.stage, 'suite.json'), join(extra.stage, 'suite.json'));
+      const staged = (await check()).suites.extra;
+      assert.equal(staged.event, 'gated', staged.reason);
+      const suiteArgs = { suiteId: 'extra', expectedRevision: staged.stagedRevision, dedupeKey: 'suite-release', homeDir };
+      const released = releaseGates(root, suiteArgs);
+      assert.equal(released.releasedSuites.extra.event, 'released-and-activated');
+      assert.deepEqual(released.ledger, failure);
+      assert.deepEqual(releaseGates(root, suiteArgs), { ...released, event: 'already-released' });
+    });
+    await t.test('rollback surfaces the marketplace drop-in error', () => {
+      const rolledBack = rollbackSuite(root, 'extra', { homeDir });
+      assert.equal(rolledBack.event, 'rolled-back');
+      assert.deepEqual(rolledBack.ledger, failure);
+    });
   });
 
   test('reconcile refreshes outer dispatch.mjs, prunes removed per-suite command stubs, and GC sweeps bin/ orphan temps', async () => {
