@@ -18,7 +18,7 @@ import {
   suggestDefaultMachineId, sweepSupersededServicePeers, syncSharedPeerBin, uninstall, validateConfig,
 } from './manager.mjs';
 import {
-  launchdLabel, launchdPlistPath, queryLaunchdAgent, querySystemdUserService,
+  ensureSystemdUserKillMode, launchdLabel, launchdPlistPath, queryLaunchdAgent, querySystemdUserService,
   registerLaunchdAgent, registerSystemdUserService, renderLaunchdPlist, renderSystemdUserService,
   renderSystemdUserTimer, resolveSyncRoot, systemdUnitBase, triggerLaunchdAgent,
   triggerSystemdUserService, unregisterLaunchdAgent, unregisterSystemdUserService,
@@ -928,8 +928,23 @@ describe('switchframe pure unit contracts', () => {
     assert.ok(scCalls.some(a => a.includes('disable') && a.some(x => x.endsWith('.timer'))), 'Must disable obsolete timer when registering supervisor');
     const qLin = querySystemdUserService('SfLinuxTest', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
     assert.equal(qLin.active, true);
+    assert.equal(qLin.killMode, 'process');
     assert.equal(triggerSystemdUserService('SfLinuxTest', { runner: mockSystemctl }).ok, true);
     assert.ok(scCalls.some(a => a.includes('--no-block')), 'systemd restart trigger must pass --no-block to avoid self-deadlock');
+
+    // Legacy systemd unit missing KillMode=process is detected as control-group and self-healed idempotently.
+    writeFileSync(regLin.servicePath, '[Unit]\nDescription=Legacy\n\n[Service]\nType=simple\nExecStart=/usr/bin/node /tmp/dispatch.mjs supervisor\nRestart=always\n');
+    const qLegacy = querySystemdUserService('SfLinuxTest', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
+    assert.equal(qLegacy.killMode, 'control-group');
+    const healed = ensureSystemdUserKillMode('SfLinuxTest', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
+    assert.equal(healed.ok, true);
+    assert.equal(healed.changed, true);
+    assert.equal(healed.killMode, 'process');
+    assert.match(readFileSync(regLin.servicePath, 'utf8'), /^KillMode=process$/mu);
+    const healedAgain = ensureSystemdUserKillMode('SfLinuxTest', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
+    assert.equal(healedAgain.ok, true);
+    assert.equal(healedAgain.changed, false);
+
     const unLin = unregisterSystemdUserService('SfLinuxTest', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
     assert.equal(unLin.removed, true);
     assert.equal(existsSync(regLin.servicePath), false);

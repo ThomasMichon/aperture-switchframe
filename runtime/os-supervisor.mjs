@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { buildMinimalEnv, normalizeLocalPath, replaceFile } from './store.mjs';
@@ -435,6 +435,70 @@ export function unregisterSystemdUserService(taskName, {
   return { removed: existed, backend: 'systemd-user', unit: serviceName, servicePath };
 }
 
+const VALID_KILL_MODES = new Set(['control-group', 'process', 'mixed', 'none']);
+
+function readKillModeFromUnitFile(unitPath) {
+  if (!existsSync(unitPath)) return null;
+  try {
+    const text = readFileSync(unitPath, 'utf8');
+    const m = /^KillMode\s*=\s*(\S+)/mu.exec(text);
+    if (m && VALID_KILL_MODES.has(m[1])) return m[1];
+    return /^\[Service\]/mu.test(text) ? 'control-group' : null;
+  } catch {
+    return null;
+  }
+}
+
+export function ensureSystemdUserKillMode(taskName, {
+  homeDir = homedir(),
+  xdgConfigHome = process.env.XDG_CONFIG_HOME,
+  runner = null,
+} = {}) {
+  const unitDir = systemdUserDir(homeDir, xdgConfigHome);
+  const serviceName = `${systemdUnitBase(taskName)}.service`;
+  const servicePath = join(unitDir, serviceName);
+  if (!existsSync(servicePath)) {
+    return { ok: true, changed: false, reason: 'unit-missing', unit: serviceName, servicePath };
+  }
+  const st = lstatSync(servicePath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { ok: false, changed: false, reason: 'non-regular-unit', unit: serviceName, servicePath };
+  }
+  const raw = readFileSync(servicePath, 'utf8');
+  if (!/^\[Service\]\r?$/mu.test(raw)) {
+    return { ok: false, changed: false, reason: 'missing-service-section', unit: serviceName, servicePath };
+  }
+  if (/^KillMode\s*=\s*process\s*$/mu.test(raw)) {
+    return { ok: true, changed: false, killMode: 'process', unit: serviceName, servicePath };
+  }
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const updated = /^KillMode\s*=/mu.test(raw)
+    ? raw.replace(/^KillMode\s*=.*$/mu, 'KillMode=process')
+    : raw.replace(/^(\[Service\]\r?\n)/mu, `$1KillMode=process${eol}`);
+  if (updated === raw) {
+    return { ok: true, changed: false, killMode: readKillModeFromUnitFile(servicePath), unit: serviceName, servicePath };
+  }
+  replaceFile(servicePath, Buffer.from(updated, 'utf8'));
+  const exec = runner || ((cmd, args) => spawnSync(cmd, args, {
+    env: buildMinimalEnv(),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    shell: false,
+    encoding: 'utf8',
+    timeout: 15_000,
+  }));
+  const reload = exec('systemctl', ['--user', 'daemon-reload']);
+  const reloaded = !reload.error && reload.status === 0;
+  return {
+    ok: reloaded,
+    changed: true,
+    reloaded,
+    killMode: 'process',
+    unit: serviceName,
+    servicePath,
+    ...(reloaded ? {} : { error: (reload.stderr || reload.stdout || reload.error?.message || 'daemon-reload failed').trim() }),
+  };
+}
+
 export function querySystemdUserService(taskName, {
   taskMode = 'supervisor',
   homeDir = homedir(),
@@ -455,6 +519,12 @@ export function querySystemdUserService(taskName, {
   const r = exec('systemctl', ['--user', 'is-active', unit]);
   const state = (r.stdout || '').trim() || null;
   const active = !r.error && r.status === 0 && state === 'active';
+  let killMode = null;
+  if (taskMode === 'supervisor' && (active || existsSync(unitPath))) {
+    const km = exec('systemctl', ['--user', 'show', '-p', 'KillMode', '--value', unit]);
+    const liveKm = !km.error && km.status === 0 ? (km.stdout || '').trim() : '';
+    killMode = VALID_KILL_MODES.has(liveKm) ? liveKm : readKillModeFromUnitFile(unitPath);
+  }
   return {
     checked: true,
     backend: 'systemd-user',
@@ -463,6 +533,7 @@ export function querySystemdUserService(taskName, {
     registered: active || existsSync(unitPath),
     active,
     state: state || (existsSync(unitPath) ? 'unit-present' : null),
+    ...(killMode !== null ? { killMode } : {}),
   };
 }
 

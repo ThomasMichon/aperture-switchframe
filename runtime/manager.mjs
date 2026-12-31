@@ -31,7 +31,7 @@ import {
   findHostExecutable, linkSlotEnvironments, provisionSuiteEnvironments, resolveAppLaunch, runGarbageCollection,
 } from './suite-app.mjs';
 import {
-  queryLaunchdAgent, querySystemdUserService, registerLaunchdAgent, registerSystemdUserService,
+  ensureSystemdUserKillMode, queryLaunchdAgent, querySystemdUserService, registerLaunchdAgent, registerSystemdUserService,
   resolveSyncRoot, triggerLaunchdAgent, triggerSystemdUserService,
   unregisterLaunchdAgent, unregisterSystemdUserService,
 } from './os-supervisor.mjs';
@@ -2216,6 +2216,11 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
       peerBinResult = { ok: false, error: err.message, ...(Object.keys(stubErrors).length > 0 ? { stubErrors } : {}) };
     }
 
+    // Step 2.6b: Ensure Linux systemd --user Supervisor units preserve detached peers/container network helpers across restarts.
+    if (process.platform === 'linux' && cfg.taskMode === 'supervisor' && cfg.taskName) {
+      try { ensureSystemdUserKillMode(cfg.taskName, { homeDir }); } catch { /* Best-effort unit self-heal. */ }
+    }
+
     // Step 2.7: Reconcile level-triggered Desired-State Ledger (`applied-ledger.json`).
     let ledgerResult = null;
     try {
@@ -3137,6 +3142,15 @@ export async function doctor(rootInput) {
     taskInfo = queryLaunchdAgent(cfg.taskName);
   } else if (process.platform === 'linux') {
     taskInfo = querySystemdUserService(cfg.taskName, { taskMode: cfg.taskMode });
+    if (cfg.taskMode === 'supervisor' && taskInfo.registered && taskInfo.killMode && taskInfo.killMode !== 'process') {
+      findings.push({
+        severity: 'warning',
+        code: 'systemd-killmode-not-process',
+        unit: taskInfo.name,
+        killMode: taskInfo.killMode,
+        hint: 'Set KillMode=process under [Service] and run systemctl --user daemon-reload so Supervisor restarts never kill detached suite peers or container network helpers.',
+      });
+    }
   }
 
   const cachePaths = resolveCachePaths(root, cfg);
