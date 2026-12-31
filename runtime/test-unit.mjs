@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { copyFileSync, cpSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -1638,11 +1638,12 @@ describe('switchframe pure unit contracts', () => {
       if (process.platform !== 'win32') assert.equal(lstatSync(dropin).mode & 0o777, 0o600);
       let cliStatus;
       t.mock.method(console, 'log', text => { cliStatus = JSON.parse(text); });
-      const previousHome = process.env.HOME;
-      process.env.HOME = homeDir;
+      const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
+      const previousHome = process.env[homeKey];
+      process.env[homeKey] = homeDir;
       try { await cliMain(['status', '--json', '--root', root]); }
       finally {
-        if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+        if (previousHome === undefined) delete process.env[homeKey]; else process.env[homeKey] = previousHome;
       }
       assert.deepEqual(cliStatus.suites.demo.marketplace, {
         path: outer, stableId: 'demo-local', target: realpathSync(join(one.slot, 'plugins')), dropinPath: dropin,
@@ -1704,12 +1705,13 @@ describe('switchframe pure unit contracts', () => {
     const bDescriptor = { ...aDescriptor, path: b.outer };
     writeJson(dropin, bDescriptor);
     assert.equal(checkB().event, undefined);
+    const bPublished = readFileSync(dropin, 'utf8');
     assert.match(a.applyLedger().marketplaceErrors.demo, /another installation/u);
     a.setSource(null);
     const retirement = a.applyLedger();
     assert.equal(retirement.event, undefined);
     assert.ok(retirement.retired.includes('demo:marketplace:marketplace'));
-    assert.deepEqual(readJson(dropin), bDescriptor);
+    assert.equal(readFileSync(dropin, 'utf8'), bPublished);
     assert.equal(status(b.root, { homeDir: a.homeDir }).suites.demo.marketplace.dropinPath, dropin);
 
     writeJson(dropin, { ...bDescriptor, path: `${b.suiteDir}${sep}.${sep}marketplace` });
@@ -1722,7 +1724,8 @@ describe('switchframe pure unit contracts', () => {
     const { dir, root, homeDir, registry, release, select, cfg } = marketplaceFixture('market-os-home');
     const alternate = join(dir, 'agent-home');
     mkdirSync(alternate);
-    const env = { HOME: homeDir, USERPROFILE: homeDir, AGENT_HOME: alternate };
+    const windows = process.platform === 'win32';
+    const env = { HOME: windows ? alternate : homeDir, USERPROFILE: windows ? homeDir : alternate, AGENT_HOME: alternate };
     const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
     try {
       Object.assign(process.env, env);
@@ -1735,6 +1738,7 @@ describe('switchframe pure unit contracts', () => {
       const childEnv = buildMinimalEnv();
       assert.equal(childEnv.AGENT_HOME, undefined);
       delete process.env.AGENT_HOME;
+      if (windows) delete process.env.HOME;
       select(release('two', { marketplace: { path: 'plugins', stableId: 'replacement' } }));
       assert.equal(reconcileDesiredStateLedger(root, cfg()).event, undefined);
       assert.equal(existsSync(original), false);
@@ -1746,11 +1750,41 @@ describe('switchframe pure unit contracts', () => {
     }
   });
 
-  test('destructive uninstall preserves the marketplace ledger on failure and cleans up on retry', (t) => {
-    const { root, homeDir, registry, suiteDir, release, select, applyLedger } = marketplaceFixture('market-uninstall');
-    select(release('one', { marketplace: { path: 'plugins', stableId: 'uninstall' } }));
+  function interruptMarketplaceLedgerCommit(t, fixture, descriptor) {
+    const atomicRename = fs.renameSync;
+    const ledgerFile = appliedLedgerPath(fixture.root);
+    const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === ledgerFile && existsSync(descriptor)) throw new Error('injected final ledger commit failure');
+      return atomicRename(from, to);
+    });
+    syncBuiltinESMExports();
+    try { assert.throws(fixture.applyLedger, /injected final ledger commit failure/u); }
+    finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(readJson(descriptor).path, fixture.outer);
+  }
+
+  test('marketplace withdrawal retires a descriptor after the final ledger commit fails', (t) => {
+    const fixture = marketplaceFixture('market-interrupted');
+    const { registry, root, release, select, setSource, applyLedger } = fixture;
+    const descriptor = join(registry, 'interrupted.json');
+    select(release('one', { marketplace: { path: 'plugins', stableId: 'interrupted' } }));
+    interruptMarketplaceLedgerCommit(t, fixture, descriptor);
+    assert.equal(readAppliedLedger(root).active['demo:marketplace:marketplace'], undefined);
+    setSource(null);
     assert.equal(applyLedger().event, undefined);
+    assert.equal(existsSync(descriptor), false);
+    assert.equal(lstatSync(fixture.outer, { throwIfNoEntry: false }), undefined);
+  });
+
+  test('destructive uninstall preserves the marketplace ledger on failure and cleans up on retry', (t) => {
+    const fixture = marketplaceFixture('market-uninstall');
+    const { root, homeDir, registry, suiteDir, release, select } = fixture;
+    select(release('one', { marketplace: { path: 'plugins', stableId: 'uninstall' } }));
     const descriptor = join(registry, 'uninstall.json');
+    interruptMarketplaceLedgerCommit(t, fixture, descriptor);
     const owned = readFileSync(descriptor, 'utf8');
     const ledgerFile = appliedLedgerPath(root);
     const ledger = readFileSync(ledgerFile, 'utf8');
@@ -1778,6 +1812,37 @@ describe('switchframe pure unit contracts', () => {
     } finally {
       mock.mock.restore();
       syncBuiltinESMExports();
+    }
+  });
+
+  test('marketplace ledger tracks a relocated link when the descriptor operation fails', async (t) => {
+    for (const [operation, nextId] of [['publication', 'old-id'], ['retirement', 'new-id']]) {
+      await t.test(`marketplace relocation survives a descriptor ${operation} failure`, () => {
+        const old = marketplaceFixture(`market-move-old-${operation}`);
+        const next = marketplaceFixture(`market-move-new-${operation}`);
+        old.select(old.release('one', { marketplace: { path: 'plugins', stableId: 'old-id' } }));
+        const selected = next.release('two', { marketplace: { path: 'plugins', stableId: nextId } });
+        next.select(selected);
+        assert.equal(old.applyLedger().event, undefined);
+        const dropin = join(old.registry, 'old-id.json');
+        const owned = readFileSync(dropin, 'utf8');
+        writeFileSync(dropin, '{}');
+        writeJson(join(old.root, 'config.json'), next.cfg());
+
+        assert.equal(old.applyLedger().event, 'ledger-error');
+        assert.equal(realpathSync(next.outer), realpathSync(join(selected.slot, 'plugins')));
+        const ledger = readAppliedLedger(old.root);
+        assert.equal(ledger.active['demo:marketplace:marketplace'].suiteDir, next.suiteDir);
+        assert.ok(Object.values(ledger.orphaned).some(item => item.suiteDir === old.suiteDir && item.dropinPath === dropin));
+
+        old.setSource(null);
+        assert.equal(old.applyLedger().event, 'ledger-error');
+        assert.equal(lstatSync(next.outer, { throwIfNoEntry: false }), undefined);
+        writeFileSync(dropin, owned);
+        assert.equal(old.applyLedger().event, undefined);
+        assert.equal(existsSync(dropin), false);
+        assert.ok(!Object.values(readAppliedLedger(old.root).orphaned).some(item => item.kind === 'marketplace'));
+      });
     }
   });
 
@@ -1866,7 +1931,7 @@ describe('switchframe pure unit contracts', () => {
       assert.equal(ledger.event, 'ledger-error');
       assert.match(ledger.marketplaceErrors.demo, reason);
       assert.equal(readFileSync(dropin, 'utf8'), bytes);
-      assert.equal(readAppliedLedger(root).active[key].dropinPath, dropin);
+      assert.ok(Object.values(readAppliedLedger(root).orphaned).some(item => item.dropinPath === dropin));
       assert.equal(existsSync(join(registry, 'replacement.json')), false);
       if (bytes === '{') assert.ok(runGarbageCollection(root, cfg(), { homeDir }).deferred.some(entry => entry.reason === ledger.reason));
     }

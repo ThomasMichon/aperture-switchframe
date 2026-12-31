@@ -1760,7 +1760,9 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
           ];
           const handoff = spawnSync(process.execPath, handoffArgs, {
             cwd: root,
-            env: homeDir === undefined ? cleanEnv : { ...cleanEnv, HOME: normalizeLocalPath(homeDir) },
+            env: homeDir === undefined ? cleanEnv : {
+              ...cleanEnv, [process.platform === 'win32' ? 'USERPROFILE' : 'HOME']: normalizeLocalPath(homeDir),
+            },
             stdio: attended ? ['inherit', 'pipe', 'inherit'] : 'pipe',
             windowsHide: !attended,
             shell: false,

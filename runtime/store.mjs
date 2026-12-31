@@ -410,7 +410,7 @@ function marketplaceDropinPath(stableId, homeDir) {
   if (!isMarketplaceStableId(stableId)) {
     throw new Error('Invalid marketplace drop-in stable ID');
   }
-  const home = homeDir ?? (process.env.HOME || process.env.USERPROFILE || homedir());
+  const home = homeDir ?? homedir();
   return join(normalizeLocalPath(home), '.copilot-extensions', 'local-marketplaces.d', `${stableId}.json`);
 }
 
@@ -457,7 +457,9 @@ function readOwnedDropin(path, stableId, suiteId) {
   return { record, mode: st.mode };
 }
 
-function syncMarketplaceDropin(path, stableId, suiteId, { projectedPath, nowIso, retire = false, previousPath = projectedPath }) {
+function syncMarketplaceDropin(path, stableId, suiteId, {
+  projectedPath, nowIso, retire = false, previousPaths = [], recordOwnership,
+}) {
   if (!checkDropinDirectories(path, !retire)) return;
   // Different Switchframe roots still share this registry, so lock per ID, not per install root.
   withSingleFlightLockSync(join(dirname(path), `.${MARKETPLACE_INSTALLER}-${stableId}.lock`), () => {
@@ -469,17 +471,21 @@ function syncMarketplaceDropin(path, stableId, suiteId, { projectedPath, nowIso,
       if (sameProjection) unlinkSync(path);
       return;
     }
-    if (record && !sameProjection && normPathKey(record.path) !== normPathKey(previousPath)) {
+    if (record && !sameProjection && !previousPaths.includes(normPathKey(record.path))) {
       throw new Error(`Refusing marketplace drop-in ${path}: it points to another installation at ${record.path}`);
     }
     const mode = process.platform === 'win32' ? undefined : 0o600;
     if (record?.path === projectedPath && typeof record.updatedAt === 'string'
-      && (mode === undefined || (existing.mode & 0o7777) === mode)) return;
+      && (mode === undefined || (existing.mode & 0o7777) === mode)) {
+      recordOwnership();
+      return;
+    }
     const bytes = Buffer.from(`${JSON.stringify({
       ...record, schemaVersion: 1, id: stableId, path: projectedPath,
       owner: { ...record?.owner, installer: MARKETPLACE_INSTALLER, suiteId }, updatedAt: nowIso,
     }, null, 2)}\n`, 'utf8');
     if (bytes.length > FILE_LIMIT) throw new Error(`Marketplace drop-in exceeds the file size limit: ${path}`);
+    recordOwnership();
     replaceFile(path, bytes, { mode });
   }, { timeoutMs: 250 });
 }
@@ -1844,6 +1850,12 @@ function isOwnedMarketplace(item) {
     && item.ownershipMode === 'managed' && typeof item.suiteDir === 'string' && isAbsolute(item.suiteDir);
 }
 
+function marketplaceLocationKey(item) {
+  return `${resourceKey(item.suiteId, 'marketplace', 'marketplace')}@${specHashOf([
+    normPathKey(item.suiteDir), item.dropinPath ? normPathKey(item.dropinPath) : null,
+  ])}`;
+}
+
 function retireMarketplaceDropin(item, homeDir) {
   const path = marketplaceDropinPath(item.dropinStableId, homeDir);
   if (!isAbsolute(item.dropinPath) || normPathKey(item.dropinPath) !== normPathKey(path)) {
@@ -2038,15 +2050,18 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
   const retired = [];
   const orphaned = [];
   const marketplaceErrors = {};
+  const reportMarketplaceError = (suiteId, err) => {
+    marketplaceErrors[suiteId] = [marketplaceErrors[suiteId], err.message].filter(Boolean).join('; ');
+  };
 
   for (const [suiteId, { suiteDir, snap }] of marketplaces) {
     let spec;
     try {
       spec = resolveSuiteMarketplace(snap.slotDir, snap.marketplace);
-      syncMarketplaceLink(suiteDir, spec.target);
       const k = resourceKey(suiteId, 'marketplace', 'marketplace');
       const dropinStableId = spec.stableId;
       const dropinPath = dropinStableId ? marketplaceDropinPath(dropinStableId, homeDir) : null;
+      syncMarketplaceLink(suiteDir, spec.target);
       desired[k] = {
         key: k, suiteId, kind: 'marketplace', id: 'marketplace', retentionClass: 'A',
         ownershipMode: 'managed', suiteDir, revision: snap.revision, spec,
@@ -2062,51 +2077,81 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
     }
   }
 
-  // Retire old locations before publishing replacements so failed cleanup keeps the old ledger record.
+  const previousMarketplaces = [...Object.entries(prev.orphaned), ...Object.entries(prev.active)]
+    .filter(([, item]) => isOwnedMarketplace(item));
+  const projectionFailures = new Set(Object.keys(marketplaceErrors));
+  const pendingPublication = new Map();
+  const blockedPublication = new Set();
+  const failedRetirements = new Set();
+  const projectedLocation = item => normPathKey(join(item.suiteDir, 'marketplace'));
   const projectedRoots = new Set(Object.values(desired).filter(isOwnedMarketplace).map(item => normPathKey(item.suiteDir)));
-  for (const [k, item] of Object.entries({ ...prev.orphaned, ...prev.active })) {
-    if (!isOwnedMarketplace(item) || unreadableSuites.has(item.suiteId) || Object.hasOwn(marketplaceErrors, item.suiteId)) continue;
-    const next = desired[k];
+  for (const [k, item] of previousMarketplaces) {
+    if (unreadableSuites.has(item.suiteId) || projectionFailures.has(item.suiteId)) continue;
+    const suiteKey = resourceKey(item.suiteId, 'marketplace', 'marketplace');
+    const next = desired[suiteKey];
+    const sameDropin = item.dropinPath && next?.dropinPath && normPathKey(item.dropinPath) === normPathKey(next.dropinPath);
     try {
-      if (next?.suiteDir !== item.suiteDir && !projectedRoots.has(normPathKey(item.suiteDir))) {
+      if (!projectedRoots.has(normPathKey(item.suiteDir))) {
         syncMarketplaceLink(item.suiteDir, null);
       }
-      if (item.dropinPath && (!next?.dropinPath || normPathKey(item.dropinPath) !== normPathKey(next.dropinPath))) {
-        retireMarketplaceDropin(item, homeDir);
+      if (sameDropin) {
+        const pending = pendingPublication.get(suiteKey) ?? [];
+        pending.push([k, item]);
+        pendingPublication.set(suiteKey, pending);
+        continue;
       }
-      if (!next) {
-        delete nextOrphaned[k];
-        retired.push(k);
-      }
+      if (item.dropinPath) retireMarketplaceDropin(item, homeDir);
+      delete nextOrphaned[k];
+      if (!next) retired.push(k);
     } catch (err) {
-      marketplaceErrors[item.suiteId] = err.message;
-      delete desired[k];
+      reportMarketplaceError(item.suiteId, err);
+      if (next) {
+        blockedPublication.add(suiteKey);
+        const oldKey = marketplaceLocationKey(item);
+        nextOrphaned[oldKey] = { ...item, key: oldKey };
+        if (k !== oldKey) delete nextOrphaned[k];
+      } else failedRetirements.add(k);
     }
   }
 
+  // Keep the previous ledger intact until the final commit, adding only locations about to be published.
+  let publicationIntents = { ...prev.orphaned };
   for (const [k, item] of Object.entries(desired)) {
     const existedActive = prev.active[k];
     const existedOrphan = nextOrphaned[k];
     if (isOwnedMarketplace(item) && item.dropinPath) {
-      const prevItem = existedActive ?? existedOrphan;
-      const previousPath = prevItem?.dropinPath && normPathKey(prevItem.dropinPath) === normPathKey(item.dropinPath)
-        ? resolve(prevItem.suiteDir, 'marketplace') : undefined;
-      try {
-        syncMarketplaceDropin(item.dropinPath, item.dropinStableId, item.suiteId, {
-          projectedPath: resolve(item.suiteDir, 'marketplace'), nowIso, previousPath,
-        });
-      } catch (err) {
-        marketplaceErrors[item.suiteId] = err.message;
-        if (previousPath && normPathKey(prevItem.suiteDir) !== normPathKey(item.suiteDir)) {
-          delete desired[k];
-          continue;
+      const previous = pendingPublication.get(k) ?? [];
+      const previousPaths = previous.map(([, record]) => projectedLocation(record));
+      const alreadyRecorded = previousPaths.includes(projectedLocation(item));
+      let published = false;
+      if (!blockedPublication.has(k)) {
+        try {
+          syncMarketplaceDropin(item.dropinPath, item.dropinStableId, item.suiteId, {
+            projectedPath: resolve(item.suiteDir, 'marketplace'), nowIso, previousPaths,
+            recordOwnership: () => {
+              if (alreadyRecorded) return;
+              const intentKey = marketplaceLocationKey(item);
+              const intents = { ...publicationIntents, [intentKey]: { ...item, key: intentKey } };
+              writeAppliedLedger(root, prev, { orphaned: intents });
+              publicationIntents = intents;
+            },
+          });
+          published = true;
+        } catch (err) {
+          reportMarketplaceError(item.suiteId, err);
         }
-        // The link is already applied. Keep its ownership, but do not claim a new descriptor that failed to publish.
-        if (!previousPath) {
-          item.dropinStableId = null;
-          item.dropinPath = null;
-          item.specHash = specHashOf(item.spec);
+      }
+      for (const [oldKey, old] of previous) {
+        if (oldKey !== k) delete nextOrphaned[oldKey];
+        if (!published && projectedLocation(old) !== projectedLocation(item)) {
+          const retainedKey = marketplaceLocationKey(old);
+          nextOrphaned[retainedKey] = { ...old, key: retainedKey };
         }
+      }
+      if (!published && !alreadyRecorded) {
+        item.dropinStableId = null;
+        item.dropinPath = null;
+        item.specHash = specHashOf(item.spec);
       }
     }
 
@@ -2156,7 +2201,8 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
         firstSeenAt: existedOrphan?.firstSeenAt || nowIso,
         lastSeenAt: nowIso,
       });
-    } else if (existedActive.specHash !== item.specHash || existedActive.revision !== item.revision) {
+    } else if (existedActive.specHash !== item.specHash || existedActive.revision !== item.revision
+      || (isOwnedMarketplace(item) && normPathKey(existedActive.suiteDir) !== normPathKey(item.suiteDir))) {
       updated.push(k);
       nextActive[k] = deepMergePreservingUnknown(existedActive, {
         ...item,
@@ -2179,7 +2225,7 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
       continue;
     }
     if (isOwnedMarketplace(prevItem)) {
-      if (Object.hasOwn(marketplaceErrors, prevItem.suiteId)) nextActive[k] = prevItem;
+      if (projectionFailures.has(prevItem.suiteId) || failedRetirements.has(k)) nextActive[k] = prevItem;
       continue;
     }
     const explicitRet = declaredRetirements[k] || null;
