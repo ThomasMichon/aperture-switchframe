@@ -962,6 +962,31 @@ export function decodeSuiteResourcesAndRetirements(suite) {
   return { resources, retirements };
 }
 
+export function normalizeJobOnSlotChange(raw, appId = 'job') {
+  if (raw === undefined || raw === null || raw === false) return false;
+  if (raw === true || raw === 'self') return 'self';
+  if (raw === 'any') return 'any';
+  if (Array.isArray(raw)) {
+    const out = [];
+    for (const entry of raw) {
+      if (typeof entry !== 'string' || !SAFE_ID_RE.test(entry)) {
+        throw new Error(`Invalid suite ID "${entry}" in job.onSlotChange for app ${appId}`);
+      }
+      if (!out.includes(entry)) out.push(entry);
+    }
+    return out.length > 0 ? out : false;
+  }
+  throw new Error(`Invalid job.onSlotChange for app ${appId}: expected boolean, "self", "any", or array of suite IDs`);
+}
+
+export function jobMatchesSlotChange(onSlotChange, jobSuiteId, changedSuiteId) {
+  if (!onSlotChange || !changedSuiteId) return false;
+  if (onSlotChange === 'any') return true;
+  if (onSlotChange === true || onSlotChange === 'self') return jobSuiteId === changedSuiteId;
+  if (Array.isArray(onSlotChange)) return onSlotChange.includes(changedSuiteId);
+  return false;
+}
+
 export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentPlatform()) {
   const suite = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(suiteBytes));
   if (!suite || typeof suite !== 'object' || Array.isArray(suite) || suite.schemaVersion !== 1) {
@@ -1080,6 +1105,7 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
       intervalSec: Number.isSafeInteger(app.job?.intervalSec) && app.job.intervalSec >= 5 ? app.job.intervalSec : 300,
       overlap: app.job?.overlap === 'queue' ? 'queue' : 'skip',
       timeoutSec: Number.isSafeInteger(app.job?.timeoutSec) ? app.job.timeoutSec : 60,
+      onSlotChange: normalizeJobOnSlotChange(app.job?.onSlotChange, app.id),
     } : null;
     apps.push({
       id: app.id,

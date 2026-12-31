@@ -305,9 +305,25 @@ export async function main(argv, context = {}) {
 
   if (command === 'service') {
     const [sub, target] = rest;
-    if (!sub) throw new Error('Usage: service <ping|status|reload-config|restart|stop|gc|shutdown> [suite/app]');
+    if (!sub) throw new Error('Usage: service <ping|status|reload-config|reconcile|restart|stop|gc|shutdown> [suite/app]');
     if (sub === 'ping' || sub === 'status' || sub === 'reload-config' || sub === 'gc' || sub === 'shutdown') {
       console.log(JSON.stringify(await sendSupervisorCommand(root, { cmd: sub })));
+      return;
+    }
+    if (sub === 'reconcile') {
+      let suiteId = null;
+      if (flags.suite !== undefined) {
+        if (typeof flags.suite !== 'string' || !flags.suite.trim()) {
+          throw new Error('Flag --suite requires a non-empty suite ID');
+        }
+        suiteId = flags.suite.trim();
+      }
+      console.log(JSON.stringify(await sendSupervisorCommand(root, {
+        cmd: 'reconcile',
+        ...(suiteId !== null ? { suiteId } : {}),
+        ...(flags['local-only'] ? { localOnly: true } : {}),
+        ...(typeof flags.reason === 'string' && flags.reason.trim() ? { reason: flags.reason.trim() } : {}),
+      })));
       return;
     }
     if (sub === 'restart' || sub === 'stop') {

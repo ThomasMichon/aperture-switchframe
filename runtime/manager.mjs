@@ -18,6 +18,7 @@ import {
   checkMarketplaceDestination, currentPlatform,
   decodeCatalog, decodeFootprint, decodeLocalOverrides, decodeSuiteManifest, decodeTrackedLoadout,
   defaultRoot, defaultSuiteInstallRoot, digest, ensureDir, inspectSuiteMarketplace, installImmutableSlot, isProcessAlive,
+  jobMatchesSlotChange,
   loadoutDir, loadoutPointerPath, localOverridesPath, mergeVersionedState, normalizeLocalPath, publishEffectiveLoadout,
   readAppliedLedger, readEffectiveLoadout, readInstalledSuiteSlot, readJson, readRegular, readVersionedState,
   reconcileDesiredStateLedger, replaceFile,
@@ -3749,6 +3750,106 @@ export function sweepSupersededServicePeers(suiteDir, {
   return result;
 }
 
+export function createJobDispatchCoordinator({
+  runOnce,
+  retryDelayMs = 500,
+  maxRetries = 5,
+  scheduleImmediate = fn => setImmediate(fn),
+  scheduleTimeout = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; },
+  clearScheduledTimeout = t => clearTimeout(t),
+} = {}) {
+  const running = new Set();
+  const pending = new Map();
+  const retryTimers = new Map();
+  const handoffPending = new Set();
+
+  const cancel = key => {
+    const t = retryTimers.get(key);
+    if (t) {
+      clearScheduledTimeout(t);
+      retryTimers.delete(key);
+      running.delete(key);
+    }
+    if (handoffPending.has(key)) {
+      handoffPending.delete(key);
+      running.delete(key);
+    }
+    pending.delete(key);
+  };
+
+  const trigger = async (key, triggerInfo = null, { overlapMode = 'skip', attempt = 0, reserved = false } = {}) => {
+    if (!reserved && running.has(key)) {
+      if (triggerInfo?.trigger === 'slot-change') {
+        pending.set(key, triggerInfo);
+      } else if (overlapMode === 'queue' && !pending.has(key)) {
+        pending.set(key, { trigger: 'interval' });
+      }
+      return { status: 'coalesced' };
+    }
+    running.add(key);
+    let outcome = { launched: false, retryable: false };
+    try {
+      outcome = (await runOnce(key, triggerInfo, attempt)) || { launched: false, retryable: false };
+    } catch {
+      outcome = { launched: false, retryable: triggerInfo?.trigger === 'slot-change' };
+    }
+    const release = () => {
+      if (pending.has(key)) {
+        handoffPending.add(key);
+        scheduleImmediate(() => {
+          if (!handoffPending.has(key)) return;
+          handoffPending.delete(key);
+          const queued = pending.get(key);
+          pending.delete(key);
+          if (!queued) { running.delete(key); return; }
+          void trigger(key, queued, { overlapMode, attempt: 0, reserved: true });
+        });
+        return;
+      }
+      if (!outcome.launched && outcome.retryable && triggerInfo?.trigger === 'slot-change' && attempt < maxRetries) {
+        const nextAttempt = attempt + 1;
+        if (retryTimers.has(key)) clearScheduledTimeout(retryTimers.get(key));
+        const t = scheduleTimeout(() => {
+          retryTimers.delete(key);
+          if (pending.has(key)) {
+            const newer = pending.get(key);
+            pending.delete(key);
+            void trigger(key, newer, { overlapMode, attempt: 0, reserved: true });
+            return;
+          }
+          void trigger(key, triggerInfo, { overlapMode, attempt: nextAttempt, reserved: true });
+        }, retryDelayMs);
+        retryTimers.set(key, t);
+        return;
+      }
+      running.delete(key);
+    };
+    if (outcome.launched && typeof outcome.onComplete === 'function') {
+      outcome.onComplete(release);
+      return { status: 'launched' };
+    }
+    release();
+    return { status: outcome.launched ? 'launched' : 'settled' };
+  };
+
+  const clearAll = () => {
+    for (const t of retryTimers.values()) clearScheduledTimeout(t);
+    retryTimers.clear();
+    handoffPending.clear();
+    pending.clear();
+    running.clear();
+  };
+
+  return {
+    trigger,
+    cancel,
+    clearAll,
+    isRunning: key => running.has(key),
+    hasPending: key => pending.has(key),
+    hasRetry: key => retryTimers.has(key),
+  };
+}
+
 export async function runSupervisor(rootInput, { localWatchOnly = false, configPollMs = null, skipInitialReconcile = false } = {}) {
   const root = normalizeLocalPath(rootInput);
   const runtimeDir = ensureDir(join(root, 'runtime'));
@@ -3784,6 +3885,8 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   const startedAt = new Date().toISOString();
   let cycles = 0;
   let localTriggers = 0;
+  let nudgeTriggers = 0;
+  let slotDiffTriggers = 0;
   let configReloads = 0;
   let configPolls = 0;
   let reconciling = false;
@@ -3804,7 +3907,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   let peerSweepTimer = null;
   let localDebounce = null;
   let cfgDebounce = null;
-  let loadoutDebounce = null;
+  let runtimeSyncDebounce = null;
   let ipcServer = null;
   let reconcilePending = null;
   let nextLaunchSeq = 0;
@@ -3816,7 +3919,131 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   const managedServices = new Map();
   const supersededDrainTracker = new Map();
   const jobTimers = new Map();
-  const runningJobs = new Set();
+  const jobRunners = new Map();
+  const observedSlots = new Map();
+  const jobCoordinator = createJobDispatchCoordinator({
+    runOnce: async (jKey, triggerInfo) => {
+      if (shuttingDown) return { launched: false, retryable: false };
+      const runner = jobRunners.get(jKey);
+      if (!runner) return { launched: false, retryable: false };
+      const { suiteId, appId, suiteDir } = runner;
+      if (!currentActivePolicies()[suiteId] || !isServiceDesiredEnabled(suiteId, appId)) {
+        return { launched: false, retryable: false };
+      }
+      let latest = null;
+      let latestApp = null;
+      let jobLoadoutSnapPath = null;
+      let jobSnapshotHash = null;
+      let jobPinPath = null;
+      let pinPublished = false;
+      let lockContended = false;
+      const cleanupPin = () => {
+        if (jobPinPath) { try { rmSync(jobPinPath, { force: true }); } catch {} jobPinPath = null; }
+      };
+      try {
+        await withSingleFlightLock(join(root, '.reconcile.lock'), () => {
+          const jobLo = readCommittedLoadoutSafe();
+          if (jobLo?.corrupt) return;
+          if (!activeSuitePolicies(activeCfg, jobLo?.snapshot || readAppliedLoadoutState(root))[suiteId]) return;
+          latest = readInstalledSuiteSlot(suiteDir);
+          if (!latest) return;
+          if (jobLo?.snapshot) {
+            const committedS = jobLo.snapshot.suites?.[suiteId];
+            if (!committedS || committedS.revision !== latest.revision) { latest = null; return; }
+            jobLoadoutSnapPath = jobLo.snapshotPath;
+            jobSnapshotHash = jobLo.pointer.snapshotHash;
+          }
+          latestApp = latest.apps?.find(a => a.id === appId && a.kind === 'job') || null;
+          if (!latestApp || !isServiceDesiredEnabled(suiteId, appId, jobLo, latest)) { latestApp = null; return; }
+          const pinsDir = ensureDir(join(loadoutDir(root), 'pins'));
+          const pinSeq = ++nextLaunchSeq;
+          jobPinPath = join(pinsDir, `job-${process.pid}-${pinSeq}.json`);
+          writeJson(jobPinPath, {
+            pid: process.pid,
+            snapshotHash: jobSnapshotHash,
+            suiteDir,
+            slotId: latest.shortSlotId ?? null,
+            revision: latest.revision ?? null,
+            createdAt: new Date().toISOString(),
+          });
+          pinPublished = true;
+        }, { timeoutMs: 5_000 });
+      } catch {
+        lockContended = true;
+        latest = null;
+        latestApp = null;
+        pinPublished = false;
+        cleanupPin();
+      }
+      if (!pinPublished || !latest || !latestApp) {
+        cleanupPin();
+        return { launched: false, retryable: lockContended && triggerInfo?.trigger === 'slot-change' };
+      }
+      let launch;
+      let jChild;
+      try {
+        launch = resolveAppLaunch(suiteDir, latest, latestApp, [], { root, loadoutSnapshotPath: jobLoadoutSnapPath });
+        const triggerEnv = triggerInfo?.trigger === 'slot-change'
+          ? {
+              SWITCHFRAME_TRIGGER: 'slot-change',
+              SWITCHFRAME_DIFF_SUITE: String(triggerInfo.suiteId || ''),
+              SWITCHFRAME_DIFF_REVISION: String(triggerInfo.revision || ''),
+              SWITCHFRAME_DIFF_PREVIOUS_REVISION: String(triggerInfo.previousRevision || ''),
+              SWITCHFRAME_DIFF_COMMIT: String(triggerInfo.commit || ''),
+            }
+          : { SWITCHFRAME_TRIGGER: 'interval' };
+        jChild = spawn(launch.exe, launch.args, {
+          cwd: launch.dataDir,
+          env: { ...launch.env, ...triggerEnv },
+          windowsHide: true,
+          shell: false,
+          stdio: 'ignore',
+        });
+      } catch (err) {
+        cleanupPin();
+        throw err;
+      }
+      if (jobPinPath && Number.isSafeInteger(jChild.pid)) {
+        try {
+          writeJson(jobPinPath, {
+            pid: jChild.pid,
+            snapshotHash: jobSnapshotHash,
+            suiteDir,
+            slotId: latest.shortSlotId ?? null,
+            revision: latest.revision ?? null,
+            createdAt: new Date().toISOString(),
+          });
+        } catch { /* Keep Supervisor-PID pin if update fails. */ }
+      }
+      return {
+        launched: true,
+        retryable: false,
+        onComplete: done => {
+          let finished = false;
+          const finish = () => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(killT);
+            cleanupPin();
+            done();
+          };
+          const killT = setTimeout(() => { try { jChild.kill(); } catch {} }, (latestApp.job?.timeoutSec ?? 60) * 1000);
+          killT.unref();
+          jChild.once('exit', finish);
+          jChild.once('error', finish);
+        },
+      };
+    },
+  });
+
+  const scheduleRuntimeSync = (delayMs = 50) => {
+    if (shuttingDown) return;
+    if (runtimeSyncDebounce) clearTimeout(runtimeSyncDebounce);
+    runtimeSyncDebounce = setTimeout(() => {
+      runtimeSyncDebounce = null;
+      reconcileAllEnrolledRuntimes();
+    }, delayMs);
+  };
 
   function readCommittedLoadoutSafe() {
     if (!existsSync(loadoutPointerPath(root))) return null;
@@ -3897,6 +4124,8 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       lastCycleAt,
       cycles,
       localTriggers,
+      nudgeTriggers,
+      slotDiffTriggers,
       configReloads,
       configPolls,
       services: Object.fromEntries([...managedServices.entries()].map(([k, v]) => [k, {
@@ -4038,7 +4267,20 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     child.unref();
   }
 
-  function reconcileSuiteRuntime(suiteId, policy, committedLoadout = null) {
+  function dispatchSlotDiffEvent(diffEvent) {
+    if (!diffEvent || shuttingDown) return 0;
+    let triggered = 0;
+    for (const runner of jobRunners.values()) {
+      if (!jobMatchesSlotChange(runner.onSlotChange, runner.suiteId, diffEvent.suiteId)) continue;
+      triggered++;
+      slotDiffTriggers++;
+      void runner.run(diffEvent);
+    }
+    if (triggered > 0) saveSupervisorState();
+    return triggered;
+  }
+
+  function reconcileSuiteRuntime(suiteId, policy, committedLoadout = null, { collectDiffs = null, observeSlotDiffs = false } = {}) {
     const suiteDir = resolveSuiteDir(root, suiteId, policy);
     let snap = null;
     try { snap = readInstalledSuiteSlot(suiteDir); } catch { return; }
@@ -4057,11 +4299,35 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       }
       return;
     }
-    const activeAppKeys = new Set();
+
+    let slotDiffEvent = null;
+    if (observeSlotDiffs) {
+      const prevSlot = observedSlots.get(suiteId) || null;
+      const nextSlot = {
+        generation: snap.generation ?? 1,
+        revision: snap.revision,
+        commit: snap.commit ?? null,
+      };
+      observedSlots.set(suiteId, nextSlot);
+      if (prevSlot && prevSlot.revision !== nextSlot.revision) {
+        slotDiffEvent = {
+          trigger: 'slot-change',
+          suiteId,
+          previousRevision: prevSlot.revision,
+          revision: nextSlot.revision,
+          previousCommit: prevSlot.commit,
+          commit: nextSlot.commit,
+          generation: nextSlot.generation,
+          detectedAt: new Date().toISOString(),
+        };
+      }
+    }
+    const activeServiceKeys = new Set();
+    const activeJobKeys = new Set();
     for (const app of snap.apps) {
       if (app.kind === 'service') {
         const key = `${suiteId}/${app.id}`;
-        activeAppKeys.add(key);
+        activeServiceKeys.add(key);
         let state = managedServices.get(key);
         if (!state) {
           state = {
@@ -4201,101 +4467,56 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         });
       } else if (app.kind === 'job') {
         const jKey = `${suiteId}/${app.id}`;
-        activeAppKeys.add(jKey);
+        activeJobKeys.add(jKey);
         const enabled = isServiceDesiredEnabled(suiteId, app.id, lo, snap);
         if (!enabled) {
-          if (jobTimers.has(jKey)) { clearInterval(jobTimers.get(jKey)); jobTimers.delete(jKey); }
+          const existingTimer = jobTimers.get(jKey);
+          if (existingTimer) { clearInterval(existingTimer.timer); jobTimers.delete(jKey); }
+          jobCoordinator.cancel(jKey);
+          jobRunners.delete(jKey);
           continue;
         }
-        if (!jobTimers.has(jKey)) {
-          const runJobOnce = async () => {
-            if (shuttingDown) return;
-            if (!currentActivePolicies()[suiteId] || !isServiceDesiredEnabled(suiteId, app.id)) return;
-            if (runningJobs.has(jKey) && app.job.overlap === 'skip') return;
-            runningJobs.add(jKey);
-            let jobPinPath = null;
-            const releaseJob = () => {
-              if (jobPinPath) { try { rmSync(jobPinPath, { force: true }); } catch {} jobPinPath = null; }
-              runningJobs.delete(jKey);
-            };
-            try {
-              let latest = null;
-              let latestApp = null;
-              let jobLoadoutSnapPath = null;
-              let jobSnapshotHash = null;
-              await withSingleFlightLock(join(root, '.reconcile.lock'), () => {
-                const jobLo = readCommittedLoadoutSafe();
-                if (jobLo?.corrupt) return;
-                if (!activeSuitePolicies(activeCfg, jobLo?.snapshot || readAppliedLoadoutState(root))[suiteId]) return;
-                latest = readInstalledSuiteSlot(suiteDir);
-                if (!latest) return;
-                if (jobLo?.snapshot) {
-                  const committedS = jobLo.snapshot.suites?.[suiteId];
-                  if (!committedS || committedS.revision !== latest.revision) { latest = null; return; }
-                  jobLoadoutSnapPath = jobLo.snapshotPath;
-                  jobSnapshotHash = jobLo.pointer.snapshotHash;
-                }
-                latestApp = latest.apps?.find(a => a.id === app.id) || null;
-                if (!latestApp || !isServiceDesiredEnabled(suiteId, app.id, jobLo, latest)) { latestApp = null; return; }
-                const pinsDir = ensureDir(join(loadoutDir(root), 'pins'));
-                const pinSeq = ++nextLaunchSeq;
-                jobPinPath = join(pinsDir, `job-${process.pid}-${pinSeq}.json`);
-                writeJson(jobPinPath, {
-                  pid: process.pid,
-                  snapshotHash: jobSnapshotHash,
-                  suiteDir,
-                  slotId: latest.shortSlotId ?? null,
-                  revision: latest.revision ?? null,
-                  createdAt: new Date().toISOString(),
-                });
-              }, { timeoutMs: 5_000 });
-              if (latest && latestApp) {
-                const launch = resolveAppLaunch(suiteDir, latest, latestApp, [], { root, loadoutSnapshotPath: jobLoadoutSnapPath });
-                const jChild = spawn(launch.exe, launch.args, {
-                  cwd: launch.dataDir, env: launch.env, windowsHide: true, shell: false, stdio: 'ignore',
-                });
-                if (jobPinPath && Number.isSafeInteger(jChild.pid)) {
-                  // Tie pin liveness to the actual job child PID so GC protects its files even across Supervisor handoff!
-                  try {
-                    writeJson(jobPinPath, {
-                      pid: jChild.pid,
-                      snapshotHash: jobSnapshotHash,
-                      suiteDir,
-                      slotId: latest.shortSlotId ?? null,
-                      revision: latest.revision ?? null,
-                      createdAt: new Date().toISOString(),
-                    });
-                  } catch { /* Keep Supervisor-PID pin if update fails. */ }
-                }
-                const killT = setTimeout(() => { try { jChild.kill(); } catch {} }, (latestApp.job?.timeoutSec ?? 60) * 1000);
-                killT.unref();
-                jChild.once('exit', () => { clearTimeout(killT); releaseJob(); });
-                jChild.once('error', () => { clearTimeout(killT); releaseJob(); });
-              } else {
-                releaseJob();
-              }
-            } catch { releaseJob(); }
-          };
-          const t = setInterval(runJobOnce, app.job.intervalSec * 1000);
+        const runner = {
+          suiteId,
+          appId: app.id,
+          suiteDir,
+          onSlotChange: app.job.onSlotChange,
+          overlap: app.job.overlap,
+          run: triggerInfo => jobCoordinator.trigger(jKey, triggerInfo, { overlapMode: app.job.overlap }),
+        };
+        jobRunners.set(jKey, runner);
+        const existingTimer = jobTimers.get(jKey);
+        if (!existingTimer || existingTimer.intervalSec !== app.job.intervalSec) {
+          if (existingTimer) clearInterval(existingTimer.timer);
+          const t = setInterval(() => {
+            const current = jobRunners.get(jKey);
+            if (current) void current.run(null);
+          }, app.job.intervalSec * 1000);
           t.unref();
-          jobTimers.set(jKey, t);
+          jobTimers.set(jKey, { timer: t, intervalSec: app.job.intervalSec });
         }
       }
     }
-    // Retire any managed services removed from this suite's app list
+    // Retire any managed services removed from this suite's service list (including kind changes!)
     for (const [sKey, st] of [...managedServices.entries()]) {
-      if (sKey.startsWith(`${suiteId}/`) && !activeAppKeys.has(sKey)) {
+      if (sKey.startsWith(`${suiteId}/`) && !activeServiceKeys.has(sKey)) {
         st.desiredEnabled = false;
         retireServicePeer(st);
         managedServices.delete(sKey);
       }
     }
-    // Clear timers for removed jobs of this suite
-    for (const [jKey, t] of [...jobTimers.entries()]) {
-      if (jKey.startsWith(`${suiteId}/`) && !activeAppKeys.has(jKey)) {
-        clearInterval(t);
+    // Clear timers and runners for removed jobs of this suite (including kind changes!)
+    for (const [jKey, entry] of [...jobTimers.entries()]) {
+      if (jKey.startsWith(`${suiteId}/`) && !activeJobKeys.has(jKey)) {
+        clearInterval(entry.timer);
         jobTimers.delete(jKey);
+        jobCoordinator.cancel(jKey);
+        jobRunners.delete(jKey);
       }
+    }
+    if (slotDiffEvent) {
+      if (Array.isArray(collectDiffs)) collectDiffs.push(slotDiffEvent);
+      else dispatchSlotDiffEvent(slotDiffEvent);
     }
   }
 
@@ -4367,12 +4588,17 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         }
       }
     } catch { /* Best-effort retired peer signaling. */ }
-    for (const [jKey, t] of [...jobTimers.entries()]) {
+    for (const [jKey, entry] of [...jobTimers.entries()]) {
       const sid = jKey.split('/')[0];
       if (!activeIds.has(sid)) {
-        clearInterval(t);
+        clearInterval(entry.timer);
         jobTimers.delete(jKey);
+        jobCoordinator.cancel(jKey);
+        jobRunners.delete(jKey);
       }
+    }
+    for (const sid of [...observedSlots.keys()]) {
+      if (!activeIds.has(sid)) observedSlots.delete(sid);
     }
     // Sync suite watchers & local source watchers for newly enrolled / withdrawn suites
     for (const [sid, w] of [...suiteWatchers.entries()]) {
@@ -4382,36 +4608,46 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       }
     }
     refreshSourceWatchers(activeCfg, policies);
+    const collectedDiffs = [];
     for (const [id, policy] of Object.entries(policies)) {
       const suiteDir = ensureDir(resolveSuiteDir(root, id, policy));
       if (!suiteWatchers.has(id)) {
         try {
-          let sDebounce = null;
           const sw = fsWatch(suiteDir, { persistent: true }, (_ev, name) => {
             if (name && name !== 'current.json') return;
-            if (sDebounce) clearTimeout(sDebounce);
-            sDebounce = setTimeout(() => {
-              sDebounce = null;
-              const curPol = currentActivePolicies()[id];
-              if (curPol) reconcileSuiteRuntime(id, curPol);
-            }, 40);
+            scheduleRuntimeSync(50);
           });
           sw.on('error', () => {});
           suiteWatchers.set(id, sw);
         } catch { /* Fallback sweep still checks. */ }
       }
-      reconcileSuiteRuntime(id, policy, lo);
+      reconcileSuiteRuntime(id, policy, lo, { collectDiffs: collectedDiffs, observeSlotDiffs: true });
+    }
+    for (const diffEvent of collectedDiffs) {
+      dispatchSlotDiffEvent(diffEvent);
     }
     saveSupervisorState();
   }
 
   // Asynchronous reconcile child with single coalesced follow-up so Named Pipe IPC stays responsive!
-  const runReconcileChild = (extraArgs, isLocal) => {
+  const runReconcileChild = (extraArgs, isLocal, { isNudge = false } = {}) => {
     if (shuttingDown) return;
     if (reconciling) {
-      // Coalesce at most one follow-up; a full reconcile supersedes a local-only one.
-      if (!reconcilePending || (reconcilePending.isLocal && !isLocal)) {
-        reconcilePending = { extraArgs, isLocal };
+      // Coalesce at most one follow-up; a full reconcile supersedes a local-only or single-suite one.
+      if (!reconcilePending) {
+        reconcilePending = { extraArgs, isLocal, isNudge };
+      } else {
+        const nextLocal = reconcilePending.isLocal && isLocal;
+        const prevArgs = reconcilePending.extraArgs || [];
+        const sameArgs = prevArgs.length === extraArgs.length && prevArgs.every((a, i) => a === extraArgs[i]);
+        const mergedArgs = sameArgs
+          ? extraArgs
+          : (nextLocal ? ['--local-only'] : []);
+        reconcilePending = {
+          extraArgs: mergedArgs,
+          isLocal: nextLocal,
+          isNudge: reconcilePending.isNudge || isNudge,
+        };
       }
       return;
     }
@@ -4429,14 +4665,20 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       clearTimeout(killTimer);
       reconciling = false;
       if (shuttingDown) return;
-      if (isLocal) localTriggers++; else cycles++;
+      if (isNudge) nudgeTriggers++;
+      else if (isLocal) localTriggers++;
+      else cycles++;
       lastCycleAt = new Date().toISOString();
-      reconcileAllEnrolledRuntimes();
+      // Check manager self-update BEFORE reconciling suite runtimes so any simultaneous
+      // manager + suite slot update hands off with the prior observedSlots intact,
+      // letting the successor Supervisor observe and dispatch the slot-diff event once.
       checkConfigAndManager(false);
+      if (shuttingDown) return;
+      reconcileAllEnrolledRuntimes();
       if (reconcilePending) {
         const next = reconcilePending;
         reconcilePending = null;
-        runReconcileChild(next.extraArgs, next.isLocal);
+        runReconcileChild(next.extraArgs, next.isLocal, { isNudge: next.isNudge });
       }
     };
     child.once('exit', finish);
@@ -4467,11 +4709,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       const loDir = ensureDir(loadoutDir(root));
       loadoutWatcher = fsWatch(loDir, { persistent: true }, (_ev, name) => {
         if (name && name !== 'current.json') return;
-        if (loadoutDebounce) clearTimeout(loadoutDebounce);
-        loadoutDebounce = setTimeout(() => {
-          loadoutDebounce = null;
-          reconcileAllEnrolledRuntimes();
-        }, 50);
+        scheduleRuntimeSync(50);
       });
       loadoutWatcher.on('error', () => {});
     } catch { /* Backup poll still refreshes committed loadout. */ }
@@ -4540,8 +4778,11 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     if (peerSweepTimer) clearInterval(peerSweepTimer);
     if (localDebounce) clearTimeout(localDebounce);
     if (cfgDebounce) clearTimeout(cfgDebounce);
-    if (loadoutDebounce) clearTimeout(loadoutDebounce);
-    for (const t of jobTimers.values()) clearInterval(t);
+    if (runtimeSyncDebounce) clearTimeout(runtimeSyncDebounce);
+    for (const entry of jobTimers.values()) clearInterval(entry.timer);
+    jobTimers.clear();
+    jobCoordinator.clearAll();
+    jobRunners.clear();
     for (const s of managedServices.values()) {
       if (s.backoffTimer) clearTimeout(s.backoffTimer);
       if (s.adoptPollTimer) clearInterval(s.adoptPollTimer);
@@ -4608,10 +4849,29 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
         if (req.cmd === 'ping') {
           response = { ok: true, pid: process.pid, managerVersion: activeMgrVersion, startedAt };
         } else if (req.cmd === 'status') {
-          response = { ok: true, pid: process.pid, configReloads, configPolls, cycles, localTriggers, services: Object.fromEntries([...managedServices.entries()].map(([k, v]) => [k, { activeGen: v.activeGen, pid: v.pid, retiringPid: v.retiringPid, alive: isProcessAlive(v.pid), desiredEnabled: v.desiredEnabled, dormant: !v.desiredEnabled, crashes: v.crashes, paused: v.paused }])) };
+          response = { ok: true, pid: process.pid, configReloads, configPolls, cycles, localTriggers, nudgeTriggers, slotDiffTriggers, services: Object.fromEntries([...managedServices.entries()].map(([k, v]) => [k, { activeGen: v.activeGen, pid: v.pid, retiringPid: v.retiringPid, alive: isProcessAlive(v.pid), desiredEnabled: v.desiredEnabled, dormant: !v.desiredEnabled, crashes: v.crashes, paused: v.paused }])) };
         } else if (req.cmd === 'reload-config') {
           checkConfigAndManager(false);
           response = { ok: true, configReloads };
+        } else if (req.cmd === 'reconcile') {
+          let suiteId = null;
+          if (req.suiteId !== undefined && req.suiteId !== null) {
+            if (typeof req.suiteId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(req.suiteId.trim())) {
+              throw new Error(`Invalid suiteId: "${String(req.suiteId)}"`);
+            }
+            suiteId = req.suiteId.trim();
+          }
+          const enrolled = currentActivePolicies();
+          if (suiteId && !Object.prototype.hasOwnProperty.call(enrolled, suiteId)) {
+            response = { ok: true, accepted: false, reason: 'suite-not-enrolled', suiteId };
+          } else {
+            const wasReconciling = reconciling;
+            const args = [];
+            if (req.localOnly) args.push('--local-only');
+            if (suiteId) args.push('--suite', suiteId);
+            runReconcileChild(args, Boolean(req.localOnly), { isNudge: true });
+            response = { ok: true, accepted: true, queued: wasReconciling, suiteId };
+          }
         } else if (req.cmd === 'restart-service') {
           const key = `${req.suiteId}/${req.appId}`;
           const st = managedServices.get(key);
