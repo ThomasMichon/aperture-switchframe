@@ -81,9 +81,15 @@ To publish a local plugin marketplace, include its files in the release and add 
 }
 ```
 
-`path` uses forward slashes and names a directory inside the installed slot. `stableId` is optional. Give consumers `<suiteDir>/marketplace` as the registration path. It follows the active release through upgrades and rollbacks. `switchframe status --json` reports the path, stable ID, and current target under `suites.<suiteId>.marketplace`, or `null` if there is no active projection.
+`path` uses forward slashes and names a directory inside the installed slot. Switchframe projects it at `<suiteDir>/marketplace`, which stays at the same path through upgrades and rollbacks.
 
-When a release omits the declaration, Switchframe removes only a link it owns. If an unsafe path blocks retirement, Switchframe keeps the ownership record for retry. Garbage collection lists the failure in `deferred`. A gate release or rollback that selects a slot but cannot finish marketplace cleanup reports the failure in `ledger`.
+With an optional `stableId`, Switchframe also writes `~/.copilot-extensions/local-marketplaces.d/<stableId>.json`, outside `~/.copilot/`. The CLI and Supervisor use the same OS user home. Use a lowercase slug and avoid Windows device names such as `con`, `aux`, and `com1`. A local resolver can read the descriptor without knowing the suite's installation root. The descriptor has `schemaVersion: 1`, `id` (the stable ID), `path` (the absolute `<suiteDir>/marketplace` path), `owner: { installer: "aperture-switchframe", suiteId }`, and `updatedAt` (an ISO timestamp). Without a stable ID, Switchframe projects the link but writes no descriptor.
+
+`switchframe status --json` reports the path, stable ID, current target, and `dropinPath` when a matching owned descriptor exists, under `suites.<suiteId>.marketplace`. It reports `null` when there is no active projection. Status never creates or repairs the descriptor.
+
+The Class A marketplace ledger tracks the link and records descriptor ownership before publication, so it can clean up after an interrupted update. When a suite moves, the ledger tracks the new link even if cleanup of the old location is blocked. Switchframe removes the owned descriptor when the ID changes or is removed, the declaration is omitted, or the suite is withdrawn. It refuses symbolic links or junctions in the registry and leaves unreadable files, files owned by another installer or suite, and descriptors pointing to another installation untouched. Reconcile, gate release, and rollback report blocked marketplace changes in `ledger`; garbage collection lists them in `deferred`.
+
+File-removing uninstall retires the external descriptors before deleting installation files. If cleanup is blocked, uninstall exits with code 1, reports `uninstall-incomplete` and `pendingCleanup`, and preserves the installation files and ledger for retry.
 
 ## Qualification
 

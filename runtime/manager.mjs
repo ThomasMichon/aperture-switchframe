@@ -14,7 +14,7 @@ import {
 } from './git.mjs';
 import {
   CATALOG_LIMIT, DEFAULT_CONFIG_POLL_MS, FILE_LIMIT, MANAGER_FEATURES, MANIFEST_LIMIT, STAGE_BUDGETS,
-  activeSuitePolicies, assertLedgerCompatible, assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, checkCatalogNames,
+  activeSuitePolicies, appliedLedgerPath, assertLedgerCompatible, assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, checkCatalogNames,
   checkMarketplaceDestination, currentPlatform,
   decodeCatalog, decodeFootprint, decodeLocalOverrides, decodeSuiteManifest, decodeTrackedLoadout,
   defaultRoot, defaultSuiteInstallRoot, digest, ensureDir, inspectSuiteMarketplace, installImmutableSlot, isProcessAlive,
@@ -23,6 +23,7 @@ import {
   readAppliedLedger, readEffectiveLoadout, readInstalledSuiteSlot, readJson, readRegular, readVersionedState,
   reconcileDesiredStateLedger, replaceFile,
   resolveCachePaths, resolveContainedPath, resolveEffectiveLoadout, resolveSuiteDir, resolveSuiteMarketplace,
+  retireInstalledMarketplaceDropins,
   selectSuiteSlot, setBelowNormalPriority, sharedBinDir, supervisorPipePath, verifyManagerSlot, withSingleFlightLock,
   withSingleFlightLockSync, writeJson,
 } from './store.mjs';
@@ -341,7 +342,7 @@ function reconcileTransitionLedger(root, cfg, options) {
 // Crash-recovery helper: if a prior `gate release` crashed after flipping current.json but
 // before finalizing gates.json (or vice versa), complete the transition idempotently without
 // bumping generation a second time.
-function recoverPendingReleases(root, cfg) {
+function recoverPendingReleases(root, cfg, { homeDir } = {}) {
   if (!existsSync(gatesLedgerPath(root))) return;
   const ledger = readGateLedger(root);
   const applied = readAppliedLoadoutState(root);
@@ -378,7 +379,7 @@ function recoverPendingReleases(root, cfg) {
             activatedSuites: rel.activatedSuites || {},
             snapshotHash: pub?.snapshotHash ?? null,
             dedupeKey: rel.dedupeKey,
-            ...reconcileTransitionLedger(root, cfg, { appliedState: rel.nextAppliedState }),
+            ...reconcileTransitionLedger(root, cfg, { appliedState: rel.nextAppliedState, homeDir }),
           },
         };
       }
@@ -438,7 +439,7 @@ function recoverPendingReleases(root, cfg) {
                 commit: curPtr.commit ?? null,
               },
             },
-            ...reconcileTransitionLedger(root, cfg, { appliedState: freshApplied }),
+            ...reconcileTransitionLedger(root, cfg, { appliedState: freshApplied, homeDir }),
           },
         };
       }
@@ -1682,13 +1683,13 @@ export async function bootstrap(configPath, rootInput, { registerSchedule = true
   };
 }
 
-export async function reconcile(rootInput, context, { attended = false, skipSelfUpdate = false, localOnly = false, onlySuite = null, inheritLock = false, remediate } = {}) {
+export async function reconcile(rootInput, context, { attended = false, skipSelfUpdate = false, localOnly = false, onlySuite = null, inheritLock = false, remediate, homeDir } = {}) {
   const root = normalizeLocalPath(rootInput);
   return withSingleFlightLock(join(root, '.reconcile.lock'), async () => {
     setBelowNormalPriority();
     const totalStart = performance.now();
     const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
-    recoverPendingReleases(root, cfg);
+    recoverPendingReleases(root, cfg, { homeDir });
     // Validate Desired-State Ledger schema compatibility BEFORE flipping any suite selection!
     assertLedgerCompatible(root);
     const currentManager = readJson(join(root, 'current-manager.json'), 8192);
@@ -1760,7 +1761,9 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
           ];
           const handoff = spawnSync(process.execPath, handoffArgs, {
             cwd: root,
-            env: cleanEnv,
+            env: homeDir === undefined ? cleanEnv : {
+              ...cleanEnv, [process.platform === 'win32' ? 'USERPROFILE' : 'HOME']: normalizeLocalPath(homeDir),
+            },
             stdio: attended ? ['inherit', 'pipe', 'inherit'] : 'pipe',
             windowsHide: !attended,
             shell: false,
@@ -2216,7 +2219,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
     // Step 2.7: Reconcile level-triggered Desired-State Ledger (`applied-ledger.json`).
     let ledgerResult = null;
     try {
-      ledgerResult = reconcileDesiredStateLedger(root, cfg, { appliedState, nowIso: now });
+      ledgerResult = reconcileDesiredStateLedger(root, cfg, { appliedState, nowIso: now, homeDir });
     } catch (err) {
       if (/Unsupported schemaVersion/u.test(err?.message || '')) throw err;
       ledgerResult = { event: 'ledger-error', reason: err.message };
@@ -2225,7 +2228,7 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
     // Step 3: Automatic safe cache & slot purging as auto-updates progress.
     let gcResult = null;
     if (cfg.cache?.autoGc !== false) {
-      try { gcResult = runGarbageCollection(root, cfg); } catch (err) {
+      try { gcResult = runGarbageCollection(root, cfg, { homeDir }); } catch (err) {
         gcResult = { event: 'gc-error', reason: err.message };
       }
     }
@@ -2273,12 +2276,12 @@ export async function reconcileUnlocked(rootInput, context, opts) {
   return await reconcile(rootInput, { ...context, unlocked: true }, { ...opts, inheritLock: true });
 }
 
-export function gc(rootInput) {
+export function gc(rootInput, { homeDir } = {}) {
   const root = normalizeLocalPath(rootInput);
   return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
     const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
-    recoverPendingReleases(root, cfg);
-    return runGarbageCollection(root, cfg);
+    recoverPendingReleases(root, cfg, { homeDir });
+    return runGarbageCollection(root, cfg, { homeDir });
   });
 }
 
@@ -2287,12 +2290,12 @@ export function ledger(rootInput) {
   return readAppliedLedger(root);
 }
 
-export async function gcAsync(rootInput, { timeoutMs = 2000 } = {}) {
+export async function gcAsync(rootInput, { timeoutMs = 2000, homeDir } = {}) {
   const root = normalizeLocalPath(rootInput);
   return await withSingleFlightLock(join(root, '.reconcile.lock'), () => {
     const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
-    recoverPendingReleases(root, cfg);
-    return runGarbageCollection(root, cfg);
+    recoverPendingReleases(root, cfg, { homeDir });
+    return runGarbageCollection(root, cfg, { homeDir });
   }, { timeoutMs });
 }
 
@@ -2399,6 +2402,7 @@ export function drainGates(rootInput, {
   includeLoadout = false,
   dedupeKey = null,
   releasedBy = 'maintain',
+  homeDir,
 } = {}) {
   if (dedupeKey !== null && (typeof dedupeKey !== 'string' || !DEDUPE_KEY_RE.test(dedupeKey))) {
     throw new Error(`Invalid dedupeKey: "${dedupeKey}"`);
@@ -2457,6 +2461,7 @@ export function drainGates(rootInput, {
         expectedRevision: rev,
         dedupeKey: dk,
         releasedBy,
+        homeDir,
       });
       results.push({ kind: 'suite-gate', suiteId: sid, revision: rev, result: res });
     }
@@ -2469,6 +2474,7 @@ export function drainGates(rootInput, {
         expectedRevision: loadoutItem.revision,
         dedupeKey: dk,
         releasedBy,
+        homeDir,
       });
       results.push({ kind: 'loadout-gate', revision: loadoutItem.revision, result: res });
     }
@@ -2507,6 +2513,7 @@ function releaseGatesLocked(root, {
   expectedRevision = null,
   dedupeKey = null,
   releasedBy = 'operator',
+  homeDir,
 } = {}) {
   if (loadout && (suiteId || gateId || all)) {
     throw new Error('--loadout cannot be combined with --suite, --gate, or --all');
@@ -2530,7 +2537,7 @@ function releaseGatesLocked(root, {
   {
     const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
     assertLedgerCompatible(root);
-    recoverPendingReleases(root, cfg);
+    recoverPendingReleases(root, cfg, { homeDir });
     const ledger = readGateLedger(root);
     const appliedState = readAppliedLoadoutState(root);
 
@@ -2728,7 +2735,7 @@ function releaseGatesLocked(root, {
 
       writeAppliedLoadoutState(root, nextAppliedState);
       const pub = publishCurrentLoadoutSnapshot(root, cfg, nextAppliedState);
-      const ledgerOutcome = reconcileTransitionLedger(root, cfg, { appliedState: nextAppliedState, nowIso: now });
+      const ledgerOutcome = reconcileTransitionLedger(root, cfg, { appliedState: nextAppliedState, nowIso: now, homeDir });
 
       ledger.pendingLoadout = null;
       ledger.completedLoadouts.push({
@@ -2914,7 +2921,7 @@ function releaseGatesLocked(root, {
     let ledgerOutcome;
     if (anyChanged) {
       try { publishCurrentLoadoutSnapshot(root, cfg, appliedState); } catch { /* Best-effort snapshot refresh. */ }
-      ledgerOutcome = reconcileTransitionLedger(root, cfg, { appliedState, nowIso: now });
+      ledgerOutcome = reconcileTransitionLedger(root, cfg, { appliedState, nowIso: now, homeDir });
     }
 
     const summary = {
@@ -2934,11 +2941,11 @@ function releaseGatesLocked(root, {
 // Roll back a suite to a retained verified slot. Per vision, the rolled-back release
 // returns as a NEW peer with a higher generation number (never mutating user data)
 // and NEVER selects an unapproved staged/gated slot.
-export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
+export function rollbackSuite(rootInput, suiteId, { targetSlot = null, homeDir } = {}) {
   const root = normalizeLocalPath(rootInput);
   return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
     const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
-    recoverPendingReleases(root, cfg);
+    recoverPendingReleases(root, cfg, { homeDir });
     const appliedState = readAppliedLoadoutState(root);
     assertLedgerCompatible(root);
     const enrolled = activeSuitePolicies(cfg, appliedState);
@@ -3048,7 +3055,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
     const verified = readInstalledSuiteSlot(suiteDir);
     if (!verified || verified.revision !== revision) throw new Error(`Rollback verification failed for ${suiteId}`);
     const pub = publishCurrentLoadoutSnapshot(root, cfg, appliedState);
-    const ledgerOutcome = reconcileTransitionLedger(root, cfg, { appliedState });
+    const ledgerOutcome = reconcileTransitionLedger(root, cfg, { appliedState, homeDir });
     return {
       event: 'rolled-back',
       suiteId,
@@ -3228,7 +3235,7 @@ export async function doctor(rootInput) {
 }
 
 // Strictly read-only passive observation: never fetches, installs, or starts an app.
-export function status(rootInput) {
+export function status(rootInput, { homeDir } = {}) {
   const root = normalizeLocalPath(rootInput);
   const cfg = validateConfig(readVersionedState(join(root, 'config.json'), { limit: FILE_LIMIT, label: 'config.json' }));
   const currentManager = readJson(join(root, 'current-manager.json'), 8192);
@@ -3279,7 +3286,7 @@ export function status(rootInput) {
     suites[id] = {
       policy: policy.mode,
       installRoot: suiteDir,
-      marketplace: inspectSuiteMarketplace(suiteDir, installed),
+      marketplace: inspectSuiteMarketplace(suiteDir, installed, { homeDir }),
       installed: installed ? {
         format: installed.format,
         generation: installed.generation ?? 1,
@@ -3754,6 +3761,7 @@ export function createJobDispatchCoordinator({
   const running = new Set();
   const pending = new Map();
   const retryTimers = new Map();
+  const retryPayloads = new Map();
   const handoffPending = new Set();
 
   const cancel = key => {
@@ -3761,6 +3769,7 @@ export function createJobDispatchCoordinator({
     if (t) {
       clearScheduledTimeout(t);
       retryTimers.delete(key);
+      retryPayloads.delete(key);
       running.delete(key);
     }
     if (handoffPending.has(key)) {
@@ -3802,8 +3811,10 @@ export function createJobDispatchCoordinator({
       if (!outcome.launched && outcome.retryable && triggerInfo?.trigger === 'slot-change' && attempt < maxRetries) {
         const nextAttempt = attempt + 1;
         if (retryTimers.has(key)) clearScheduledTimeout(retryTimers.get(key));
+        retryPayloads.set(key, triggerInfo);
         const t = scheduleTimeout(() => {
           retryTimers.delete(key);
+          retryPayloads.delete(key);
           if (pending.has(key)) {
             const newer = pending.get(key);
             pending.delete(key);
@@ -3828,15 +3839,28 @@ export function createJobDispatchCoordinator({
   const clearAll = () => {
     for (const t of retryTimers.values()) clearScheduledTimeout(t);
     retryTimers.clear();
+    retryPayloads.clear();
     handoffPending.clear();
     pending.clear();
     running.clear();
+  };
+
+  const snapshotPendingSlotDiffs = () => {
+    const out = {};
+    for (const [key, info] of retryPayloads.entries()) {
+      if (info?.trigger === 'slot-change') out[key] = info;
+    }
+    for (const [key, info] of pending.entries()) {
+      if (info?.trigger === 'slot-change') out[key] = info;
+    }
+    return out;
   };
 
   return {
     trigger,
     cancel,
     clearAll,
+    snapshotPendingSlotDiffs,
     isRunning: key => running.has(key),
     hasPending: key => pending.has(key),
     hasRetry: key => retryTimers.has(key),
@@ -3914,8 +3938,9 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   const jobTimers = new Map();
   const jobRunners = new Map();
   const observedSlots = new Map();
-  // Seed observedSlots from the prior Supervisor's persisted state (if any) so a manager
-  // self-update handoff occurring alongside a suite slot change never loses a slot-diff event.
+  const inheritedPendingSlotDiffs = new Map();
+  // Seed observedSlots and any undelivered pendingSlotDiffs from the prior Supervisor's persisted
+  // state so a manager self-update handoff never drops an in-flight or queued slot-diff trigger.
   try {
     const prevSup = existsSync(supFile) ? readJson(supFile, FILE_LIMIT) : null;
     if (prevSup?.observedSlots && typeof prevSup.observedSlots === 'object') {
@@ -3926,6 +3951,13 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
             revision: info.revision,
             commit: typeof info.commit === 'string' ? info.commit : null,
           });
+        }
+      }
+    }
+    if (prevSup?.pendingSlotDiffs && typeof prevSup.pendingSlotDiffs === 'object') {
+      for (const [jKey, diff] of Object.entries(prevSup.pendingSlotDiffs)) {
+        if (diff && diff.trigger === 'slot-change' && typeof diff.suiteId === 'string' && typeof diff.revision === 'string') {
+          inheritedPendingSlotDiffs.set(jKey, diff);
         }
       }
     }
@@ -4136,6 +4168,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       nudgeTriggers,
       slotDiffTriggers,
       observedSlots: Object.fromEntries(observedSlots.entries()),
+      pendingSlotDiffs: jobCoordinator.snapshotPendingSlotDiffs(),
       configReloads,
       configPolls,
       services: Object.fromEntries([...managedServices.entries()].map(([k, v]) => [k, {
@@ -4636,6 +4669,16 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     for (const diffEvent of collectedDiffs) {
       dispatchSlotDiffEvent(diffEvent);
     }
+    if (inheritedPendingSlotDiffs.size > 0) {
+      for (const [jKey, diffEvent] of [...inheritedPendingSlotDiffs.entries()]) {
+        inheritedPendingSlotDiffs.delete(jKey);
+        const runner = jobRunners.get(jKey);
+        if (runner && jobMatchesSlotChange(runner.onSlotChange, runner.suiteId, diffEvent.suiteId)) {
+          slotDiffTriggers++;
+          void runner.run(diffEvent);
+        }
+      }
+    }
     saveSupervisorState();
   }
 
@@ -5105,7 +5148,7 @@ export function startResidentApp(rootInput, suiteId) {
   return { started: true, taskName: appTask, suiteId };
 }
 
-export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = false } = {}) {
+export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = false, homeDir } = {}) {
   const root = normalizeLocalPath(rootInput);
   let taskResult = { removed: false };
   const removedAppTasks = [];
@@ -5185,15 +5228,28 @@ export function uninstall(rootInput, { removeFiles = false, removeSuiteFiles = f
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     }
   }
-  if (removeFiles && existsSync(root)) {
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  const result = { root, task: taskResult, removedAppTasks, stoppedPids };
+  if ((removeFiles || removeSuiteFiles) && existsSync(root)) {
+    return withSingleFlightLockSync(join(root, '.reconcile.lock'), () => {
+      let pendingCleanup;
+      try {
+        pendingCleanup = retireInstalledMarketplaceDropins(root, {
+          homeDir, suiteDirs: removeFiles ? undefined : suiteDirsToClean,
+        });
+      } catch (err) {
+        pendingCleanup = [{ path: appliedLedgerPath(root), reason: err.message }];
+      }
+      if (pendingCleanup.length) {
+        return { event: 'uninstall-incomplete', ...result, filesRemoved: false, suitesRemoved: [], pendingCleanup };
+      }
+      if (removeFiles) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      for (const sDir of suiteDirsToClean) {
+        rmSync(sDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      }
+      return { event: 'uninstalled', ...result, filesRemoved: removeFiles, suitesRemoved: suiteDirsToClean };
+    });
   }
-  for (const sDir of suiteDirsToClean) {
-    if (existsSync(sDir)) {
-      rmSync(sDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    }
-  }
-  return { event: 'uninstalled', root, task: taskResult, removedAppTasks, stoppedPids, filesRemoved: removeFiles, suitesRemoved: suiteDirsToClean };
+  return { event: 'uninstalled', ...result, filesRemoved: removeFiles, suitesRemoved: suiteDirsToClean };
 }
 
 // --- Interactive Cold-README Bootstrap (`switchframe init`) ---

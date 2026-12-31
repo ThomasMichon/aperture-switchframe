@@ -471,7 +471,7 @@ function dirSizeBytes(dir) {
 // Automatic safe garbage collection: purges obsolete manager/suite slots outside the
 // recovery window, unreferenced shared environments, and expired/LRU-exceeded blobs,
 // while strictly preserving active, last-known-good, and live-attested in-use footprints.
-export function runGarbageCollection(root, cfg) {
+export function runGarbageCollection(root, cfg, { homeDir } = {}) {
   const cachePaths = resolveCachePaths(root, cfg);
   const protectedEnvs = new Set();
   const protectedBlobs = new Set();
@@ -968,7 +968,7 @@ export function runGarbageCollection(root, cfg) {
   const ledgerPath = join(root, 'applied-ledger.json');
   try {
     if (existsSync(ledgerPath)) {
-      const ledger = reconcileDesiredStateLedger(root, cfg, { appliedState: effectiveLoadout?.snapshot || appliedLoadout });
+      const ledger = reconcileDesiredStateLedger(root, cfg, { appliedState: effectiveLoadout?.snapshot || appliedLoadout, homeDir });
       if (ledger.event === 'ledger-error') deferred.push({ path: ledgerPath, reason: ledger.reason });
     }
     const ledgerSweep = sweepOrphanedLedgerResources(root, {
