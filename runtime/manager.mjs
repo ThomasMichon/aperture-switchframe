@@ -3761,7 +3761,6 @@ export function createJobDispatchCoordinator({
   const running = new Set();
   const pending = new Map();
   const retryTimers = new Map();
-  const retryPayloads = new Map();
   const handoffPending = new Set();
 
   const cancel = key => {
@@ -3769,7 +3768,6 @@ export function createJobDispatchCoordinator({
     if (t) {
       clearScheduledTimeout(t);
       retryTimers.delete(key);
-      retryPayloads.delete(key);
       running.delete(key);
     }
     if (handoffPending.has(key)) {
@@ -3811,10 +3809,8 @@ export function createJobDispatchCoordinator({
       if (!outcome.launched && outcome.retryable && triggerInfo?.trigger === 'slot-change' && attempt < maxRetries) {
         const nextAttempt = attempt + 1;
         if (retryTimers.has(key)) clearScheduledTimeout(retryTimers.get(key));
-        retryPayloads.set(key, triggerInfo);
         const t = scheduleTimeout(() => {
           retryTimers.delete(key);
-          retryPayloads.delete(key);
           if (pending.has(key)) {
             const newer = pending.get(key);
             pending.delete(key);
@@ -3839,28 +3835,15 @@ export function createJobDispatchCoordinator({
   const clearAll = () => {
     for (const t of retryTimers.values()) clearScheduledTimeout(t);
     retryTimers.clear();
-    retryPayloads.clear();
     handoffPending.clear();
     pending.clear();
     running.clear();
-  };
-
-  const snapshotPendingSlotDiffs = () => {
-    const out = {};
-    for (const [key, info] of retryPayloads.entries()) {
-      if (info?.trigger === 'slot-change') out[key] = info;
-    }
-    for (const [key, info] of pending.entries()) {
-      if (info?.trigger === 'slot-change') out[key] = info;
-    }
-    return out;
   };
 
   return {
     trigger,
     cancel,
     clearAll,
-    snapshotPendingSlotDiffs,
     isRunning: key => running.has(key),
     hasPending: key => pending.has(key),
     hasRetry: key => retryTimers.has(key),
@@ -3938,9 +3921,8 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
   const jobTimers = new Map();
   const jobRunners = new Map();
   const observedSlots = new Map();
-  const inheritedPendingSlotDiffs = new Map();
-  // Seed observedSlots and any undelivered pendingSlotDiffs from the prior Supervisor's persisted
-  // state so a manager self-update handoff never drops an in-flight or queued slot-diff trigger.
+  // Seed observedSlots from the prior Supervisor's persisted state (if any) so a manager
+  // self-update handoff occurring alongside a suite slot flip still detects and dispatches the diff once.
   try {
     const prevSup = existsSync(supFile) ? readJson(supFile, FILE_LIMIT) : null;
     if (prevSup?.observedSlots && typeof prevSup.observedSlots === 'object') {
@@ -3951,13 +3933,6 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
             revision: info.revision,
             commit: typeof info.commit === 'string' ? info.commit : null,
           });
-        }
-      }
-    }
-    if (prevSup?.pendingSlotDiffs && typeof prevSup.pendingSlotDiffs === 'object') {
-      for (const [jKey, diff] of Object.entries(prevSup.pendingSlotDiffs)) {
-        if (diff && diff.trigger === 'slot-change' && typeof diff.suiteId === 'string' && typeof diff.revision === 'string') {
-          inheritedPendingSlotDiffs.set(jKey, diff);
         }
       }
     }
@@ -4168,7 +4143,6 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       nudgeTriggers,
       slotDiffTriggers,
       observedSlots: Object.fromEntries(observedSlots.entries()),
-      pendingSlotDiffs: jobCoordinator.snapshotPendingSlotDiffs(),
       configReloads,
       configPolls,
       services: Object.fromEntries([...managedServices.entries()].map(([k, v]) => [k, {
@@ -4669,16 +4643,6 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
     for (const diffEvent of collectedDiffs) {
       dispatchSlotDiffEvent(diffEvent);
     }
-    if (inheritedPendingSlotDiffs.size > 0) {
-      for (const [jKey, diffEvent] of [...inheritedPendingSlotDiffs.entries()]) {
-        inheritedPendingSlotDiffs.delete(jKey);
-        const runner = jobRunners.get(jKey);
-        if (runner && jobMatchesSlotChange(runner.onSlotChange, runner.suiteId, diffEvent.suiteId)) {
-          slotDiffTriggers++;
-          void runner.run(diffEvent);
-        }
-      }
-    }
     saveSupervisorState();
   }
 
@@ -4722,8 +4686,12 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       else if (isLocal) localTriggers++;
       else cycles++;
       lastCycleAt = new Date().toISOString();
-      reconcileAllEnrolledRuntimes();
+      // Check manager self-update BEFORE reconciling suite runtimes so any simultaneous
+      // manager + suite slot update hands off with the prior observedSlots intact,
+      // letting the successor Supervisor observe and dispatch the slot-diff event once.
       checkConfigAndManager(false);
+      if (shuttingDown) return;
+      reconcileAllEnrolledRuntimes();
       if (reconcilePending) {
         const next = reconcilePending;
         reconcilePending = null;
