@@ -1752,6 +1752,11 @@ export async function reconcile(rootInput, context, { attended = false, skipSelf
           if (nextMgrBytes > 8192) {
             throw new Error(`Refusing manager transition to ${prod.version}: merged current-manager.json exceeds 8192 byte limit (${nextMgrBytes} bytes)`);
           }
+          // Self-heal Linux systemd KillMode=process BEFORE publishing current-manager.json so the
+          // running Supervisor's handoff restart never kills detached peers or container network helpers.
+          if (process.platform === 'linux' && cfg.taskMode === 'supervisor' && cfg.taskName) {
+            try { ensureSystemdUserKillMode(cfg.taskName, { homeDir }); } catch { /* Best-effort pre-handoff heal. */ }
+          }
           writeJson(join(root, 'current-manager.json'), nextMgrPtr);
           // Release lock temporarily before handing off to newly active manager? No: pass --inner-handoff
           // or invoke directly without double-locking.
@@ -4833,6 +4838,7 @@ export async function runSupervisor(rootInput, { localWatchOnly = false, configP
       } else if (process.platform === 'darwin') {
         triggered = triggerLaunchdAgent(activeCfg.taskName).ok;
       } else if (process.platform === 'linux') {
+        try { ensureSystemdUserKillMode(activeCfg.taskName); } catch { /* Best-effort pre-restart heal. */ }
         triggered = triggerSystemdUserService(activeCfg.taskName).ok;
       }
     }

@@ -437,13 +437,33 @@ export function unregisterSystemdUserService(taskName, {
 
 const VALID_KILL_MODES = new Set(['control-group', 'process', 'mixed', 'none']);
 
+function inspectServiceSectionKillMode(raw) {
+  const lines = String(raw || '').split(/\r?\n/u);
+  let hasService = false;
+  let inService = false;
+  const matches = [];
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (/^\[[^\]]+\]$/u.test(trimmed)) {
+      inService = trimmed === '[Service]';
+      if (inService) hasService = true;
+      continue;
+    }
+    if (!inService) continue;
+    const m = /^KillMode\s*=\s*(\S+)\s*$/u.exec(trimmed);
+    if (m) matches.push({ lineIndex: i, value: m[1] });
+  }
+  if (!hasService) return { hasService: false, matches, effective: null };
+  const last = matches.length > 0 ? matches[matches.length - 1].value : null;
+  const effective = last && VALID_KILL_MODES.has(last) ? last : (last ? last : 'control-group');
+  return { hasService: true, matches, effective };
+}
+
 function readKillModeFromUnitFile(unitPath) {
   if (!existsSync(unitPath)) return null;
   try {
-    const text = readFileSync(unitPath, 'utf8');
-    const m = /^KillMode\s*=\s*(\S+)/mu.exec(text);
-    if (m && VALID_KILL_MODES.has(m[1])) return m[1];
-    return /^\[Service\]/mu.test(text) ? 'control-group' : null;
+    const info = inspectServiceSectionKillMode(readFileSync(unitPath, 'utf8'));
+    return info.hasService ? info.effective : null;
   } catch {
     return null;
   }
@@ -465,20 +485,11 @@ export function ensureSystemdUserKillMode(taskName, {
     return { ok: false, changed: false, reason: 'non-regular-unit', unit: serviceName, servicePath };
   }
   const raw = readFileSync(servicePath, 'utf8');
-  if (!/^\[Service\]\r?$/mu.test(raw)) {
+  const parsed = inspectServiceSectionKillMode(raw);
+  if (!parsed.hasService) {
     return { ok: false, changed: false, reason: 'missing-service-section', unit: serviceName, servicePath };
   }
-  if (/^KillMode\s*=\s*process\s*$/mu.test(raw)) {
-    return { ok: true, changed: false, killMode: 'process', unit: serviceName, servicePath };
-  }
-  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
-  const updated = /^KillMode\s*=/mu.test(raw)
-    ? raw.replace(/^KillMode\s*=.*$/mu, 'KillMode=process')
-    : raw.replace(/^(\[Service\]\r?\n)/mu, `$1KillMode=process${eol}`);
-  if (updated === raw) {
-    return { ok: true, changed: false, killMode: readKillModeFromUnitFile(servicePath), unit: serviceName, servicePath };
-  }
-  replaceFile(servicePath, Buffer.from(updated, 'utf8'));
+
   const exec = runner || ((cmd, args) => spawnSync(cmd, args, {
     env: buildMinimalEnv(),
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -486,11 +497,64 @@ export function ensureSystemdUserKillMode(taskName, {
     encoding: 'utf8',
     timeout: 15_000,
   }));
+
+  const needsFileRewrite = parsed.effective !== 'process'
+    || parsed.matches.length !== 1
+    || raw.split(/\r?\n/u)[parsed.matches[0].lineIndex] !== 'KillMode=process';
+
+  let changed = false;
+  if (needsFileRewrite) {
+    const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+    const lines = raw.split(/\r?\n/u);
+    const out = [];
+    let inService = false;
+    let wroteKillMode = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (/^\[[^\]]+\]$/u.test(trimmed)) {
+        inService = trimmed === '[Service]';
+        out.push(line);
+        if (inService && parsed.matches.length === 0 && !wroteKillMode) {
+          out.push('KillMode=process');
+          wroteKillMode = true;
+        }
+        continue;
+      }
+      if (inService && /^KillMode\s*=/u.test(trimmed)) {
+        if (!wroteKillMode) {
+          out.push('KillMode=process');
+          wroteKillMode = true;
+        }
+        continue;
+      }
+      out.push(line);
+    }
+    const updated = out.join(eol);
+    if (updated !== raw) {
+      replaceFile(servicePath, Buffer.from(updated, 'utf8'));
+      changed = true;
+    }
+  }
+
+  let needsReload = changed;
+  if (!needsReload) {
+    const km = exec('systemctl', ['--user', 'show', '-p', 'KillMode', '--value', serviceName]);
+    const liveKm = !km.error && km.status === 0 ? (km.stdout || '').trim() : '';
+    if (VALID_KILL_MODES.has(liveKm) && liveKm !== 'process') {
+      needsReload = true;
+    }
+  }
+
+  if (!needsReload) {
+    return { ok: true, changed: false, reloaded: false, killMode: 'process', unit: serviceName, servicePath };
+  }
+
   const reload = exec('systemctl', ['--user', 'daemon-reload']);
   const reloaded = !reload.error && reload.status === 0;
   return {
     ok: reloaded,
-    changed: true,
+    changed,
     reloaded,
     killMode: 'process',
     unit: serviceName,
