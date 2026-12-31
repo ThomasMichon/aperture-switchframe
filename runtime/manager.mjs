@@ -14,14 +14,15 @@ import {
 } from './git.mjs';
 import {
   CATALOG_LIMIT, DEFAULT_CONFIG_POLL_MS, FILE_LIMIT, MANAGER_FEATURES, MANIFEST_LIMIT, STAGE_BUDGETS,
-  activeSuitePolicies, assertLedgerCompatible, assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, checkCatalogNames, currentPlatform,
+  activeSuitePolicies, assertLedgerCompatible, assertRollbackStateCompatible, assertSafeRelPath, buildMinimalEnv, checkCatalogNames,
+  checkMarketplaceDestination, currentPlatform,
   decodeCatalog, decodeFootprint, decodeLocalOverrides, decodeSuiteManifest, decodeTrackedLoadout,
-  defaultRoot, defaultSuiteInstallRoot, digest, ensureDir, installImmutableSlot, isProcessAlive,
+  defaultRoot, defaultSuiteInstallRoot, digest, ensureDir, inspectSuiteMarketplace, installImmutableSlot, isProcessAlive,
   loadoutDir, loadoutPointerPath, localOverridesPath, mergeVersionedState, normalizeLocalPath, publishEffectiveLoadout,
   readAppliedLedger, readEffectiveLoadout, readInstalledSuiteSlot, readJson, readRegular, readVersionedState,
   reconcileDesiredStateLedger, replaceFile,
-  resolveCachePaths, resolveContainedPath, resolveEffectiveLoadout, resolveSuiteDir,
-  setBelowNormalPriority, sharedBinDir, supervisorPipePath, verifyManagerSlot, withSingleFlightLock,
+  resolveCachePaths, resolveContainedPath, resolveEffectiveLoadout, resolveSuiteDir, resolveSuiteMarketplace,
+  selectSuiteSlot, setBelowNormalPriority, sharedBinDir, supervisorPipePath, verifyManagerSlot, withSingleFlightLock,
   withSingleFlightLockSync, writeJson,
 } from './store.mjs';
 import {
@@ -290,6 +291,8 @@ function verifyStagedSlotIntegrity(suiteDir, pendingRec) {
   if (decoded.revision !== pendingRec.revision) {
     throw new Error(`Staged slot revision mismatch for ${pendingRec.suiteId}: expected ${pendingRec.revision}, got ${decoded.revision}`);
   }
+  const marketplace = resolveSuiteMarketplace(slotDir, decoded.marketplace);
+  if (marketplace) checkMarketplaceDestination(join(suiteDir, 'marketplace'), marketplace.target);
   for (const [rel, expectedSha] of Object.entries(decoded.slotFiles)) {
     const actual = digest(readFileSync(resolveContainedPath(slotDir, rel)));
     if (actual !== expectedSha) {
@@ -313,7 +316,7 @@ function verifyStagedSlotIntegrity(suiteDir, pendingRec) {
       throw new Error(`Shared environment "${envName}" envHash mismatch for staged slot ${pendingRec.slotId}`);
     }
   }
-  return { slotDir, decoded, envDirs };
+  return { slotDir, decoded, envDirs, marketplace };
 }
 
 function buildActivatedSlotsHistory(beforePtr, newSlotId) {
@@ -1460,6 +1463,7 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
       }, null, 2)}\n`, { flag: 'wx' });
     });
 
+    const marketplace = resolveSuiteMarketplace(slotDir, fp.marketplace);
     const prepareMs = Math.round(performance.now() - tPrepareStart);
 
     // Check explicit sequenced gates: routine updates (zero unmet gates) activate immediately.
@@ -1538,7 +1542,7 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
       envDirs: prov.envDirs,
       selectedAt: new Date().toISOString(),
     };
-    writeJson(join(suiteDir, 'current.json'), pointer);
+    selectSuiteSlot(suiteDir, pointer, marketplace);
     const verified = readInstalledSuiteSlot(suiteDir);
     if (!verified || verified.revision !== fp.revision) throw new Error(`Suite verification failed for ${suiteId}`);
     // Clear any obsolete pending gated release now that an ungated/satisfied release activated cleanly.
@@ -1588,7 +1592,7 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
     installedByManager: managerVersion,
     selectedAt: new Date().toISOString(),
   };
-  writeJson(join(suiteDir, 'current.json'), pointer);
+  selectSuiteSlot(suiteDir, pointer, null);
   const verified = readInstalledSuiteSlot(suiteDir);
   if (!verified || verified.revision !== fp.revision) throw new Error(`Suite verification failed for ${suiteId}`);
   clearPendingGateForSuite(root, suiteId);
@@ -2588,12 +2592,12 @@ function releaseGatesLocked(root, {
         const stagedRec = pend.stagedAdditions?.[addId];
         if (!stagedRec) throw new Error(`Missing staged slot record for loadout addition "${addId}"`);
         const addDir = resolveSuiteDir(root, addId, addPol);
-        const { decoded, envDirs } = verifyStagedSlotIntegrity(addDir, stagedRec);
+        const { decoded, envDirs, marketplace } = verifyStagedSlotIntegrity(addDir, stagedRec);
         const unmetOnSlot = unmetGatesForSuite(ledger, addId, decoded.gates || []);
         if (unmetOnSlot.length > 0) {
           throw new Error(`Cannot release loadout: suite "${addId}" has unmet suite gate(s) [${unmetOnSlot.map(g => g.id).join(', ')}]; release those suite gates first`);
         }
-        verifiedAdditions.push({ addId, addPol, addDir, stagedRec, decoded, envDirs });
+        verifiedAdditions.push({ addId, addPol, addDir, stagedRec, decoded, envDirs, marketplace });
       }
 
       // Prepare next applied state & pre-validate the merged snapshot size BEFORE activating additions
@@ -2670,7 +2674,7 @@ function releaseGatesLocked(root, {
       const currentManager = existsSync(join(root, 'current-manager.json'))
         ? readJson(join(root, 'current-manager.json'), 8192)
         : null;
-      for (const { addId, addPol, addDir, stagedRec, decoded, envDirs } of verifiedAdditions) {
+      for (const { addId, addPol, addDir, stagedRec, decoded, envDirs, marketplace } of verifiedAdditions) {
         for (const app of decoded.apps) {
           if (app.kind === 'command') {
             for (const cmdName of app.commands) {
@@ -2698,7 +2702,7 @@ function releaseGatesLocked(root, {
           envDirs,
           selectedAt: now,
         };
-        writeJson(join(addDir, 'current.json'), pointer);
+        selectSuiteSlot(addDir, pointer, marketplace);
         delete ledger.pending[addId];
         activatedSuites[addId] = { generation: nextGeneration, slotId: stagedRec.slotId, revision: stagedRec.revision };
       }
@@ -2833,7 +2837,7 @@ function releaseGatesLocked(root, {
       // Final gate(s) for this suite are being released: verify staged slot & envs, emit stubs,
       // journal releasing intent (including dedupeKey for crash recovery), flip current.json, and commit.
       const suiteDir = resolveSuiteDir(root, sid, policy);
-      const { decoded, envDirs } = verifyStagedSlotIntegrity(suiteDir, rec);
+      const { decoded, envDirs, marketplace } = verifyStagedSlotIntegrity(suiteDir, rec);
       const before = readInstalledSuiteSlot(suiteDir);
       const beforePtr = existsSync(join(suiteDir, 'current.json')) ? readJson(join(suiteDir, 'current.json'), 16384) : null;
       const nextGeneration = (before?.generation ?? 0) + 1;
@@ -2875,7 +2879,7 @@ function releaseGatesLocked(root, {
         envDirs,
         selectedAt: now,
       };
-      writeJson(join(suiteDir, 'current.json'), pointer);
+      selectSuiteSlot(suiteDir, pointer, marketplace);
       const verified = readInstalledSuiteSlot(suiteDir);
       if (!verified || verified.revision !== rec.revision) {
         throw new Error(`Post-release verification failed for ${sid}`);
@@ -3009,7 +3013,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
     const nextGeneration = (Number.isSafeInteger(current.generation) ? current.generation : 1) + 1;
 
     // Verify target slot integrity before flipping current.json!
-    let revision;
+    let revision, marketplace = null;
     if (isV1) {
       const suiteBytes = readRegular(join(chosen.full, 'suite.json'), FILE_LIMIT);
       const decoded = decodeSuiteManifest(suiteBytes, (rel, optional) => {
@@ -3020,6 +3024,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
         }
         return readRegular(full, MANIFEST_LIMIT);
       });
+      marketplace = resolveSuiteMarketplace(chosen.full, decoded.marketplace);
       for (const [rel, expectedSha] of Object.entries(decoded.slotFiles)) {
         const actual = digest(readFileSync(resolveContainedPath(chosen.full, rel)));
         if (actual !== expectedSha) throw new Error(`Rollback slot tampered (${rel})`);
@@ -3042,7 +3047,7 @@ export function rollbackSuite(rootInput, suiteId, { targetSlot = null } = {}) {
       rolledBackFrom: current.revision,
       selectedAt: new Date().toISOString(),
     }, { label: `${suiteId}/current.json` });
-    writeJson(pointerPath, nextPointer);
+    selectSuiteSlot(suiteDir, nextPointer, marketplace);
     const verified = readInstalledSuiteSlot(suiteDir);
     if (!verified || verified.revision !== revision) throw new Error(`Rollback verification failed for ${suiteId}`);
     const pub = publishCurrentLoadoutSnapshot(root, cfg, appliedState);
@@ -3276,6 +3281,7 @@ export function status(rootInput) {
     suites[id] = {
       policy: policy.mode,
       installRoot: suiteDir,
+      marketplace: inspectSuiteMarketplace(suiteDir, installed),
       installed: installed ? {
         format: installed.format,
         generation: installed.generation ?? 1,

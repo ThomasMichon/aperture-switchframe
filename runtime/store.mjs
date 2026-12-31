@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
-  openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, watch as fsWatch, writeFileSync,
+  openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync,
+  watch as fsWatch, writeFileSync,
 } from 'node:fs';
 import { constants as osConstants, homedir, setPriority } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -282,6 +283,107 @@ export function resolveContainedPath(baseDir, relPath) {
     throw new Error(`Path escapes base directory: ${relPath}`);
   }
   return full;
+}
+
+function decodeSuiteMarketplace(marketplace) {
+  if (marketplace === undefined) return null;
+  if (!isPlainObject(marketplace)) throw new Error('suite.json marketplace must be a plain object');
+  const { path, stableId } = marketplace;
+  if (typeof path !== 'string' || /[\\:\u0000-\u001f\u007f-\u009f]/u.test(path)) {
+    throw new Error('suite.json marketplace.path must be a relative POSIX path inside the slot');
+  }
+  try { assertSafeRelPath(path); }
+  catch { throw new Error('suite.json marketplace.path must be a relative POSIX path inside the slot'); }
+  if (stableId !== undefined && (typeof stableId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/u.test(stableId))) {
+    throw new Error('suite.json marketplace.stableId must be a lowercase slug');
+  }
+  return marketplace;
+}
+
+export function resolveSuiteMarketplace(slotDir, marketplace) {
+  if (!marketplace) return null;
+  const base = realpathSync.native(slotDir);
+  const path = resolveContainedPath(slotDir, marketplace.path);
+  let target;
+  try { target = realpathSync.native(path); }
+  catch (err) {
+    if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+    throw new Error(`Marketplace target is not an installed directory: ${path}`, { cause: err });
+  }
+  const rel = relative(base, target);
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`Refusing marketplace target outside the slot: ${path}`);
+  }
+  if (!statSync(target).isDirectory()) throw new Error(`Marketplace target is not an installed directory: ${path}`);
+  return { target, stableId: marketplace.stableId ?? null, relativePath: marketplace.path };
+}
+
+export function unlinkMarketplaceLink(path) {
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) return false;
+  unlinkSync(path);
+  return true;
+}
+
+export function checkMarketplaceDestination(path, target) {
+  const existing = lstatSync(path, { throwIfNoEntry: false });
+  if (target && existing && !existing.isSymbolicLink()) {
+    throw new Error(`Refusing to replace non-link marketplace path ${path}; it may contain user files`);
+  }
+  return existing;
+}
+
+function syncMarketplaceLink(suiteDir, target) {
+  const path = join(suiteDir, 'marketplace');
+  const existing = checkMarketplaceDestination(path, target);
+  if (target === null && !existing?.isSymbolicLink()) return undefined;
+  const previous = existing ? readlinkSync(path) : null;
+  if (target === null) {
+    unlinkMarketplaceLink(path);
+    return previous;
+  }
+  if (previous !== null && relative(resolve(suiteDir, previous), resolve(suiteDir, target)) === '') return undefined;
+
+  const tmp = `${path}.tmp-${randomUUID()}`;
+  symlinkSync(target, tmp, process.platform === 'win32' ? 'junction' : 'dir');
+  try {
+    try {
+      renameSync(tmp, path);
+    } catch (err) {
+      if (process.platform !== 'win32' || !['EPERM', 'EEXIST', 'ENOTEMPTY', 'EACCES'].includes(err.code)
+        || !lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw err;
+      // Windows cannot rename over a junction. Keep the old link until the replacement succeeds.
+      const backup = `${tmp}-old`;
+      renameSync(path, backup);
+      try { renameSync(tmp, path); }
+      catch (swapError) {
+        renameSync(backup, path);
+        throw swapError;
+      }
+      try { unlinkMarketplaceLink(backup); } catch { /* GC retries orphaned links. */ }
+    }
+  } finally {
+    unlinkMarketplaceLink(tmp);
+  }
+  return previous;
+}
+
+export function selectSuiteSlot(suiteDir, pointer, marketplace) {
+  const previous = syncMarketplaceLink(suiteDir, marketplace?.target ?? null);
+  try { writeJson(join(suiteDir, 'current.json'), pointer); }
+  catch (err) {
+    if (previous !== undefined) syncMarketplaceLink(suiteDir, previous);
+    throw err;
+  }
+}
+
+export function inspectSuiteMarketplace(suiteDir, slot) {
+  if (!slot?.marketplace) return null;
+  const path = join(suiteDir, 'marketplace');
+  try {
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) return null;
+    const { stableId, target } = resolveSuiteMarketplace(slot.slotDir, slot.marketplace);
+    return relative(target, realpathSync.native(path)) === '' ? { path, stableId, target } : null;
+  } catch { return null; }
 }
 
 export function digest(bytes) {
@@ -974,6 +1076,7 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
   }
   const configOverlays = validateSuiteAppConfigMap(suite.configOverlays, 'suite.json configOverlays');
   const { resources, retirements } = decodeSuiteResourcesAndRetirements(suite);
+  const marketplace = decodeSuiteMarketplace(suite.marketplace);
 
   return {
     format: 'suite-v1',
@@ -992,6 +1095,7 @@ export function decodeSuiteManifest(suiteBytes, loadRelFile, platform = currentP
     slotFiles,
     apps,
     gates,
+    marketplace,
     resources,
     retirements,
     configDefaults,
@@ -1039,6 +1143,7 @@ export function readInstalledSuiteSlot(suiteDir) {
       aliases: decoded.aliases,
       release: decoded.release,
       apps: decoded.apps,
+      marketplace: decoded.marketplace,
       resources: decoded.resources,
       retirements: decoded.retirements,
       configDefaults: decoded.configDefaults,
@@ -1611,6 +1716,11 @@ function resourceKey(suiteId, kind, id) {
   return `${suiteId}:${kind}:${id}`;
 }
 
+function isOwnedMarketplace(item) {
+  return item?.kind === 'marketplace' && item.id === 'marketplace' && item.retentionClass === 'A'
+    && item.ownershipMode === 'managed' && typeof item.suiteDir === 'string' && isAbsolute(item.suiteDir);
+}
+
 function specHashOf(spec) {
   return digest(Buffer.from(JSON.stringify(spec), 'utf8')).slice(0, 16);
 }
@@ -1688,6 +1798,7 @@ export function collectDesiredResources(root, cfg, appliedState = null) {
   const systemDepOwners = new Map();
   const suiteRevisions = {};
   const unreadableSuites = new Set();
+  const marketplaces = new Map();
 
   for (const [suiteId, policy] of Object.entries(policies)) {
     const suiteDir = resolveSuiteDir(root, suiteId, policy);
@@ -1703,6 +1814,7 @@ export function collectDesiredResources(root, cfg, appliedState = null) {
       unreadableSuites.add(suiteId);
       continue;
     }
+    marketplaces.set(suiteId, { suiteDir, snap });
     if (snap.format !== 'suite-v1') continue;
 
     suiteRevisions[suiteId] = { revision: snap.revision, slotId: snap.shortSlotId, suiteDir };
@@ -1761,7 +1873,7 @@ export function collectDesiredResources(root, cfg, appliedState = null) {
     }
   }
 
-  return { desired, declaredRetirements, systemDepOwners, suiteRevisions, unreadableSuites };
+  return { desired, declaredRetirements, systemDepOwners, suiteRevisions, unreadableSuites, marketplaces };
 }
 
 /**
@@ -1769,7 +1881,7 @@ export function collectDesiredResources(root, cfg, appliedState = null) {
  */
 export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, nowIso = new Date().toISOString() } = {}) {
   const prev = readAppliedLedger(root);
-  const { desired, declaredRetirements, systemDepOwners, unreadableSuites } = collectDesiredResources(root, cfg, appliedState);
+  const { desired, declaredRetirements, systemDepOwners, unreadableSuites, marketplaces } = collectDesiredResources(root, cfg, appliedState);
 
   const nextActive = {};
   const nextOrphaned = { ...prev.orphaned };
@@ -1780,6 +1892,44 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
   const restored = [];
   const retired = [];
   const orphaned = [];
+  const marketplaceErrors = {};
+
+  for (const [suiteId, { suiteDir, snap }] of marketplaces) {
+    let spec;
+    try {
+      spec = resolveSuiteMarketplace(snap.slotDir, snap.marketplace);
+      syncMarketplaceLink(suiteDir, spec?.target ?? null);
+      if (spec) {
+        const k = resourceKey(suiteId, 'marketplace', 'marketplace');
+        desired[k] = {
+          key: k, suiteId, kind: 'marketplace', id: 'marketplace', retentionClass: 'A',
+          ownershipMode: 'managed', suiteDir, revision: snap.revision, specHash: specHashOf(spec), spec,
+        };
+      }
+    } catch (err) {
+      marketplaceErrors[suiteId] = err.message;
+      if (spec === undefined) {
+        // A damaged slot can make a previously valid projection point outside the slot.
+        try { unlinkMarketplaceLink(join(suiteDir, 'marketplace')); }
+        catch (unlinkError) { marketplaceErrors[suiteId] += `; link removal failed: ${unlinkError.message}`; }
+      }
+    }
+  }
+
+  // An older manager can carry an unknown Class A resource in its orphan map.
+  const projectedRoots = new Set(Object.values(desired).filter(isOwnedMarketplace).map(item => normPathKey(item.suiteDir)));
+  for (const [k, item] of Object.entries({ ...prev.orphaned, ...prev.active })) {
+    if (!isOwnedMarketplace(item) || unreadableSuites.has(item.suiteId) || Object.hasOwn(marketplaceErrors, item.suiteId)) continue;
+    if (desired[k]?.suiteDir === item.suiteDir) continue;
+    try {
+      if (!projectedRoots.has(normPathKey(item.suiteDir))) syncMarketplaceLink(item.suiteDir, null);
+      delete nextOrphaned[k];
+      if (!Object.hasOwn(desired, k)) retired.push(k);
+    } catch (err) {
+      marketplaceErrors[item.suiteId] = err.message;
+      delete desired[k];
+    }
+  }
 
   for (const [k, item] of Object.entries(desired)) {
     const existedActive = prev.active[k];
@@ -1851,6 +2001,10 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
         if (!systemDepOwners.has(prevItem.id)) systemDepOwners.set(prevItem.id, new Set());
         systemDepOwners.get(prevItem.id).add(prevItem.suiteId);
       }
+      continue;
+    }
+    if (isOwnedMarketplace(prevItem)) {
+      if (Object.hasOwn(marketplaceErrors, prevItem.suiteId)) nextActive[k] = prevItem;
       continue;
     }
     const explicitRet = declaredRetirements[k] || null;
@@ -1950,6 +2104,7 @@ export function reconcileDesiredStateLedger(root, cfg, { appliedState = null, no
     activeCount: Object.keys(nextActive).length,
     orphanedCount: Object.keys(nextOrphaned).length,
     ...(unreadableSuites.size ? { unreadableSuites: [...unreadableSuites].sort() } : {}),
+    ...(Object.keys(marketplaceErrors).length ? { marketplaceErrors } : {}),
     added, updated, restored, retired, orphaned,
     pendingMaintenanceCount: pendingMaintenance.length,
     pendingMaintenance,

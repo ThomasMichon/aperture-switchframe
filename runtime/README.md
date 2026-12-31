@@ -11,6 +11,7 @@ Per-user Windows runtime for Aperture Switchframe using Node.js 26 and Git for W
 - `%LOCALAPPDATA%\.aperture\e\<shortHash>\` — shared immutable prepared dependency environments (`venv`, `node_modules`), deduplicated by `envHash` and sealed with `.ready.json`.
 - `%LOCALAPPDATA%\<suiteId>\` — flat per-suite root directly under `%LOCALAPPDATA%` (outside `switchframe\`) to avoid Windows `MAX_PATH` exhaustion:
   - `bin\<cmd>.ps1`, `<cmd>.cmd` — stable outer command stubs created once.
+  - `marketplace\` — optional directory link to the selected slot's local plugin marketplace.
   - `v\<shortSlotId>\` — immutable `suite-v1` slots (`suite.json`, split `manifest\`, verified app files, `node_modules` junction when applicable, `metadata.json`). Legacy `versions\<revision>\` slots remain supported for already-enrolled suites.
   - `state\<appId>\` — durable per-app user data.
   - `runtime\peers\` — dated per-generation peer heartbeats (`starting` / `ready` / `retired`).
@@ -68,6 +69,19 @@ node .\runtime\cli.mjs bootstrap .\pilot-config.json --root "$env:LOCALAPPDATA\.
 - `local-pin`: follows only the 40-character commit SHA in a pin file owned by **another local repository checkout** (`pinCheckout`, `pinBranch` defaulting to `HEAD`, `pinFile` defaulting to `suite-commit.txt`, optional `readWorkingTree`). Never mutates or fetches that checkout.
 - `local-dev`: provisions an empty local staging folder; updates only when a user or agent promotes a footprint there.
 - `local-folder`: updates only when the configured local folder's footprint changes.
+
+## Local plugin marketplace
+
+To publish a local plugin marketplace, include its files in the release and add this optional declaration to `suite.json`:
+
+```json
+"marketplace": {
+  "path": "plugins",
+  "stableId": "demo-local"
+}
+```
+
+`path` uses forward slashes and names a directory inside the installed slot. `stableId` is optional. Give consumers `<suiteDir>/marketplace` as the registration path. It follows the active release through upgrades and rollbacks. `switchframe status --json` reports the path, stable ID, and current target under `suites.<suiteId>.marketplace`, or `null` if there is no active projection.
 
 ## Qualification
 

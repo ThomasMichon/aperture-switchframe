@@ -16,7 +16,7 @@ import {
   loadoutDir, loadoutPointerPath, publishNewFolder, readEffectiveLoadout,
   readInstalledSuiteSlot, readJson, readRegular, reconcileDesiredStateLedger,
   resolveCachePaths, resolveContainedPath, resolveSuiteDir, setBelowNormalPriority,
-  sharedBinDir, sweepOrphanedLedgerResources, writeJson,
+  sharedBinDir, sweepOrphanedLedgerResources, unlinkMarketplaceLink, writeJson,
 } from './store.mjs';
 
 const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
@@ -821,6 +821,7 @@ export function runGarbageCollection(root, cfg) {
   // 5. Sweep orphaned Switchframe temp entries left behind by interrupted/crashed operations.
   const orphanTempRe = /^(?:\.pending-|\.tmp-|\.tmp-env-|\.gh-rel-|\.git-init-|\.git-fp-|\.selfcheck-|\.uac-reg-)|\.dl-\d+-\d+$|\.tmp\.\d+$/u;
   const tempCutoffMs = Date.now() - cachePaths.tempMaxAgeMs;
+  const marketplaceTempRoots = new Set(gcSuiteEntries.map(({ suiteDir }) => suiteDir));
   const tempScanDirs = new Set([
     root,
     join(root, 'bin'),
@@ -849,10 +850,19 @@ export function runGarbageCollection(root, cfg) {
       const dirSt = lstatSync(dir, { throwIfNoEntry: false });
       if (!dirSt || !dirSt.isDirectory() || dirSt.isSymbolicLink()) continue;
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (!orphanTempRe.test(entry.name)) continue;
+        const marketplaceTemp = marketplaceTempRoots.has(dir) && entry.name.startsWith('marketplace.tmp-');
+        if (!marketplaceTemp && !orphanTempRe.test(entry.name)) continue;
         const full = join(dir, entry.name);
         const st = lstatSync(full, { throwIfNoEntry: false });
         if (!st || st.mtimeMs > tempCutoffMs) continue;
+        if (marketplaceTemp) {
+          try {
+            if (unlinkMarketplaceLink(full)) removed.orphanTemps.push(entry.name);
+          } catch (err) {
+            deferred.push({ path: full, reason: err.code || err.message });
+          }
+          continue;
+        }
         const bytes = st.isDirectory() ? dirSizeBytes(full) : st.size;
         if (safeRemovePath(full, deferred)) {
           removed.orphanTemps.push(entry.name);
