@@ -266,7 +266,28 @@ export function triggerLaunchdAgent(taskName, { runner = null } = {}) {
 // --- Linux systemd --user (per-user ~/.config/systemd/user, zero sudo) ---
 
 export function systemdUnitBase(taskName) {
-  return `aperture-switchframe-${sanitizeIdentifier(taskName, 'supervisor')}`;
+  const clean = sanitizeIdentifier(taskName, 'supervisor');
+  if (clean === 'aperture-switchframe' || clean.startsWith('aperture-switchframe-')) {
+    return clean;
+  }
+  return `aperture-switchframe-${clean}`;
+}
+
+function legacyDoubledSystemdUnitBase(taskName) {
+  const clean = sanitizeIdentifier(taskName, 'supervisor');
+  if (clean === 'aperture-switchframe' || clean.startsWith('aperture-switchframe-')) {
+    return `aperture-switchframe-${clean}`;
+  }
+  return null;
+}
+
+function resolveExistingSystemdUnitBase(taskName, unitDir, exts = ['.service']) {
+  const list = Array.isArray(exts) ? exts : [exts];
+  const primary = systemdUnitBase(taskName);
+  if (list.some(ext => existsSync(join(unitDir, `${primary}${ext}`)))) return primary;
+  const legacy = legacyDoubledSystemdUnitBase(taskName);
+  if (legacy && list.some(ext => existsSync(join(unitDir, `${legacy}${ext}`)))) return legacy;
+  return primary;
 }
 
 export function systemdUserDir(homeDir = homedir(), xdgConfigHome = process.env.XDG_CONFIG_HOME) {
@@ -379,9 +400,23 @@ export function registerSystemdUserService(root, taskName, cadenceMinutes, nodeE
       error: (reload.stderr || reload.stdout || reload.error?.message || '').trim(),
     };
   }
-  // Stop and disable any obsolete mode unit before enabling the replacement mode!
+  // Stop and disable any obsolete mode unit (or legacy double-prefixed unit) before enabling the replacement mode!
   const obsoleteUnit = taskMode === 'supervisor' ? timerName : serviceName;
   exec('systemctl', ['--user', 'disable', '--now', obsoleteUnit]);
+  const legacyBase = legacyDoubledSystemdUnitBase(taskName);
+  if (legacyBase && legacyBase !== base) {
+    const legacySvc = `${legacyBase}.service`;
+    const legacyTmr = `${legacyBase}.timer`;
+    const legacySvcPath = join(unitDir, legacySvc);
+    const legacyTmrPath = join(unitDir, legacyTmr);
+    if (existsSync(legacySvcPath) || existsSync(legacyTmrPath)) {
+      exec('systemctl', ['--user', 'disable', '--now', legacyTmr]);
+      exec('systemctl', ['--user', 'disable', '--now', legacySvc]);
+      if (existsSync(legacyTmrPath)) rmSync(legacyTmrPath, { force: true });
+      if (existsSync(legacySvcPath)) rmSync(legacySvcPath, { force: true });
+      exec('systemctl', ['--user', 'daemon-reload']);
+    }
+  }
 
   const targetUnit = taskMode === 'supervisor' ? serviceName : timerName;
   const en = exec('systemctl', ['--user', 'enable', '--now', targetUnit]);
@@ -413,7 +448,7 @@ export function unregisterSystemdUserService(taskName, {
   runner = null,
 } = {}) {
   const unitDir = systemdUserDir(homeDir, xdgConfigHome);
-  const base = systemdUnitBase(taskName);
+  const base = resolveExistingSystemdUnitBase(taskName, unitDir, ['.service', '.timer']);
   const serviceName = `${base}.service`;
   const timerName = `${base}.timer`;
   const servicePath = join(unitDir, serviceName);
@@ -475,7 +510,7 @@ export function ensureSystemdUserKillMode(taskName, {
   runner = null,
 } = {}) {
   const unitDir = systemdUserDir(homeDir, xdgConfigHome);
-  const serviceName = `${systemdUnitBase(taskName)}.service`;
+  const serviceName = `${resolveExistingSystemdUnitBase(taskName, unitDir, '.service')}.service`;
   const servicePath = join(unitDir, serviceName);
   if (!existsSync(servicePath)) {
     return { ok: true, changed: false, reason: 'unit-missing', unit: serviceName, servicePath };
@@ -570,8 +605,9 @@ export function querySystemdUserService(taskName, {
   runner = null,
 } = {}) {
   const unitDir = systemdUserDir(homeDir, xdgConfigHome);
-  const base = systemdUnitBase(taskName);
-  const unit = taskMode === 'supervisor' ? `${base}.service` : `${base}.timer`;
+  const ext = taskMode === 'supervisor' ? '.service' : '.timer';
+  const base = resolveExistingSystemdUnitBase(taskName, unitDir, ext);
+  const unit = `${base}${ext}`;
   const unitPath = join(unitDir, unit);
   const exec = runner || ((cmd, args) => spawnSync(cmd, args, {
     env: buildMinimalEnv(),
@@ -601,8 +637,14 @@ export function querySystemdUserService(taskName, {
   };
 }
 
-export function triggerSystemdUserService(taskName, { runner = null, noBlock = true } = {}) {
-  const unit = `${systemdUnitBase(taskName)}.service`;
+export function triggerSystemdUserService(taskName, {
+  homeDir = homedir(),
+  xdgConfigHome = process.env.XDG_CONFIG_HOME,
+  runner = null,
+  noBlock = true,
+} = {}) {
+  const unitDir = systemdUserDir(homeDir, xdgConfigHome);
+  const unit = `${resolveExistingSystemdUnitBase(taskName, unitDir, '.service')}.service`;
   const exec = runner || ((cmd, args) => spawnSync(cmd, args, {
     env: buildMinimalEnv(),
     stdio: ['ignore', 'pipe', 'pipe'],
