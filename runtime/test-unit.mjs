@@ -893,6 +893,8 @@ describe('switchframe pure unit contracts', () => {
 
     // Linux systemd --user service + timer rendering, success path, and no-systemd container fallback.
     assert.equal(systemdUnitBase('SfLinuxTest'), 'aperture-switchframe-sflinuxtest');
+    assert.equal(systemdUnitBase('aperture-switchframe'), 'aperture-switchframe');
+    assert.equal(systemdUnitBase('Aperture-Switchframe-Reconcile'), 'aperture-switchframe-reconcile');
     const svc = renderSystemdUserService({
       root: sfRoot, taskName: 'SfLinuxTest', nodeExe: '/usr/bin/node', taskMode: 'supervisor', homeDir: posixHome,
     });
@@ -964,6 +966,40 @@ describe('switchframe pure unit contracts', () => {
     const unLin = unregisterSystemdUserService('SfLinuxTest', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
     assert.equal(unLin.removed, true);
     assert.equal(existsSync(regLin.servicePath), false);
+
+    // Legacy double-prefixed unit on disk is still discovered by query/heal/trigger/unregister, and avoided on new registration.
+    const legacyDoublePath = join(xdg, 'systemd', 'user', 'aperture-switchframe-aperture-switchframe-reconcile.service');
+    writeFileSync(legacyDoublePath, '[Unit]\nDescription=LegacyDouble\n\n[Service]\nType=simple\nExecStart=/usr/bin/node /tmp/dispatch.mjs supervisor\n');
+    const qDouble = querySystemdUserService('Aperture-Switchframe-Reconcile', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
+    assert.equal(qDouble.name, 'aperture-switchframe-aperture-switchframe-reconcile.service');
+    assert.equal(qDouble.killMode, 'control-group');
+    const healDouble = ensureSystemdUserKillMode('Aperture-Switchframe-Reconcile', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
+    assert.equal(healDouble.ok, true);
+    assert.equal(healDouble.changed, true);
+    assert.equal(healDouble.unit, 'aperture-switchframe-aperture-switchframe-reconcile.service');
+    const trigDouble = triggerSystemdUserService('Aperture-Switchframe-Reconcile', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
+    assert.equal(trigDouble.unit, 'aperture-switchframe-aperture-switchframe-reconcile.service');
+    const unDouble = unregisterSystemdUserService('Aperture-Switchframe-Reconcile', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
+    assert.equal(unDouble.removed, true);
+    assert.equal(existsSync(legacyDoublePath), false);
+
+    // When canonical and legacy units coexist, unregister removes both; and failed re-registration preserves legacy unit.
+    const canonicalPath = join(xdg, 'systemd', 'user', 'aperture-switchframe-reconcile.service');
+    writeFileSync(legacyDoublePath, '[Unit]\nDescription=LegacyDouble\n\n[Service]\nType=simple\nExecStart=/usr/bin/node /tmp/dispatch.mjs supervisor\n');
+    const failEnableRunner = (_cmd, args) => {
+      if (args.includes('enable')) return { status: 1, stdout: '', stderr: 'enable failed' };
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const failedReg = registerSystemdUserService(sfRoot, 'Aperture-Switchframe-Reconcile', 240, '/usr/bin/node', {
+      homeDir: posixHome, xdgConfigHome: xdg, runner: failEnableRunner,
+    });
+    assert.equal(failedReg.registered, false);
+    assert.equal(existsSync(legacyDoublePath), true, 'legacy unit must stay intact when replacement enable fails');
+    assert.equal(existsSync(canonicalPath), true);
+    const unBoth = unregisterSystemdUserService('Aperture-Switchframe-Reconcile', { homeDir: posixHome, xdgConfigHome: xdg, runner: mockSystemctl });
+    assert.equal(unBoth.removed, true);
+    assert.equal(existsSync(canonicalPath), false);
+    assert.equal(existsSync(legacyDoublePath), false);
   });
 
   test('Idle-footprint regression check enforces budgets.json RSS and 50-cycle retained heap limits', () => {
