@@ -400,23 +400,9 @@ export function registerSystemdUserService(root, taskName, cadenceMinutes, nodeE
       error: (reload.stderr || reload.stdout || reload.error?.message || '').trim(),
     };
   }
-  // Stop and disable any obsolete mode unit (or legacy double-prefixed unit) before enabling the replacement mode!
+  // Stop and disable any obsolete mode unit before enabling the replacement mode!
   const obsoleteUnit = taskMode === 'supervisor' ? timerName : serviceName;
   exec('systemctl', ['--user', 'disable', '--now', obsoleteUnit]);
-  const legacyBase = legacyDoubledSystemdUnitBase(taskName);
-  if (legacyBase && legacyBase !== base) {
-    const legacySvc = `${legacyBase}.service`;
-    const legacyTmr = `${legacyBase}.timer`;
-    const legacySvcPath = join(unitDir, legacySvc);
-    const legacyTmrPath = join(unitDir, legacyTmr);
-    if (existsSync(legacySvcPath) || existsSync(legacyTmrPath)) {
-      exec('systemctl', ['--user', 'disable', '--now', legacyTmr]);
-      exec('systemctl', ['--user', 'disable', '--now', legacySvc]);
-      if (existsSync(legacyTmrPath)) rmSync(legacyTmrPath, { force: true });
-      if (existsSync(legacySvcPath)) rmSync(legacySvcPath, { force: true });
-      exec('systemctl', ['--user', 'daemon-reload']);
-    }
-  }
 
   const targetUnit = taskMode === 'supervisor' ? serviceName : timerName;
   const en = exec('systemctl', ['--user', 'enable', '--now', targetUnit]);
@@ -430,6 +416,21 @@ export function registerSystemdUserService(root, taskName, cadenceMinutes, nodeE
       systemdAvailable: true,
       error: (en.stderr || en.stdout || en.error?.message || 'systemctl enable failed').trim(),
     };
+  }
+  // Remove any obsolete legacy double-prefixed unit only AFTER replacement activation succeeds!
+  const legacyBase = legacyDoubledSystemdUnitBase(taskName);
+  if (legacyBase && legacyBase !== base) {
+    const legacySvc = `${legacyBase}.service`;
+    const legacyTmr = `${legacyBase}.timer`;
+    const legacySvcPath = join(unitDir, legacySvc);
+    const legacyTmrPath = join(unitDir, legacyTmr);
+    if (existsSync(legacySvcPath) || existsSync(legacyTmrPath)) {
+      exec('systemctl', ['--user', 'disable', '--now', legacyTmr]);
+      exec('systemctl', ['--user', 'disable', '--now', legacySvc]);
+      if (existsSync(legacyTmrPath)) rmSync(legacyTmrPath, { force: true });
+      if (existsSync(legacySvcPath)) rmSync(legacySvcPath, { force: true });
+      exec('systemctl', ['--user', 'daemon-reload']);
+    }
   }
   return {
     registered: true,
@@ -448,12 +449,11 @@ export function unregisterSystemdUserService(taskName, {
   runner = null,
 } = {}) {
   const unitDir = systemdUserDir(homeDir, xdgConfigHome);
-  const base = resolveExistingSystemdUnitBase(taskName, unitDir, ['.service', '.timer']);
-  const serviceName = `${base}.service`;
-  const timerName = `${base}.timer`;
+  const primaryBase = systemdUnitBase(taskName);
+  const legacyBase = legacyDoubledSystemdUnitBase(taskName);
+  const bases = legacyBase && legacyBase !== primaryBase ? [primaryBase, legacyBase] : [primaryBase];
+  const serviceName = `${resolveExistingSystemdUnitBase(taskName, unitDir, ['.service', '.timer'])}.service`;
   const servicePath = join(unitDir, serviceName);
-  const timerPath = join(unitDir, timerName);
-  const existed = existsSync(servicePath) || existsSync(timerPath);
 
   const exec = runner || ((cmd, args) => spawnSync(cmd, args, {
     env: buildMinimalEnv(),
@@ -462,12 +462,23 @@ export function unregisterSystemdUserService(taskName, {
     encoding: 'utf8',
     timeout: 10_000,
   }));
-  exec('systemctl', ['--user', 'disable', '--now', timerName]);
-  exec('systemctl', ['--user', 'disable', '--now', serviceName]);
-  if (existsSync(timerPath)) rmSync(timerPath, { force: true });
-  if (existsSync(servicePath)) rmSync(servicePath, { force: true });
-  if (existed) exec('systemctl', ['--user', 'daemon-reload']);
-  return { removed: existed, backend: 'systemd-user', unit: serviceName, servicePath };
+
+  let removed = false;
+  for (const b of bases) {
+    const svc = `${b}.service`;
+    const tmr = `${b}.timer`;
+    const svcPath = join(unitDir, svc);
+    const tmrPath = join(unitDir, tmr);
+    const existed = existsSync(svcPath) || existsSync(tmrPath);
+    if (!existed && b !== primaryBase) continue;
+    exec('systemctl', ['--user', 'disable', '--now', tmr]);
+    exec('systemctl', ['--user', 'disable', '--now', svc]);
+    if (existsSync(tmrPath)) rmSync(tmrPath, { force: true });
+    if (existsSync(svcPath)) rmSync(svcPath, { force: true });
+    if (existed) removed = true;
+  }
+  if (removed) exec('systemctl', ['--user', 'daemon-reload']);
+  return { removed, backend: 'systemd-user', unit: serviceName, servicePath };
 }
 
 const VALID_KILL_MODES = new Set(['control-group', 'process', 'mixed', 'none']);
