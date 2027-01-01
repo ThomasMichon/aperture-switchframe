@@ -405,11 +405,14 @@ async function exercise(root) {
     const auxGen1Retired = await waitPeer('aux-svc', 1, 'retired');
     assert.equal(jsGen1Retired.status, 'retired');
     assert.equal(auxGen1Retired.status, 'retired');
+    await waitForPeerExit(jsGen1.pid);
+    await waitForPeerExit(auxGen1.pid);
 
     // Verify Named Pipe service restart replaces PID cleanly.
     const restarted = await runNode(dispatch, ['service', 'restart', 'multi-demo/js-svc'], installRoot);
     assert.equal(restarted.ok, true);
     assert.notEqual(restarted.pid, jsGen2.pid);
+    await waitForPeerExit(jsGen2.pid);
 
     // 5. Verify backup config poll updates configPolls & reloads config live without restart.
     const cfgBefore = readJson(join(installRoot, 'config.json'));
@@ -447,10 +450,11 @@ async function exercise(root) {
     assert.equal(promotedJsEnv.packages[0].sources[0], `gh-release:acme/multi-demo@v2.0.0/${jsV2SimName}`);
 
     await runNode(dispatch, ['check'], installRoot);
-    await waitPeer('aux-svc', 3, 'ready');
+    const auxGen3 = await waitPeer('aux-svc', 3, 'ready');
     const jsGen3 = await waitPeer('js-svc', 3, 'ready');
     assert.equal(jsGen3.pkg, 'js-archive-2.0.0-sim-release', 'Simulated gh-release asset was not consumed');
     await waitPeer('aux-svc', 2, 'retired');
+    await waitForPeerExit(auxGen2.pid);
     await waitForPeerExit(restarted.pid);
 
     const jsPkgV2Ref = { name: 'aperture-js', version: '2.0.0', filename: jsV2SimName, sha256: jsV2SimSha, sources: [`gh-release:acme/multi-demo@v2.0.0/${jsV2SimName}`] };
@@ -458,7 +462,9 @@ async function exercise(root) {
     await runNode(CLI, ['promote', draftDir, stagingDir], root);
     const r4 = await runNode(dispatch, ['check'], installRoot);
     await waitPeer('aux-svc', 4, 'ready');
+    await waitPeer('js-svc', 4, 'ready');
     await waitPeer('aux-svc', 3, 'retired');
+    await waitForPeerExit(auxGen3.pid);
     await waitForPeerExit(jsGen3.pid);
 
     // Trigger explicit GC once old peers finished draining; verify obsolete slots (Gen 1 & 2),
