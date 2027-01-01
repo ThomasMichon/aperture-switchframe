@@ -3130,10 +3130,12 @@ export async function doctor(rootInput) {
 
   let pipeOk = false;
   let pipePid = null;
+  let pipeManagerVersion = null;
   try {
     const ping = await sendSupervisorCommand(root, { cmd: 'ping' }, { timeoutMs: 1500 });
     pipeOk = Boolean(ping?.ok);
     pipePid = ping?.pid ?? null;
+    pipeManagerVersion = typeof ping?.managerVersion === 'string' ? ping.managerVersion : null;
   } catch { /* Supervisor may be stopped. */ }
 
   let taskInfo = { checked: false };
@@ -3243,8 +3245,8 @@ export async function doctor(rootInput) {
     checkedAt: new Date().toISOString(),
     root,
     tools,
-    manager: { activeVersion: curMgr.version, verified: mgrVerified },
-    supervisor: { pipe: supervisorPipePath(root), pipeOk, pid: pipePid },
+    manager: { activeVersion: curMgr.version, commit: curMgr.commit ?? null, verified: mgrVerified },
+    supervisor: { pipe: supervisorPipePath(root), pipeOk, pid: pipePid, managerVersion: pipeManagerVersion },
     task: taskInfo,
     cache,
     suites,
