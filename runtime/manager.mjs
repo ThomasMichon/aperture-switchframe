@@ -1359,8 +1359,8 @@ function readGitFootprint(storeDir, commit) {
     };
     const decoded = decodeSuiteManifest(suiteBytes, loadRelFile);
     const loadArtifact = rel => reader.readFile(rel, 64 * 1024 * 1024);
-    const loadArtifacts = rels => reader.readFiles(rels, 64 * 1024 * 1024);
-    return { waiting: false, footprint: decoded, loadArtifact, loadArtifacts, commit };
+    const visitArtifacts = (rels, onFile) => reader.visitFiles(rels, onFile, 64 * 1024 * 1024);
+    return { waiting: false, footprint: decoded, loadArtifact, visitArtifacts, commit };
   }
   const bytes = reader.readFile('catalog.json', CATALOG_LIMIT);
   const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
@@ -1369,10 +1369,9 @@ function readGitFootprint(storeDir, commit) {
     try {
       mkdirSync(join(tmp, 'objects'));
       const ids = Object.values(parsed.files || {}).filter(id => typeof id === 'string' && /^[a-f0-9]{64}$/u.test(id));
-      const objFiles = reader.readFiles(ids.map(id => `objects/${id}.json`), CATALOG_LIMIT);
-      for (const id of ids) {
-        writeFileSync(join(tmp, 'objects', `${id}.json`), objFiles.get(`objects/${id}.json`), { flag: 'wx' });
-      }
+      reader.visitFiles(ids.map(id => `objects/${id}.json`), (rel, objBytes) => {
+        writeFileSync(join(tmp, rel), objBytes, { flag: 'wx' });
+      }, CATALOG_LIMIT);
       return { waiting: false, footprint: decodeFootprint(bytes, tmp), commit };
     } finally {
       rmSync(tmp, { recursive: true, force: true });
@@ -1449,12 +1448,8 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
         ensureDir(dirname(dest));
         writeFileSync(dest, bytes, { flag: 'wx' });
       }
-      const slotEntries = Object.entries(fp.slotFiles);
-      const preloadedArtifacts = typeof candidate.loadArtifacts === 'function'
-        ? candidate.loadArtifacts(slotEntries.map(([rel]) => rel))
-        : null;
-      for (const [rel, expectedSha] of slotEntries) {
-        const bytes = preloadedArtifacts ? preloadedArtifacts.get(rel) : candidate.loadArtifact(rel);
+      const writeVerifiedSlotFile = (rel, bytes) => {
+        const expectedSha = fp.slotFiles[rel];
         const actualSha = digest(bytes);
         if (actualSha !== expectedSha) {
           throw new Error(`Suite file SHA-256 mismatch for ${rel}: expected ${expectedSha}, got ${actualSha}`);
@@ -1462,6 +1457,14 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
         const dest = resolveContainedPath(pending, rel);
         ensureDir(dirname(dest));
         writeFileSync(dest, bytes, { flag: 'wx' });
+      };
+      const slotRelPaths = Object.keys(fp.slotFiles);
+      if (typeof candidate.visitArtifacts === 'function') {
+        candidate.visitArtifacts(slotRelPaths, writeVerifiedSlotFile);
+      } else {
+        for (const rel of slotRelPaths) {
+          writeVerifiedSlotFile(rel, candidate.loadArtifact(rel));
+        }
       }
       linkSlotEnvironments(pending, fp, prov.envDirs);
       writeFileSync(join(pending, 'metadata.json'), `${JSON.stringify({

@@ -321,11 +321,15 @@ export function parseCatFileBatchOutput(buf, expectedItems) {
   return bytesByOid;
 }
 
-export function createCommitReader(storeDir, commitSha) {
+export function createCommitReader(storeDir, commitSha, {
+  runGitFn = runGit,
+  maxBatchBytes = CAT_FILE_BATCH_MAX_BYTES,
+  maxBatchItems = CAT_FILE_BATCH_MAX_ITEMS,
+} = {}) {
   if (typeof commitSha !== 'string' || !OID_RE.test(commitSha)) {
     throw new Error(`Expected full 40-char commit SHA, got: ${commitSha}`);
   }
-  const raw = runGit(storeDir, ['ls-tree', '--full-tree', '-r', '-l', '-z', commitSha], {
+  const raw = runGitFn(storeDir, ['ls-tree', '--full-tree', '-r', '-l', '-z', commitSha], {
     maxBuffer: 32 * 1024 * 1024,
   }).toString();
   const entries = new Map();
@@ -340,48 +344,54 @@ export function createCommitReader(storeDir, commitSha) {
     entries.set(filePath, { oid: match[1], size: Number(match[2]) });
   }
 
-  function readFiles(filePaths, limit = FILE_LIMIT) {
-    const result = new Map();
-    if (!filePaths.length) return result;
+  function visitFiles(filePaths, onFile, limit = FILE_LIMIT) {
+    if (!filePaths.length) return;
     const uniqueByOid = new Map();
-    const requested = [];
+    const pathsByOid = new Map();
     for (const filePath of filePaths) {
       const entry = entries.get(filePath);
       if (!entry) throw new Error(`Committed regular file not found: ${filePath} at ${commitSha}`);
       if (entry.size > limit) throw new Error(`Committed file exceeds size limit: ${filePath} (${entry.size} bytes)`);
-      requested.push({ filePath, oid: entry.oid });
       if (!uniqueByOid.has(entry.oid)) {
         uniqueByOid.set(entry.oid, { oid: entry.oid, size: entry.size, samplePath: filePath });
+        pathsByOid.set(entry.oid, [filePath]);
+      } else {
+        pathsByOid.get(entry.oid).push(filePath);
       }
     }
 
-    const bytesByOid = new Map();
     const allItems = [...uniqueByOid.values()];
     let i = 0;
     while (i < allItems.length) {
       const batch = [];
       let batchBytes = 0;
-      while (i < allItems.length && batch.length < CAT_FILE_BATCH_MAX_ITEMS) {
+      while (i < allItems.length && batch.length < maxBatchItems) {
         const item = allItems[i];
         const estimated = item.size + 64;
-        if (batch.length > 0 && batchBytes + estimated > CAT_FILE_BATCH_MAX_BYTES) break;
+        if (batch.length > 0 && batchBytes + estimated > maxBatchBytes) break;
         batch.push(item);
         batchBytes += estimated;
         i++;
       }
       const input = `${batch.map(b => b.oid).join('\n')}\n`;
-      const out = runGit(storeDir, ['cat-file', '--batch'], {
+      const out = runGitFn(storeDir, ['cat-file', '--batch'], {
         input,
         binary: true,
         maxBuffer: batchBytes + 128 * 1024,
       });
       const parsed = parseCatFileBatchOutput(out, batch);
-      for (const [oid, bytes] of parsed) bytesByOid.set(oid, bytes);
+      for (const item of batch) {
+        const bytes = parsed.get(item.oid);
+        for (const filePath of pathsByOid.get(item.oid)) {
+          onFile(filePath, bytes);
+        }
+      }
     }
+  }
 
-    for (const { filePath, oid } of requested) {
-      result.set(filePath, bytesByOid.get(oid));
-    }
+  function readFiles(filePaths, limit = FILE_LIMIT) {
+    const result = new Map();
+    visitFiles(filePaths, (filePath, bytes) => { result.set(filePath, bytes); }, limit);
     return result;
   }
 
@@ -394,6 +404,7 @@ export function createCommitReader(storeDir, commitSha) {
       return readFiles([filePath], limit).get(filePath);
     },
     readFiles,
+    visitFiles,
   };
 }
 

@@ -2477,27 +2477,66 @@ describe('switchframe pure unit contracts', () => {
     );
   });
 
-  test('createCommitReader batches multi-file Git reads, deduplicates blobs, and enforces guards', () => {
-    const rev = childProcess.spawnSync('git', ['rev-parse', 'HEAD'], {
-      cwd: REPO_ROOT,
-      windowsHide: true,
-      encoding: 'utf8',
+  test('createCommitReader streams bounded batches, deduplicates blobs, ignores non-regular modes, and enforces guards', () => {
+    const blobOid = b => createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex');
+    const sharedBytes = Buffer.from('shared-content\n', 'utf8');
+    const binBytes = Buffer.from([0x00, 0x0a, 0xde, 0xad, 0xbe, 0xef]);
+    const thirdBytes = Buffer.from('third-file-payload', 'utf8');
+    const sharedOid = blobOid(sharedBytes);
+    const binOid = blobOid(binBytes);
+    const thirdOid = blobOid(thirdBytes);
+    const blobs = new Map([
+      [sharedOid, sharedBytes],
+      [binOid, binBytes],
+      [thirdOid, thirdBytes],
+    ]);
+    const lsTreeOut = [
+      `100644 blob ${sharedOid} ${String(sharedBytes.length).padStart(7)}\talpha.txt`,
+      `100644 blob ${sharedOid} ${String(sharedBytes.length).padStart(7)}\tnested/dup.txt`,
+      `100644 blob ${binOid} ${String(binBytes.length).padStart(7)}\tnested/blob.bin`,
+      `100644 blob ${thirdOid} ${String(thirdBytes.length).padStart(7)}\tthird.txt`,
+      `120000 blob ${sharedOid} ${String(sharedBytes.length).padStart(7)}\tsymlink.txt`,
+      `100755 blob ${sharedOid} ${String(sharedBytes.length).padStart(7)}\texec.sh`,
+    ].join('\0') + '\0';
+
+    const batchCalls = [];
+    const mockRunGit = (_cwd, args, opts = {}) => {
+      if (args[0] === 'ls-tree') return lsTreeOut;
+      if (args[0] === 'cat-file') {
+        const oids = String(opts.input || '').trim().split('\n').filter(Boolean);
+        batchCalls.push(oids);
+        return Buffer.concat(oids.map(oid => {
+          const body = blobs.get(oid);
+          return Buffer.concat([Buffer.from(`${oid} blob ${body.length}\n`, 'utf8'), body, Buffer.from('\n', 'utf8')]);
+        }));
+      }
+      throw new Error(`Unexpected git args: ${args.join(' ')}`);
+    };
+
+    const sha = 'a'.repeat(40);
+    const reader = createCommitReader('/virtual/store', sha, { runGitFn: mockRunGit, maxBatchItems: 2 });
+    assert.equal(reader.hasFile('alpha.txt'), true);
+    assert.equal(reader.hasFile('nested/dup.txt'), true);
+    assert.equal(reader.hasFile('symlink.txt'), false, 'symlinks (120000) must be excluded');
+    assert.equal(reader.hasFile('exec.sh'), false, 'executable files (100755) must be excluded');
+    assert.equal(reader.hasFile('missing.txt'), false);
+
+    // 4 paths covering 3 unique OIDs with maxBatchItems=2 -> exactly 2 cat-file --batch calls (2 + 1).
+    const visited = [];
+    reader.visitFiles(['alpha.txt', 'nested/dup.txt', 'nested/blob.bin', 'third.txt'], (rel, bytes) => {
+      visited.push([rel, Buffer.from(bytes)]);
     });
-    assert.equal(rev.status, 0, rev.stderr);
-    const sha = rev.stdout.trim();
+    assert.equal(batchCalls.length, 2);
+    assert.deepEqual(batchCalls[0], [sharedOid, binOid]);
+    assert.deepEqual(batchCalls[1], [thirdOid]);
+    const visitedMap = new Map(visited);
+    assert.deepEqual(visitedMap.get('alpha.txt'), sharedBytes);
+    assert.deepEqual(visitedMap.get('nested/dup.txt'), sharedBytes);
+    assert.deepEqual(visitedMap.get('nested/blob.bin'), binBytes);
+    assert.deepEqual(visitedMap.get('third.txt'), thirdBytes);
+    assert.deepEqual(reader.readFile('nested/blob.bin'), binBytes);
 
-    const reader = createCommitReader(REPO_ROOT, sha);
-    assert.equal(reader.hasFile('budgets.json'), true);
-    assert.equal(reader.hasFile('runtime/git.mjs'), true);
-    assert.equal(reader.hasFile('nonexistent-file-xyz.txt'), false);
-
-    const batch = reader.readFiles(['budgets.json', 'runtime/git.mjs', 'budgets.json']);
-    const budgetsObj = JSON.parse(batch.get('budgets.json').toString('utf8'));
-    assert.equal(budgetsObj.schemaVersion, 1);
-    assert.ok(batch.get('runtime/git.mjs').length > 100);
-    assert.deepEqual(reader.readFile('budgets.json'), batch.get('budgets.json'));
-
-    assert.throws(() => reader.readFile('nonexistent-file-xyz.txt'), /Committed regular file not found/u);
-    assert.throws(() => reader.readFiles(['budgets.json'], 4), /exceeds size limit/u);
+    assert.throws(() => reader.readFile('missing.txt'), /Committed regular file not found/u);
+    assert.throws(() => reader.readFiles(['alpha.txt'], 4), /exceeds size limit/u);
   });
 });
