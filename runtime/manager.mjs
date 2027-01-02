@@ -1438,7 +1438,7 @@ function resolveSuiteCandidate(root, suiteId, policy, before, { attended = false
   throw new Error(`Unsupported suite mode: ${policy.mode}`);
 }
 
-async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, managerVersion, before, { stageOnly = false, deferLedgerWrite = false } = {}) {
+export async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, managerVersion, before, { stageOnly = false, deferLedgerWrite = false } = {}) {
   const suiteDir = ensureDir(resolveSuiteDir(root, suiteId, policy));
   const fp = candidate.footprint;
   const nextGeneration = (before?.generation ?? 0) + 1;

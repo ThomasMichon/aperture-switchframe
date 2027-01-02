@@ -14,7 +14,7 @@ import { validateBranch, validateRepoUrl, classifyRemote, createCommitReader, pa
 import {
   RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, classifyReleaseTrack, clearSquawks,
   createJobDispatchCoordinator, drainGates, exportGates,
-  formatInitConfirmationSummary, ledger as readLedgerFromManager, listSquawks, parseSuiteFlagEntry,
+  formatInitConfirmationSummary, installSuiteFootprint, ledger as readLedgerFromManager, listSquawks, parseSuiteFlagEntry,
   promote, readGitFootprint, readManagerFilesFromCommit, reconcile, recordSquawk, releaseGates, rollbackManager, rollbackSuite, runInteractiveInit, selfCheck, sendSupervisorCommand, shouldAllowCommittedServiceLaunch, status,
   suggestDefaultMachineId, sweepSupersededServicePeers, syncSharedPeerBin, uninstall, validateConfig,
 } from './manager.mjs';
@@ -2555,7 +2555,7 @@ describe('switchframe pure unit contracts', () => {
     assert.throws(() => reader.readFiles(['alpha.txt'], 4), /exceeds size limit/u);
   });
 
-  test('CI perf bar: 150-file suite install and manager self-update stay within budgets.json Git spawn ceilings', () => {
+  test('CI perf bar: 150-file suite install and manager self-update stay within budgets.json Git spawn ceilings', async () => {
     const budgets = JSON.parse(readFileSync(join(REPO_ROOT, 'budgets.json'), 'utf8'));
     const gitBudget = budgets.gitCommitReadBudget;
     assert.ok(gitBudget, 'budgets.json must declare gitCommitReadBudget');
@@ -2608,14 +2608,14 @@ describe('switchframe pure unit contracts', () => {
     const suiteMock = makeMockCommit(suiteFiles);
     const sha = 'b'.repeat(40);
     const candidate = readGitFootprint('/virtual/suite-store', sha, { runGitFn: suiteMock.runGitFn });
-    const slotRelPaths = Object.keys(candidate.footprint.slotFiles);
-    assert.equal(slotRelPaths.length, gitBudget.sampleFileCount);
-    let verifiedCount = 0;
-    candidate.visitArtifacts(slotRelPaths, (rel, bytes) => {
-      assert.equal(digest(bytes), candidate.footprint.slotFiles[rel]);
-      verifiedCount++;
-    });
-    assert.equal(verifiedCount, gitBudget.sampleFileCount);
+    const perfRoot = join(workDir, 'perf-bar-sf-root');
+    const perfSuiteDir = join(workDir, 'perf-bar-suite-dir');
+    mkdirSync(perfRoot, { recursive: true });
+    const perfPolicy = { mode: 'git-main', repo: 'https://github.com/example/perf-bar-suite.git', branch: 'main', installRoot: perfSuiteDir };
+    const perfCfg = validateConfig({ schemaVersion: 1, registerPath: false, suites: { 'perf-bar-suite': perfPolicy } });
+    const installed = await installSuiteFootprint(perfRoot, perfCfg, 'perf-bar-suite', candidate, perfPolicy, 'unit-1', null);
+    assert.equal(installed.gated, false);
+    assert.equal(installed.fileCount, gitBudget.sampleFileCount + 2);
     assert.ok(
       suiteMock.getSpawns() <= gitBudget.maxGitSpawnsForSuiteInstall,
       `150-file suite install spawned ${suiteMock.getSpawns()} git processes > budget ${gitBudget.maxGitSpawnsForSuiteInstall}`,
