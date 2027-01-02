@@ -1304,8 +1304,13 @@ function resolveProductCandidate(root, productPolicy, currentManager, { attended
   if (currentManager && currentManager.version === version && currentManager.commit === commit) {
     return { unchanged: true, version, commit, source: productPolicy.repo };
   }
+  const filesMap = readManagerFilesFromCommit(storeDir, commit);
+  return { version, commit, filesMap, source: productPolicy.repo };
+}
+
+export function readManagerFilesFromCommit(storeDir, commit, readerOpts = {}) {
   // Support dynamic runtime-files.json discovery for future modules while staying compatible with 5 core files.
-  const reader = createCommitReader(storeDir, commit);
+  const reader = createCommitReader(storeDir, commit, readerOpts);
   let moduleNames = RUNTIME_FILES;
   if (reader.hasFile('runtime/runtime-files.json')) {
     const parsed = JSON.parse(reader.readFile('runtime/runtime-files.json', 8192).toString('utf8'));
@@ -1318,7 +1323,7 @@ function resolveProductCandidate(root, productPolicy, currentManager, { attended
   for (const name of moduleNames) {
     filesMap[name] = loaded.get(`runtime/${name}`);
   }
-  return { version, commit, filesMap, source: productPolicy.repo };
+  return filesMap;
 }
 
 function readFolderFootprint(folder) {
@@ -1346,8 +1351,8 @@ function readFolderFootprint(folder) {
   return { waiting: false, footprint: decodeFootprint(bytes, folder), commit: null, source: folder };
 }
 
-function readGitFootprint(storeDir, commit) {
-  const reader = createCommitReader(storeDir, commit);
+export function readGitFootprint(storeDir, commit, readerOpts = {}) {
+  const reader = createCommitReader(storeDir, commit, readerOpts);
   if (reader.hasFile('suite.json')) {
     const suiteBytes = reader.readFile('suite.json', FILE_LIMIT);
     const loadRelFile = (rel, optional) => {

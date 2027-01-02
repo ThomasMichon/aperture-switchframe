@@ -7,6 +7,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -194,6 +195,47 @@ async function run() {
     const st = status(root);
     assert.equal(st.syncRoot.found, true);
     assert.equal(st.syncRoot.path, syncDir);
+
+    // 4b. CI perf bar: 150-file git-main suite install must finish within budgets.json maxBatchedPrepareMs.
+    const perfCount = budgets.gitCommitReadBudget.sampleFileCount;
+    const perfPrepareBudgetMs = budgets.gitCommitReadBudget.maxBatchedPrepareMs[process.platform] ?? 2000;
+    const perfDraft = join(workDir, 'perf-150-draft');
+    const perfRepo = join(workDir, 'perf-150-repo');
+    const perfSuiteRoot = join(workDir, 'perf-150-suite');
+    mkdirSync(join(perfDraft, 'modules'), { recursive: true });
+    for (let i = 0; i < perfCount; i++) {
+      writeFileSync(join(perfDraft, 'modules', `mod-${String(i).padStart(3, '0')}.mjs`), `export const idx = ${i};\n`);
+    }
+    writeFileSync(join(perfDraft, 'suite.json'), JSON.stringify({
+      schemaVersion: 1,
+      suiteId: 'perf-150',
+      manifestDir: 'manifest',
+      release: { version: '1.0.0' },
+      apps: [],
+    }, null, 2));
+    promote(perfDraft, perfRepo);
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Switchframe CI',
+      GIT_AUTHOR_EMAIL: 'ci@example.invalid',
+      GIT_COMMITTER_NAME: 'Switchframe CI',
+      GIT_COMMITTER_EMAIL: 'ci@example.invalid',
+    };
+    execFileSync('git', ['init', '--quiet', '-b', 'main'], { cwd: perfRepo, env: gitEnv });
+    execFileSync('git', ['add', '--all'], { cwd: perfRepo, env: gitEnv });
+    execFileSync('git', ['commit', '--quiet', '-m', 'seed 150-file suite'], { cwd: perfRepo, env: gitEnv });
+
+    const cfgNow = JSON.parse(readFileSync(join(root, 'config.json'), 'utf8'));
+    cfgNow.suites['perf-150'] = { mode: 'git-main', repo: perfRepo, branch: 'main', installRoot: perfSuiteRoot };
+    writeFileSync(join(root, 'config.json'), JSON.stringify(cfgNow, null, 2));
+    const perfRec = await reconcile(root, {}, { skipSelfUpdate: true });
+    const perfSuiteRes = perfRec.suites['perf-150'];
+    assert.equal(perfSuiteRes.event, 'updated');
+    assert.equal(perfSuiteRes.withinBudgets.prepare, true);
+    assert.ok(
+      perfSuiteRes.timingsMs.prepare <= perfPrepareBudgetMs,
+      `150-file git-main prepare took ${perfSuiteRes.timingsMs.prepare}ms > budget ${perfPrepareBudgetMs}ms`,
+    );
 
     const shut = await sendSupervisorCommand(root, { cmd: 'shutdown' }, { timeoutMs: 3000 });
     assert.equal(shut.ok, true);

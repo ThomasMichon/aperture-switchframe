@@ -814,6 +814,47 @@ console.log(JSON.stringify({ ok: true, loadoutHash: lo?.snapshotHash || null, se
       return st.nudgeTriggers >= 1 && st.slotDiffTriggers >= 1;
     }, 10_000, 'nudgeTriggers and slotDiffTriggers counters');
 
+    // 9. CI perf bar: 150-file git-main suite install on Windows must finish within budgets.json maxBatchedPrepareMs!
+    const sfBudgets = readJson(join(dirname(RUNTIME_DIR), 'budgets.json'));
+    const perfCount = sfBudgets.gitCommitReadBudget.sampleFileCount;
+    const perfPrepareBudgetMs = sfBudgets.gitCommitReadBudget.maxBatchedPrepareMs.win32;
+    const perfDraft = join(root, 'perf-150-draft');
+    const perfRepo = join(root, 'perf-150-repo');
+    const perfSuiteRoot = join(root, 'perf-150-suite');
+    mkdirSync(join(perfDraft, 'modules'), { recursive: true });
+    for (let i = 0; i < perfCount; i++) {
+      writeFileSync(join(perfDraft, 'modules', `mod-${String(i).padStart(3, '0')}.mjs`), `export const idx = ${i};\n`);
+    }
+    writeFileSync(join(perfDraft, 'suite.json'), JSON.stringify({
+      schemaVersion: 1,
+      suiteId: 'perf-150',
+      manifestDir: 'manifest',
+      release: { version: '1.0.0' },
+      apps: [],
+    }, null, 2));
+    await runNode(CLI, ['promote', perfDraft, perfRepo], root);
+    const gitPerfEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Switchframe CI',
+      GIT_AUTHOR_EMAIL: 'ci@example.invalid',
+      GIT_COMMITTER_NAME: 'Switchframe CI',
+      GIT_COMMITTER_EMAIL: 'ci@example.invalid',
+    };
+    execFileSync('git', ['init', '--quiet', '-b', 'main'], { cwd: perfRepo, env: gitPerfEnv, windowsHide: true });
+    execFileSync('git', ['add', '--all'], { cwd: perfRepo, env: gitPerfEnv, windowsHide: true });
+    execFileSync('git', ['commit', '--quiet', '-m', 'seed 150-file suite'], { cwd: perfRepo, env: gitPerfEnv, windowsHide: true });
+    const cfgPerf = readJson(join(installRoot, 'config.json'));
+    cfgPerf.suites['perf-150'] = { mode: 'git-main', repo: perfRepo, branch: 'main', installRoot: perfSuiteRoot };
+    writeFileSync(join(installRoot, 'config.json'), JSON.stringify(cfgPerf, null, 2));
+    const perfCheck = await runNode(dispatch, ['check'], installRoot);
+    const perfSuiteRes = perfCheck.suites['perf-150'];
+    assert.equal(perfSuiteRes.event, 'updated');
+    assert.equal(perfSuiteRes.withinBudgets.prepare, true);
+    assert.ok(
+      perfSuiteRes.timingsMs.prepare <= perfPrepareBudgetMs,
+      `150-file Windows git-main prepare took ${perfSuiteRes.timingsMs.prepare}ms > budget ${perfPrepareBudgetMs}ms`,
+    );
+
     // Cleanly shut down Supervisor via Named Pipe!
     const shut = await runNode(dispatch, ['service', 'shutdown'], installRoot);
     assert.equal(shut.ok, true);
