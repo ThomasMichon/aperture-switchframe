@@ -13,5 +13,15 @@
     "supervisorMaxRssMb": 100,
     "supervisorMaxCpuMsPerMin": 600,
     "heapGrowthMaxMbPer50Cycles": 1
+  },
+  "gitCommitReadBudget": {
+    "sampleFileCount": 150,
+    "maxGitSpawnsForSuiteInstall": 6,
+    "maxGitSpawnsForManagerUpdate": 4,
+    "maxBatchedPrepareMs": {
+      "linux": 2000,
+      "darwin": 2000,
+      "win32": 5000
+    }
   }
 }

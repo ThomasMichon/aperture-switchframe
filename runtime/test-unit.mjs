@@ -14,8 +14,8 @@ import { validateBranch, validateRepoUrl, classifyRemote, createCommitReader, pa
 import {
   RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, classifyReleaseTrack, clearSquawks,
   createJobDispatchCoordinator, drainGates, exportGates,
-  formatInitConfirmationSummary, ledger as readLedgerFromManager, listSquawks, parseSuiteFlagEntry,
-  promote, reconcile, recordSquawk, releaseGates, rollbackManager, rollbackSuite, runInteractiveInit, selfCheck, sendSupervisorCommand, shouldAllowCommittedServiceLaunch, status,
+  formatInitConfirmationSummary, installSuiteFootprint, ledger as readLedgerFromManager, listSquawks, parseSuiteFlagEntry,
+  promote, readGitFootprint, readManagerFilesFromCommit, reconcile, recordSquawk, releaseGates, rollbackManager, rollbackSuite, runInteractiveInit, selfCheck, sendSupervisorCommand, shouldAllowCommittedServiceLaunch, status,
   suggestDefaultMachineId, sweepSupersededServicePeers, syncSharedPeerBin, uninstall, validateConfig,
 } from './manager.mjs';
 import {
@@ -2553,5 +2553,84 @@ describe('switchframe pure unit contracts', () => {
 
     assert.throws(() => reader.readFile('missing.txt'), /Committed regular file not found/u);
     assert.throws(() => reader.readFiles(['alpha.txt'], 4), /exceeds size limit/u);
+  });
+
+  test('CI perf bar: 150-file suite install and manager self-update stay within budgets.json Git spawn ceilings', async () => {
+    const budgets = JSON.parse(readFileSync(join(REPO_ROOT, 'budgets.json'), 'utf8'));
+    const gitBudget = budgets.gitCommitReadBudget;
+    assert.ok(gitBudget, 'budgets.json must declare gitCommitReadBudget');
+    const blobOid = b => createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex');
+
+    const makeMockCommit = fileMap => {
+      const blobs = new Map();
+      const rows = [];
+      for (const [rel, bytes] of Object.entries(fileMap)) {
+        const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes, 'utf8');
+        const oid = blobOid(buf);
+        blobs.set(oid, buf);
+        rows.push(`100644 blob ${oid} ${String(buf.length).padStart(7)}\t${rel}`);
+      }
+      const lsTreeOut = `${rows.join('\0')}\0`;
+      let spawns = 0;
+      const runGitFn = (_cwd, args, opts = {}) => {
+        spawns++;
+        if (args[0] === 'ls-tree') return lsTreeOut;
+        if (args[0] === 'cat-file' && args[1] === '--batch') {
+          const oids = String(opts.input || '').trim().split('\n').filter(Boolean);
+          return Buffer.concat(oids.map(oid => {
+            const body = blobs.get(oid);
+            return Buffer.concat([Buffer.from(`${oid} blob ${body.length}\n`, 'utf8'), body, Buffer.from('\n', 'utf8')]);
+          }));
+        }
+        if (args[0] === 'cat-file' && args[1] === 'blob') return Buffer.from(blobs.get(args[2]));
+        throw new Error(`Unexpected git args: ${args.join(' ')}`);
+      };
+      return { runGitFn, getSpawns: () => spawns };
+    };
+
+    // 1. 150-file suite-v1 commit install must stay within O(1) Git spawn ceiling (never O(N)).
+    const suiteFiles = {};
+    const manifestHashes = {};
+    for (let i = 0; i < gitBudget.sampleFileCount; i++) {
+      const rel = `modules/mod-${String(i).padStart(3, '0')}.mjs`;
+      const content = Buffer.from(`export const id = ${i};\n`, 'utf8');
+      suiteFiles[rel] = content;
+      manifestHashes[rel] = digest(content);
+    }
+    suiteFiles['suite.json'] = JSON.stringify({
+      schemaVersion: 1,
+      suiteId: 'perf-bar-suite',
+      manifestDir: 'manifest',
+      apps: [],
+    });
+    suiteFiles['manifest/files.json'] = JSON.stringify({ files: manifestHashes });
+
+    const suiteMock = makeMockCommit(suiteFiles);
+    const sha = 'b'.repeat(40);
+    const candidate = readGitFootprint('/virtual/suite-store', sha, { runGitFn: suiteMock.runGitFn });
+    const perfRoot = join(workDir, 'perf-bar-sf-root');
+    const perfSuiteDir = join(workDir, 'perf-bar-suite-dir');
+    mkdirSync(perfRoot, { recursive: true });
+    const perfPolicy = { mode: 'git-main', repo: 'https://github.com/example/perf-bar-suite.git', branch: 'main', installRoot: perfSuiteDir };
+    const perfCfg = validateConfig({ schemaVersion: 1, registerPath: false, suites: { 'perf-bar-suite': perfPolicy } });
+    const installed = await installSuiteFootprint(perfRoot, perfCfg, 'perf-bar-suite', candidate, perfPolicy, 'unit-1', null);
+    assert.equal(installed.gated, false);
+    assert.equal(installed.fileCount, gitBudget.sampleFileCount + 2);
+    assert.ok(
+      suiteMock.getSpawns() <= gitBudget.maxGitSpawnsForSuiteInstall,
+      `150-file suite install spawned ${suiteMock.getSpawns()} git processes > budget ${gitBudget.maxGitSpawnsForSuiteInstall}`,
+    );
+
+    // 2. 15-file manager self-update must stay within O(1) Git spawn ceiling.
+    const mgrNames = Array.from({ length: 15 }, (_, i) => `mod${i}.mjs`);
+    const mgrFiles = { 'runtime/runtime-files.json': JSON.stringify(mgrNames) };
+    for (const name of mgrNames) mgrFiles[`runtime/${name}`] = `export const name = '${name}';\n`;
+    const mgrMock = makeMockCommit(mgrFiles);
+    const loadedMgr = readManagerFilesFromCommit('/virtual/mgr-store', sha, { runGitFn: mgrMock.runGitFn });
+    assert.equal(Object.keys(loadedMgr).length, mgrNames.length);
+    assert.ok(
+      mgrMock.getSpawns() <= gitBudget.maxGitSpawnsForManagerUpdate,
+      `15-file manager update spawned ${mgrMock.getSpawns()} git processes > budget ${gitBudget.maxGitSpawnsForManagerUpdate}`,
+    );
   });
 });

@@ -64,6 +64,7 @@ By default, installation writes the invoking user's files and every command, sch
 - **No-op check:** ≤ 5 seconds (hard ceiling 10 s; target < 1 s).
 - **Download / acquire:** **≤ 5 minutes** hard ceiling (warm-cache target < 15 s), using shallow single-ref Git fetches (`--no-tags`), streaming downloads, and a SHA-256 local blob cache.
 - **Prepare install footprint (runtime + verification):** **≤ 30 seconds** (hard ceiling 1 min; warm-cache target < 5 s; < 1 s when `envHash` is unchanged), using prebuilt artifacts only—no on-target dependency solving, compilation, or package lifecycle scripts.
+- **Batched Git commit reads (`budgets.json` `gitCommitReadBudget`):** installing a multi-file suite or manager update from a local Git store must execute in `O(1)` Git subprocesses (`ls-tree` + bounded `cat-file --batch`, never `O(N)` per-file spawns): ≤ 6 Git spawns for a 150-file suite install, ≤ 4 Git spawns for a manager self-update, and ≤ 2 s on Linux/macOS (≤ 5 s on Windows) for a representative 150-file `git-main` prepare.
 - **Atomic selection:** ≤ 1 second (target < 50 ms).
 - **Switchover (once detected):** **near-instant** (≤ 5 seconds cold start; target < 1 s via OS `fs.watch`).
 - **Polite background execution:** single-flight locking (one reconcile/prepare at a time), below-normal CPU priority for background child processes, bounded worker concurrency (2–4), low Git pack memory caps, and Defender-friendly file-count budgets enforced during `promote`.
