@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs, { copyFileSync, cpSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
@@ -9,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import v8 from 'node:v8';
 import vm from 'node:vm';
 import { main as cliMain } from './cli.mjs';
-import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
+import { validateBranch, validateRepoUrl, classifyRemote, createCommitReader, parseCatFileBatchOutput } from './git.mjs';
 import {
   RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, classifyReleaseTrack, clearSquawks,
   createJobDispatchCoordinator, drainGates, exportGates,
@@ -2433,5 +2434,124 @@ describe('switchframe pure unit contracts', () => {
     await coord.trigger('demo/j', { trigger: 'slot-change', revision: 'rev-restored' });
     assert.equal(coord.isRunning('demo/j'), false);
     assert.equal(launches.at(-1).rev, 'rev-restored');
+  });
+
+  test('parseCatFileBatchOutput verifies OID, blob type, size, framing, and SHA-1 integrity', () => {
+    const blobOid = b => createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex');
+    const aBytes = Buffer.from('hello world\n', 'utf8');
+    const bBytes = Buffer.from([0x00, 0x01, 0xff, 0x0a, 0x42]);
+    const aOid = blobOid(aBytes);
+    const bOid = blobOid(bBytes);
+    const makeBatch = parts => Buffer.concat(parts.map(({ oid, type = 'blob', size, body, nl = true }) => Buffer.concat([
+      Buffer.from(`${oid} ${type} ${size ?? body.length}\n`, 'utf8'),
+      body,
+      nl ? Buffer.from('\n', 'utf8') : Buffer.alloc(0),
+    ])));
+
+    const valid = makeBatch([{ oid: aOid, body: aBytes }, { oid: bOid, body: bBytes }]);
+    const parsed = parseCatFileBatchOutput(valid, [
+      { oid: aOid, size: aBytes.length, samplePath: 'a.txt' },
+      { oid: bOid, size: bBytes.length, samplePath: 'b.bin' },
+    ]);
+    assert.deepEqual(parsed.get(aOid), aBytes);
+    assert.deepEqual(parsed.get(bOid), bBytes);
+
+    assert.throws(
+      () => parseCatFileBatchOutput(makeBatch([{ oid: aOid, type: 'tree', body: aBytes }]), [{ oid: aOid, size: aBytes.length, samplePath: 'a.txt' }]),
+      /Unexpected git cat-file --batch header/u,
+    );
+    assert.throws(
+      () => parseCatFileBatchOutput(makeBatch([{ oid: aOid, body: Buffer.from('tampered!!\n\n') }]), [{ oid: aOid, size: aBytes.length, samplePath: 'a.txt' }]),
+      /OID mismatch/u,
+    );
+    assert.throws(
+      () => parseCatFileBatchOutput(makeBatch([{ oid: aOid, body: aBytes, nl: false }]), [{ oid: aOid, size: aBytes.length, samplePath: 'a.txt' }]),
+      /Truncated git cat-file --batch payload/u,
+    );
+    assert.throws(
+      () => parseCatFileBatchOutput(Buffer.concat([valid, Buffer.from('extra')]), [
+        { oid: aOid, size: aBytes.length, samplePath: 'a.txt' },
+        { oid: bOid, size: bBytes.length, samplePath: 'b.bin' },
+      ]),
+      /Unexpected trailing bytes/u,
+    );
+  });
+
+  test('createCommitReader streams bounded batches, deduplicates blobs, ignores non-regular modes, and enforces guards', () => {
+    const blobOid = b => createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex');
+    const sharedBytes = Buffer.from('shared-content\n', 'utf8');
+    const binBytes = Buffer.from([0x00, 0x0a, 0xde, 0xad, 0xbe, 0xef]);
+    const thirdBytes = Buffer.from('third-file-payload', 'utf8');
+    const sharedOid = blobOid(sharedBytes);
+    const binOid = blobOid(binBytes);
+    const thirdOid = blobOid(thirdBytes);
+    const blobs = new Map([
+      [sharedOid, sharedBytes],
+      [binOid, binBytes],
+      [thirdOid, thirdBytes],
+    ]);
+    const lsTreeOut = [
+      `100644 blob ${sharedOid} ${String(sharedBytes.length).padStart(7)}\talpha.txt`,
+      `100644 blob ${sharedOid} ${String(sharedBytes.length).padStart(7)}\tnested/dup.txt`,
+      `100644 blob ${binOid} ${String(binBytes.length).padStart(7)}\tnested/blob.bin`,
+      `100644 blob ${thirdOid} ${String(thirdBytes.length).padStart(7)}\tthird.txt`,
+      `120000 blob ${sharedOid} ${String(sharedBytes.length).padStart(7)}\tsymlink.txt`,
+      `100755 blob ${sharedOid} ${String(sharedBytes.length).padStart(7)}\texec.sh`,
+    ].join('\0') + '\0';
+
+    const batchCalls = [];
+    const directCalls = [];
+    const mockRunGit = (_cwd, args, opts = {}) => {
+      if (args[0] === 'ls-tree') return lsTreeOut;
+      if (args[0] === 'cat-file' && args[1] === '--batch') {
+        const oids = String(opts.input || '').trim().split('\n').filter(Boolean);
+        batchCalls.push(oids);
+        return Buffer.concat(oids.map(oid => {
+          const body = blobs.get(oid);
+          return Buffer.concat([Buffer.from(`${oid} blob ${body.length}\n`, 'utf8'), body, Buffer.from('\n', 'utf8')]);
+        }));
+      }
+      if (args[0] === 'cat-file' && args[1] === 'blob') {
+        directCalls.push(args[2]);
+        return Buffer.from(blobs.get(args[2]));
+      }
+      throw new Error(`Unexpected git args: ${args.join(' ')}`);
+    };
+
+    const sha = 'a'.repeat(40);
+    const reader = createCommitReader('/virtual/store', sha, { runGitFn: mockRunGit, maxBatchItems: 2 });
+    assert.equal(reader.hasFile('alpha.txt'), true);
+    assert.equal(reader.hasFile('nested/dup.txt'), true);
+    assert.equal(reader.hasFile('symlink.txt'), false, 'symlinks (120000) must be excluded');
+    assert.equal(reader.hasFile('exec.sh'), false, 'executable files (100755) must be excluded');
+    assert.equal(reader.hasFile('missing.txt'), false);
+
+    // 4 paths covering 3 unique OIDs with maxBatchItems=2 -> exactly 2 cat-file --batch calls (2 + 1).
+    const visited = [];
+    reader.visitFiles(['alpha.txt', 'nested/dup.txt', 'nested/blob.bin', 'third.txt'], (rel, bytes) => {
+      visited.push([rel, Buffer.from(bytes)]);
+    });
+    assert.equal(batchCalls.length, 2);
+    assert.deepEqual(batchCalls[0], [sharedOid, binOid]);
+    assert.deepEqual(batchCalls[1], [thirdOid]);
+    const visitedMap = new Map(visited);
+    assert.deepEqual(visitedMap.get('alpha.txt'), sharedBytes);
+    assert.deepEqual(visitedMap.get('nested/dup.txt'), sharedBytes);
+    assert.deepEqual(visitedMap.get('nested/blob.bin'), binBytes);
+    assert.deepEqual(visitedMap.get('third.txt'), thirdBytes);
+    assert.deepEqual(reader.readFile('nested/blob.bin'), binBytes);
+
+    // A single blob exceeding maxBatchBytes (while <= per-file limit) routes directly to cat-file blob without exceeding batch ceiling.
+    const tightReader = createCommitReader('/virtual/store', sha, { runGitFn: mockRunGit, maxBatchBytes: 75 });
+    const tightVisited = new Map();
+    tightReader.visitFiles(['nested/blob.bin', 'third.txt'], (rel, bytes) => {
+      tightVisited.set(rel, Buffer.from(bytes));
+    }, 1024);
+    assert.deepEqual(directCalls, [thirdOid]);
+    assert.deepEqual(tightVisited.get('nested/blob.bin'), binBytes);
+    assert.deepEqual(tightVisited.get('third.txt'), thirdBytes);
+
+    assert.throws(() => reader.readFile('missing.txt'), /Committed regular file not found/u);
+    assert.throws(() => reader.readFiles(['alpha.txt'], 4), /exceeds size limit/u);
   });
 });
