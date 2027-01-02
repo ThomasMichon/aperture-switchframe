@@ -287,8 +287,8 @@ export function fetchCommit(storeDir, repoUrl, commitSha, { attended = false, re
 const CAT_FILE_BATCH_MAX_BYTES = 32 * 1024 * 1024;
 const CAT_FILE_BATCH_MAX_ITEMS = 512;
 
-export function parseCatFileBatchOutput(buf, expectedItems) {
-  const bytesByOid = new Map();
+export function parseCatFileBatchOutput(buf, expectedItems, { onItem = null } = {}) {
+  const bytesByOid = onItem ? null : new Map();
   let offset = 0;
   for (const item of expectedItems) {
     const nl = buf.indexOf(0x0a, offset);
@@ -307,12 +307,16 @@ export function parseCatFileBatchOutput(buf, expectedItems) {
     if (bodyEnd >= buf.length || buf[bodyEnd] !== 0x0a) {
       throw new Error(`Truncated git cat-file --batch payload for ${item.samplePath}`);
     }
-    const bytes = Buffer.from(buf.subarray(bodyStart, bodyEnd));
-    const actualOid = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+    const view = buf.subarray(bodyStart, bodyEnd);
+    const actualOid = createHash('sha1').update(`blob ${view.length}\0`).update(view).digest('hex');
     if (actualOid !== item.oid) {
       throw new Error(`Committed blob OID mismatch for ${item.samplePath}`);
     }
-    bytesByOid.set(item.oid, bytes);
+    if (onItem) {
+      onItem(item, view);
+    } else {
+      bytesByOid.set(item.oid, Buffer.from(view));
+    }
     offset = bodyEnd + 1;
   }
   if (offset !== buf.length) {
@@ -363,12 +367,27 @@ export function createCommitReader(storeDir, commitSha, {
     const allItems = [...uniqueByOid.values()];
     let i = 0;
     while (i < allItems.length) {
+      // Single blobs exceeding maxBatchBytes (up to per-file limit) bypass --batch via direct cat-file blob.
+      if (allItems[i].size + 64 > maxBatchBytes) {
+        const item = allItems[i++];
+        const bytes = runGitFn(storeDir, ['cat-file', 'blob', item.oid], {
+          binary: true,
+          maxBuffer: item.size + 1024,
+        });
+        if (bytes.length !== item.size) throw new Error(`Committed blob size mismatch for ${item.samplePath}`);
+        const actualOid = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+        if (actualOid !== item.oid) throw new Error(`Committed blob OID mismatch for ${item.samplePath}`);
+        for (const filePath of pathsByOid.get(item.oid)) {
+          onFile(filePath, bytes);
+        }
+        continue;
+      }
       const batch = [];
       let batchBytes = 0;
       while (i < allItems.length && batch.length < maxBatchItems) {
         const item = allItems[i];
         const estimated = item.size + 64;
-        if (batch.length > 0 && batchBytes + estimated > maxBatchBytes) break;
+        if (batchBytes + estimated > maxBatchBytes) break;
         batch.push(item);
         batchBytes += estimated;
         i++;
@@ -379,19 +398,19 @@ export function createCommitReader(storeDir, commitSha, {
         binary: true,
         maxBuffer: batchBytes + 128 * 1024,
       });
-      const parsed = parseCatFileBatchOutput(out, batch);
-      for (const item of batch) {
-        const bytes = parsed.get(item.oid);
-        for (const filePath of pathsByOid.get(item.oid)) {
-          onFile(filePath, bytes);
-        }
-      }
+      parseCatFileBatchOutput(out, batch, {
+        onItem(item, view) {
+          for (const filePath of pathsByOid.get(item.oid)) {
+            onFile(filePath, view);
+          }
+        },
+      });
     }
   }
 
   function readFiles(filePaths, limit = FILE_LIMIT) {
     const result = new Map();
-    visitFiles(filePaths, (filePath, bytes) => { result.set(filePath, bytes); }, limit);
+    visitFiles(filePaths, (filePath, bytes) => { result.set(filePath, Buffer.from(bytes)); }, limit);
     return result;
   }
 

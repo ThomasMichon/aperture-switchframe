@@ -2500,15 +2500,20 @@ describe('switchframe pure unit contracts', () => {
     ].join('\0') + '\0';
 
     const batchCalls = [];
+    const directCalls = [];
     const mockRunGit = (_cwd, args, opts = {}) => {
       if (args[0] === 'ls-tree') return lsTreeOut;
-      if (args[0] === 'cat-file') {
+      if (args[0] === 'cat-file' && args[1] === '--batch') {
         const oids = String(opts.input || '').trim().split('\n').filter(Boolean);
         batchCalls.push(oids);
         return Buffer.concat(oids.map(oid => {
           const body = blobs.get(oid);
           return Buffer.concat([Buffer.from(`${oid} blob ${body.length}\n`, 'utf8'), body, Buffer.from('\n', 'utf8')]);
         }));
+      }
+      if (args[0] === 'cat-file' && args[1] === 'blob') {
+        directCalls.push(args[2]);
+        return Buffer.from(blobs.get(args[2]));
       }
       throw new Error(`Unexpected git args: ${args.join(' ')}`);
     };
@@ -2535,6 +2540,16 @@ describe('switchframe pure unit contracts', () => {
     assert.deepEqual(visitedMap.get('nested/blob.bin'), binBytes);
     assert.deepEqual(visitedMap.get('third.txt'), thirdBytes);
     assert.deepEqual(reader.readFile('nested/blob.bin'), binBytes);
+
+    // A single blob exceeding maxBatchBytes (while <= per-file limit) routes directly to cat-file blob without exceeding batch ceiling.
+    const tightReader = createCommitReader('/virtual/store', sha, { runGitFn: mockRunGit, maxBatchBytes: 75 });
+    const tightVisited = new Map();
+    tightReader.visitFiles(['nested/blob.bin', 'third.txt'], (rel, bytes) => {
+      tightVisited.set(rel, Buffer.from(bytes));
+    }, 1024);
+    assert.deepEqual(directCalls, [thirdOid]);
+    assert.deepEqual(tightVisited.get('nested/blob.bin'), binBytes);
+    assert.deepEqual(tightVisited.get('third.txt'), thirdBytes);
 
     assert.throws(() => reader.readFile('missing.txt'), /Committed regular file not found/u);
     assert.throws(() => reader.readFiles(['alpha.txt'], 4), /exceeds size limit/u);
