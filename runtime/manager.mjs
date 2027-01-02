@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import {
-  fetchBranch, fetchCommit, hasCommittedFile, listCommittedTree,
+  createCommitReader, fetchBranch, fetchCommit, hasCommittedFile, listCommittedTree,
   readCommittedFile, resolveLocalCheckoutRef, validateBranch, validateRepoUrl,
 } from './git.mjs';
 import {
@@ -1305,16 +1305,18 @@ function resolveProductCandidate(root, productPolicy, currentManager, { attended
     return { unchanged: true, version, commit, source: productPolicy.repo };
   }
   // Support dynamic runtime-files.json discovery for future modules while staying compatible with 5 core files.
+  const reader = createCommitReader(storeDir, commit);
   let moduleNames = RUNTIME_FILES;
-  if (hasCommittedFile(storeDir, commit, 'runtime/runtime-files.json')) {
-    const parsed = JSON.parse(readCommittedFile(storeDir, commit, 'runtime/runtime-files.json', 8192).toString('utf8'));
+  if (reader.hasFile('runtime/runtime-files.json')) {
+    const parsed = JSON.parse(reader.readFile('runtime/runtime-files.json', 8192).toString('utf8'));
     if (Array.isArray(parsed) && parsed.every(n => typeof n === 'string' && /^[a-z0-9._-]+\.mjs$/u.test(n))) {
       moduleNames = parsed;
     }
   }
+  const loaded = reader.readFiles(moduleNames.map(name => `runtime/${name}`), FILE_LIMIT);
   const filesMap = {};
   for (const name of moduleNames) {
-    filesMap[name] = readCommittedFile(storeDir, commit, `runtime/${name}`, FILE_LIMIT);
+    filesMap[name] = loaded.get(`runtime/${name}`);
   }
   return { version, commit, filesMap, source: productPolicy.repo };
 }
@@ -1345,30 +1347,31 @@ function readFolderFootprint(folder) {
 }
 
 function readGitFootprint(storeDir, commit) {
-  if (hasCommittedFile(storeDir, commit, 'suite.json')) {
-    const suiteBytes = readCommittedFile(storeDir, commit, 'suite.json', FILE_LIMIT);
+  const reader = createCommitReader(storeDir, commit);
+  if (reader.hasFile('suite.json')) {
+    const suiteBytes = reader.readFile('suite.json', FILE_LIMIT);
     const loadRelFile = (rel, optional) => {
-      if (!hasCommittedFile(storeDir, commit, rel)) {
+      if (!reader.hasFile(rel)) {
         if (optional) return null;
         throw new Error(`Missing committed manifest file: ${rel}`);
       }
-      return readCommittedFile(storeDir, commit, rel, MANIFEST_LIMIT);
+      return reader.readFile(rel, MANIFEST_LIMIT);
     };
     const decoded = decodeSuiteManifest(suiteBytes, loadRelFile);
-    const loadArtifact = rel => readCommittedFile(storeDir, commit, rel, 64 * 1024 * 1024);
-    return { waiting: false, footprint: decoded, loadArtifact, commit };
+    const loadArtifact = rel => reader.readFile(rel, 64 * 1024 * 1024);
+    const loadArtifacts = rels => reader.readFiles(rels, 64 * 1024 * 1024);
+    return { waiting: false, footprint: decoded, loadArtifact, loadArtifacts, commit };
   }
-  const bytes = readCommittedFile(storeDir, commit, 'catalog.json', CATALOG_LIMIT);
+  const bytes = reader.readFile('catalog.json', CATALOG_LIMIT);
   const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   if (parsed?.format === 'catalog-set-v1') {
     const tmp = mkdtempSync(join(storeDir, '.git-fp-'));
     try {
       mkdirSync(join(tmp, 'objects'));
-      for (const id of Object.values(parsed.files || {})) {
-        if (typeof id === 'string' && /^[a-f0-9]{64}$/u.test(id)) {
-          const objBytes = readCommittedFile(storeDir, commit, `objects/${id}.json`, CATALOG_LIMIT);
-          writeFileSync(join(tmp, 'objects', `${id}.json`), objBytes, { flag: 'wx' });
-        }
+      const ids = Object.values(parsed.files || {}).filter(id => typeof id === 'string' && /^[a-f0-9]{64}$/u.test(id));
+      const objFiles = reader.readFiles(ids.map(id => `objects/${id}.json`), CATALOG_LIMIT);
+      for (const id of ids) {
+        writeFileSync(join(tmp, 'objects', `${id}.json`), objFiles.get(`objects/${id}.json`), { flag: 'wx' });
       }
       return { waiting: false, footprint: decodeFootprint(bytes, tmp), commit };
     } finally {
@@ -1446,8 +1449,12 @@ async function installSuiteFootprint(root, cfg, suiteId, candidate, policy, mana
         ensureDir(dirname(dest));
         writeFileSync(dest, bytes, { flag: 'wx' });
       }
-      for (const [rel, expectedSha] of Object.entries(fp.slotFiles)) {
-        const bytes = candidate.loadArtifact(rel);
+      const slotEntries = Object.entries(fp.slotFiles);
+      const preloadedArtifacts = typeof candidate.loadArtifacts === 'function'
+        ? candidate.loadArtifacts(slotEntries.map(([rel]) => rel))
+        : null;
+      for (const [rel, expectedSha] of slotEntries) {
+        const bytes = preloadedArtifacts ? preloadedArtifacts.get(rel) : candidate.loadArtifact(rel);
         const actualSha = digest(bytes);
         if (actualSha !== expectedSha) {
           throw new Error(`Suite file SHA-256 mismatch for ${rel}: expected ${expectedSha}, got ${actualSha}`);

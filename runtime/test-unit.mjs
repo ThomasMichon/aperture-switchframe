@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs, { copyFileSync, cpSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { syncBuiltinESMExports } from 'node:module';
@@ -9,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import v8 from 'node:v8';
 import vm from 'node:vm';
 import { main as cliMain } from './cli.mjs';
-import { validateBranch, validateRepoUrl, classifyRemote } from './git.mjs';
+import { validateBranch, validateRepoUrl, classifyRemote, createCommitReader, parseCatFileBatchOutput } from './git.mjs';
 import {
   RUNTIME_FILES, buildInteractiveInitConfig, buildWindowsTaskXml, classifyReleaseTrack, clearSquawks,
   createJobDispatchCoordinator, drainGates, exportGates,
@@ -2433,5 +2434,70 @@ describe('switchframe pure unit contracts', () => {
     await coord.trigger('demo/j', { trigger: 'slot-change', revision: 'rev-restored' });
     assert.equal(coord.isRunning('demo/j'), false);
     assert.equal(launches.at(-1).rev, 'rev-restored');
+  });
+
+  test('parseCatFileBatchOutput verifies OID, blob type, size, framing, and SHA-1 integrity', () => {
+    const blobOid = b => createHash('sha1').update(`blob ${b.length}\0`).update(b).digest('hex');
+    const aBytes = Buffer.from('hello world\n', 'utf8');
+    const bBytes = Buffer.from([0x00, 0x01, 0xff, 0x0a, 0x42]);
+    const aOid = blobOid(aBytes);
+    const bOid = blobOid(bBytes);
+    const makeBatch = parts => Buffer.concat(parts.map(({ oid, type = 'blob', size, body, nl = true }) => Buffer.concat([
+      Buffer.from(`${oid} ${type} ${size ?? body.length}\n`, 'utf8'),
+      body,
+      nl ? Buffer.from('\n', 'utf8') : Buffer.alloc(0),
+    ])));
+
+    const valid = makeBatch([{ oid: aOid, body: aBytes }, { oid: bOid, body: bBytes }]);
+    const parsed = parseCatFileBatchOutput(valid, [
+      { oid: aOid, size: aBytes.length, samplePath: 'a.txt' },
+      { oid: bOid, size: bBytes.length, samplePath: 'b.bin' },
+    ]);
+    assert.deepEqual(parsed.get(aOid), aBytes);
+    assert.deepEqual(parsed.get(bOid), bBytes);
+
+    assert.throws(
+      () => parseCatFileBatchOutput(makeBatch([{ oid: aOid, type: 'tree', body: aBytes }]), [{ oid: aOid, size: aBytes.length, samplePath: 'a.txt' }]),
+      /Unexpected git cat-file --batch header/u,
+    );
+    assert.throws(
+      () => parseCatFileBatchOutput(makeBatch([{ oid: aOid, body: Buffer.from('tampered!!\n\n') }]), [{ oid: aOid, size: aBytes.length, samplePath: 'a.txt' }]),
+      /OID mismatch/u,
+    );
+    assert.throws(
+      () => parseCatFileBatchOutput(makeBatch([{ oid: aOid, body: aBytes, nl: false }]), [{ oid: aOid, size: aBytes.length, samplePath: 'a.txt' }]),
+      /Truncated git cat-file --batch payload/u,
+    );
+    assert.throws(
+      () => parseCatFileBatchOutput(Buffer.concat([valid, Buffer.from('extra')]), [
+        { oid: aOid, size: aBytes.length, samplePath: 'a.txt' },
+        { oid: bOid, size: bBytes.length, samplePath: 'b.bin' },
+      ]),
+      /Unexpected trailing bytes/u,
+    );
+  });
+
+  test('createCommitReader batches multi-file Git reads, deduplicates blobs, and enforces guards', () => {
+    const rev = childProcess.spawnSync('git', ['rev-parse', 'HEAD'], {
+      cwd: REPO_ROOT,
+      windowsHide: true,
+      encoding: 'utf8',
+    });
+    assert.equal(rev.status, 0, rev.stderr);
+    const sha = rev.stdout.trim();
+
+    const reader = createCommitReader(REPO_ROOT, sha);
+    assert.equal(reader.hasFile('budgets.json'), true);
+    assert.equal(reader.hasFile('runtime/git.mjs'), true);
+    assert.equal(reader.hasFile('nonexistent-file-xyz.txt'), false);
+
+    const batch = reader.readFiles(['budgets.json', 'runtime/git.mjs', 'budgets.json']);
+    const budgetsObj = JSON.parse(batch.get('budgets.json').toString('utf8'));
+    assert.equal(budgetsObj.schemaVersion, 1);
+    assert.ok(batch.get('runtime/git.mjs').length > 100);
+    assert.deepEqual(reader.readFile('budgets.json'), batch.get('budgets.json'));
+
+    assert.throws(() => reader.readFile('nonexistent-file-xyz.txt'), /Committed regular file not found/u);
+    assert.throws(() => reader.readFiles(['budgets.json'], 4), /exceeds size limit/u);
   });
 });

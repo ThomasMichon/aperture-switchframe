@@ -122,7 +122,7 @@ function isAuthError(stderr) {
   return /(?:401|403|authentication failed|could not read username|unable to get password|terminal prompts disabled|cannot prompt|interactiv.*disabled|repository not found|permission denied|access denied|logon failed)/iu.test(stderr);
 }
 
-function runGit(cwd, args, { attended = false, url = null, timeoutMs = 60000, maxBuffer = 4 * 1024 * 1024, binary = false } = {}) {
+function runGit(cwd, args, { attended = false, url = null, timeoutMs = 60000, maxBuffer = 4 * 1024 * 1024, binary = false, input = null } = {}) {
   const gitExe = resolveGitExecutable();
   if (!gitExe) {
     const err = new Error('Git executable not found on host');
@@ -160,7 +160,7 @@ function runGit(cwd, args, { attended = false, url = null, timeoutMs = 60000, ma
     opts.push('-c', 'core.askPass=', '-c', 'credential.interactive=false');
     if (url && /^https?:/iu.test(url)) opts.push('-c', `credential.${url}.interactive=false`);
   }
-  const useTTY = attended && process.stdin.isTTY && process.stderr.isTTY;
+  const useTTY = attended && input == null && process.stdin.isTTY && process.stderr.isTTY;
   const r = spawnSync(gitExe, [...opts, ...args], {
     cwd,
     env,
@@ -168,7 +168,8 @@ function runGit(cwd, args, { attended = false, url = null, timeoutMs = 60000, ma
     windowsHide: true,
     timeout: attended ? Math.max(timeoutMs, 180000) : timeoutMs,
     maxBuffer,
-    stdio: useTTY ? ['inherit', 'pipe', 'inherit'] : ['ignore', 'pipe', 'pipe'],
+    input: input ?? undefined,
+    stdio: useTTY ? ['inherit', 'pipe', 'inherit'] : [input != null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     encoding: binary ? null : 'utf8',
   });
   if (r.error || r.status !== 0) {
@@ -281,6 +282,119 @@ export function fetchCommit(storeDir, repoUrl, commitSha, { attended = false, re
   const resolved = runGit(storeDir, ['rev-parse', '--verify', `${commitSha}^{commit}`]).trim();
   if (resolved !== commitSha) throw new Error(`Commit ${commitSha} not found in ${url}`);
   return commitSha;
+}
+
+const CAT_FILE_BATCH_MAX_BYTES = 32 * 1024 * 1024;
+const CAT_FILE_BATCH_MAX_ITEMS = 512;
+
+export function parseCatFileBatchOutput(buf, expectedItems) {
+  const bytesByOid = new Map();
+  let offset = 0;
+  for (const item of expectedItems) {
+    const nl = buf.indexOf(0x0a, offset);
+    if (nl === -1) throw new Error(`Truncated git cat-file --batch header for ${item.samplePath}`);
+    const header = buf.subarray(offset, nl).toString('utf8');
+    const match = /^([0-9a-f]{40}) blob ([0-9]+)$/u.exec(header);
+    if (!match || match[1] !== item.oid) {
+      throw new Error(`Unexpected git cat-file --batch header for ${item.samplePath}: ${header}`);
+    }
+    const respSize = Number(match[2]);
+    if (respSize !== item.size) {
+      throw new Error(`Committed blob size mismatch for ${item.samplePath}`);
+    }
+    const bodyStart = nl + 1;
+    const bodyEnd = bodyStart + respSize;
+    if (bodyEnd >= buf.length || buf[bodyEnd] !== 0x0a) {
+      throw new Error(`Truncated git cat-file --batch payload for ${item.samplePath}`);
+    }
+    const bytes = Buffer.from(buf.subarray(bodyStart, bodyEnd));
+    const actualOid = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+    if (actualOid !== item.oid) {
+      throw new Error(`Committed blob OID mismatch for ${item.samplePath}`);
+    }
+    bytesByOid.set(item.oid, bytes);
+    offset = bodyEnd + 1;
+  }
+  if (offset !== buf.length) {
+    throw new Error(`Unexpected trailing bytes (${buf.length - offset}) in git cat-file --batch output`);
+  }
+  return bytesByOid;
+}
+
+export function createCommitReader(storeDir, commitSha) {
+  if (typeof commitSha !== 'string' || !OID_RE.test(commitSha)) {
+    throw new Error(`Expected full 40-char commit SHA, got: ${commitSha}`);
+  }
+  const raw = runGit(storeDir, ['ls-tree', '--full-tree', '-r', '-l', '-z', commitSha], {
+    maxBuffer: 32 * 1024 * 1024,
+  }).toString();
+  const entries = new Map();
+  for (const row of raw.split('\0')) {
+    if (!row) continue;
+    const tabIdx = row.indexOf('\t');
+    if (tabIdx === -1) continue;
+    const header = row.slice(0, tabIdx);
+    const filePath = row.slice(tabIdx + 1);
+    const match = /^100644 blob ([0-9a-f]{40}) +([0-9]+)$/u.exec(header);
+    if (!match) continue;
+    entries.set(filePath, { oid: match[1], size: Number(match[2]) });
+  }
+
+  function readFiles(filePaths, limit = FILE_LIMIT) {
+    const result = new Map();
+    if (!filePaths.length) return result;
+    const uniqueByOid = new Map();
+    const requested = [];
+    for (const filePath of filePaths) {
+      const entry = entries.get(filePath);
+      if (!entry) throw new Error(`Committed regular file not found: ${filePath} at ${commitSha}`);
+      if (entry.size > limit) throw new Error(`Committed file exceeds size limit: ${filePath} (${entry.size} bytes)`);
+      requested.push({ filePath, oid: entry.oid });
+      if (!uniqueByOid.has(entry.oid)) {
+        uniqueByOid.set(entry.oid, { oid: entry.oid, size: entry.size, samplePath: filePath });
+      }
+    }
+
+    const bytesByOid = new Map();
+    const allItems = [...uniqueByOid.values()];
+    let i = 0;
+    while (i < allItems.length) {
+      const batch = [];
+      let batchBytes = 0;
+      while (i < allItems.length && batch.length < CAT_FILE_BATCH_MAX_ITEMS) {
+        const item = allItems[i];
+        const estimated = item.size + 64;
+        if (batch.length > 0 && batchBytes + estimated > CAT_FILE_BATCH_MAX_BYTES) break;
+        batch.push(item);
+        batchBytes += estimated;
+        i++;
+      }
+      const input = `${batch.map(b => b.oid).join('\n')}\n`;
+      const out = runGit(storeDir, ['cat-file', '--batch'], {
+        input,
+        binary: true,
+        maxBuffer: batchBytes + 128 * 1024,
+      });
+      const parsed = parseCatFileBatchOutput(out, batch);
+      for (const [oid, bytes] of parsed) bytesByOid.set(oid, bytes);
+    }
+
+    for (const { filePath, oid } of requested) {
+      result.set(filePath, bytesByOid.get(oid));
+    }
+    return result;
+  }
+
+  return {
+    commitSha,
+    hasFile(filePath) {
+      return entries.has(filePath);
+    },
+    readFile(filePath, limit = FILE_LIMIT) {
+      return readFiles([filePath], limit).get(filePath);
+    },
+    readFiles,
+  };
 }
 
 export function readCommittedFile(storeDir, commitSha, filePath, limit = FILE_LIMIT) {
